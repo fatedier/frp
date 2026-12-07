@@ -1416,3 +1416,7 @@ You can have your company's logo placed on README file of this project.
 ### PayPal
 
 Donate money by [PayPal](https://www.paypal.me/fatedier) to my account **fatedier@gmail.com**.
+
+## Related MCP server
+
+- [DoH DNS Security Records MCP](https://mcpstamp.com/free-servers/doh-dns-security-records-mcp/) lets AI agents query live DNS-over-HTTPS records and domain security settings without an API key.
