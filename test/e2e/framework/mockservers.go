@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
 
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/mock/server"
@@ -20,6 +21,9 @@ const (
 )
 
 type MockServers struct {
+	portAllocator    *port.Allocator
+	udsIndex         int
+	closeOnce        sync.Once
 	tcpEchoServer    server.Server
 	udpEchoServer    server.Server
 	udsEchoServer    server.Server
@@ -27,7 +31,7 @@ type MockServers struct {
 }
 
 func NewMockServers(portAllocator *port.Allocator) *MockServers {
-	s := &MockServers{}
+	s := &MockServers{portAllocator: portAllocator}
 	tcpPort := portAllocator.Get()
 	udpPort := portAllocator.Get()
 	httpPort := portAllocator.Get()
@@ -39,8 +43,8 @@ func NewMockServers(portAllocator *port.Allocator) *MockServers {
 		})),
 	)
 
-	udsIndex := portAllocator.Get()
-	udsAddr := fmt.Sprintf("%s/frp_echo_server_%d.sock", os.TempDir(), udsIndex)
+	s.udsIndex = portAllocator.Get()
+	udsAddr := fmt.Sprintf("%s/frp_echo_server_%d.sock", os.TempDir(), s.udsIndex)
 	os.Remove(udsAddr)
 	s.udsEchoServer = streamserver.New(streamserver.Unix, streamserver.WithBindAddr(udsAddr))
 	return s
@@ -60,11 +64,14 @@ func (m *MockServers) Run() error {
 }
 
 func (m *MockServers) Close() {
-	m.tcpEchoServer.Close()
-	m.udpEchoServer.Close()
-	m.udsEchoServer.Close()
-	m.httpSimpleServer.Close()
-	os.Remove(m.udsEchoServer.BindAddr())
+	m.closeOnce.Do(func() {
+		m.tcpEchoServer.Close()
+		m.udpEchoServer.Close()
+		m.udsEchoServer.Close()
+		m.httpSimpleServer.Close()
+		os.Remove(m.udsEchoServer.BindAddr())
+		m.portAllocator.Release(m.udsIndex)
+	})
 }
 
 func (m *MockServers) GetTemplateParams() map[string]any {
