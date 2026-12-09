@@ -182,6 +182,7 @@ func TestNewServiceReleasesTCPMuxOnBindFailure(t *testing.T) {
 	}
 	require.Nil(t, svr)
 	require.ErrorContains(t, err, "create server listener error")
+	require.ErrorContains(t, err, blocked.Addr().String())
 	assertLifecyclePorts(t, []string{net.JoinHostPort(cfg.ProxyBindAddr, fmt.Sprint(cfg.TCPMuxHTTPConnectPort))}, true)
 }
 

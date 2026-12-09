@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,18 +32,25 @@ import (
 )
 
 type closeStubListener struct {
-	closed chan struct{}
-	once   sync.Once
-	err    error
+	closed    chan struct{}
+	closes    atomic.Int32
+	err       error
+	acceptErr error
 }
 
 func (l *closeStubListener) Accept() (net.Conn, error) {
+	if l.acceptErr != nil {
+		return nil, l.acceptErr
+	}
 	<-l.closed
 	return nil, net.ErrClosed
 }
 
 func (l *closeStubListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
+	if l.closes.Add(1) > 1 {
+		return net.ErrClosed
+	}
+	close(l.closed)
 	return l.err
 }
 
@@ -90,11 +98,54 @@ func TestWebsocketListenerAcceptUnblocksOnClose(t *testing.T) {
 func TestWebsocketListenerCloseError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		closeErr := errors.New("listener close failed")
-		wl := NewWebsocketListener(&closeStubListener{closed: make(chan struct{}), err: closeErr})
+		ln := &closeStubListener{closed: make(chan struct{}), err: closeErr}
+		wl := NewWebsocketListener(ln)
 		synctest.Wait() // Let Serve register its listener before Close.
 		require.ErrorIs(t, wl.Close(), closeErr)
 		require.NoError(t, wl.Close())
+		synctest.Wait()
+		require.EqualValues(t, 1, ln.closes.Load())
 	})
+}
+
+func TestWebsocketListenerCloseBeforeServe(t *testing.T) {
+	closeErr := errors.New("listener close failed")
+	ln := &closeStubListener{closed: make(chan struct{}), err: closeErr}
+	wl := newUnstartedWebsocketListener(ln)
+
+	require.ErrorIs(t, wl.Close(), closeErr)
+	require.EqualValues(t, 1, ln.closes.Load())
+	// Starting Serve here guarantees Close finished before listener registration.
+	require.ErrorIs(t, wl.server.Serve(wl.ln), http.ErrServerClosed)
+	require.NoError(t, wl.Close())
+	require.EqualValues(t, 1, ln.closes.Load())
+}
+
+func TestWebsocketListenerCloseAfterServeError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		closeErr := errors.New("listener close failed")
+		ln := &closeStubListener{closed: make(chan struct{}), acceptErr: net.ErrClosed, err: closeErr}
+		wl := NewWebsocketListener(ln)
+		synctest.Wait() // Serve has returned from Accept and closed the listener.
+		require.EqualValues(t, 1, ln.closes.Load())
+		require.ErrorIs(t, wl.Close(), closeErr)
+		require.NoError(t, wl.Close())
+		require.EqualValues(t, 1, ln.closes.Load())
+	})
+}
+
+func TestWebsocketListenerCloseReleasesTCPPort(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	wl := newUnstartedWebsocketListener(ln)
+	require.NoError(t, wl.Close())
+
+	rebound, err := net.Listen("tcp4", wl.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rebound.Close() })
+	require.ErrorIs(t, wl.server.Serve(wl.ln), http.ErrServerClosed)
+	require.NoError(t, wl.Close())
 }
 
 type websocketPipeHijacker struct {
