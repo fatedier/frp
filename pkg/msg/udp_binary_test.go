@@ -140,6 +140,61 @@ func TestUDPPacketBinaryEncodeRejectsInvalidPackets(t *testing.T) {
 	require.ErrorContains(t, err, "frame payload length")
 }
 
+func TestV2BinaryUDPPacketReadWriterWriteMsgMatchesEncoder(t *testing.T) {
+	remoteIPv4 := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321}
+	for _, tc := range []struct {
+		name    string
+		packet  UDPPacket
+		asValue bool
+	}{
+		{
+			name: "IPv4 pointer with local address",
+			packet: UDPPacket{
+				Content:    []byte{0x00, 0xa5, 0xff},
+				LocalAddr:  &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234},
+				RemoteAddr: remoteIPv4,
+			},
+		},
+		{
+			name:   "IPv4 pointer without local address and with nil payload",
+			packet: UDPPacket{RemoteAddr: remoteIPv4},
+		},
+		{
+			name:    "IPv4 value",
+			packet:  UDPPacket{Content: []byte("udp"), RemoteAddr: remoteIPv4},
+			asValue: true,
+		},
+		{
+			name: "IPv6 with zones and empty slice",
+			packet: UDPPacket{
+				Content:    []byte{},
+				LocalAddr:  &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 1234, Zone: "en0"},
+				RemoteAddr: &net.UDPAddr{IP: net.ParseIP("fe80::2"), Port: 54321, Zone: "en1"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expectedBody, err := EncodeUDPPacketBinary(&tc.packet)
+			require.NoError(t, err)
+
+			var buf bytes.Buffer
+			rw := NewV2BinaryUDPPacketReadWriter(&buf)
+			var message Message = &tc.packet
+			if tc.asValue {
+				message = tc.packet
+			}
+			require.NoError(t, rw.WriteMsg(message))
+
+			frame, err := wire.NewConn(&buf).ReadFrame()
+			require.NoError(t, err)
+			require.Equal(t, wire.FrameTypeMessage, frame.Type)
+			require.GreaterOrEqual(t, len(frame.Payload), 2)
+			require.Equal(t, V2TypeUDPPacketBinary, binary.BigEndian.Uint16(frame.Payload[:2]))
+			require.Equal(t, expectedBody, frame.Payload[2:])
+		})
+	}
+}
+
 func TestV2BinaryUDPPacketReadWriterPreservesOtherMessages(t *testing.T) {
 	var buf bytes.Buffer
 	rw := NewV2BinaryUDPPacketReadWriter(&buf)
