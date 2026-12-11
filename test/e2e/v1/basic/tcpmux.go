@@ -34,7 +34,7 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 	}
 
 	proxyURLWithAuth := func(username, password string, port int) string {
-		if username == "" {
+		if username == "" && password == "" {
 			return fmt.Sprintf("http://127.0.0.1:%d", port)
 		}
 		return fmt.Sprintf("http://%s:%s@127.0.0.1:%d", username, password, port)
@@ -113,6 +113,12 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 		fooPort := f.AllocPort()
 		f.RunServer("", newServer(fooPort, "foo"))
 
+		passwordOnlyPort := f.AllocPort()
+		f.RunServer("", newServer(passwordOnlyPort, "password-only"))
+
+		userOnlyPort := f.AllocPort()
+		f.RunServer("", newServer(userOnlyPort, "user-only"))
+
 		clientConf := consts.DefaultClientConfig
 		clientConf += fmt.Sprintf(`
 			[[proxies]]
@@ -123,7 +129,23 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 			customDomains = ["normal.example.com"]
 			httpUser = "test"
 			httpPassword = "test"
-		`, fooPort)
+
+			[[proxies]]
+			name = "password-only"
+			type = "tcpmux"
+			multiplexer = "httpconnect"
+			localPort = %d
+			customDomains = ["password-only.example.com"]
+			httpPassword = "test"
+
+			[[proxies]]
+			name = "user-only"
+			type = "tcpmux"
+			multiplexer = "httpconnect"
+			localPort = %d
+			customDomains = ["user-only.example.com"]
+			httpUser = "test"
+		`, fooPort, passwordOnlyPort, userOnlyPort)
 
 		f.RunProcesses(serverConf, []string{clientConf})
 
@@ -149,6 +171,43 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 				r.Addr("normal.example.com").Proxy(proxyURLWithAuth("test", "test", vhostPort))
 			}).
 			ExpectResp([]byte("foo")).
+			Ensure()
+
+		// password-only must still enforce the configured password
+		framework.NewRequestExpect(f).Explain("password-only no auth").
+			RequestModify(func(r *request.Request) {
+				r.Addr("password-only.example.com").Proxy(proxyURLWithAuth("", "", vhostPort))
+			}).
+			ExpectError(true).
+			Ensure()
+
+		framework.NewRequestExpect(f).Explain("password-only incorrect password").
+			RequestModify(func(r *request.Request) {
+				r.Addr("password-only.example.com").Proxy(proxyURLWithAuth("", "invalid", vhostPort))
+			}).
+			ExpectError(true).
+			Ensure()
+
+		framework.NewRequestExpect(f).Explain("password-only correct password").
+			RequestModify(func(r *request.Request) {
+				r.Addr("password-only.example.com").Proxy(proxyURLWithAuth("", "test", vhostPort))
+			}).
+			ExpectResp([]byte("password-only")).
+			Ensure()
+
+		// username-only uses an empty password, but still requires the username
+		framework.NewRequestExpect(f).Explain("user-only no auth").
+			RequestModify(func(r *request.Request) {
+				r.Addr("user-only.example.com").Proxy(proxyURLWithAuth("", "", vhostPort))
+			}).
+			ExpectError(true).
+			Ensure()
+
+		framework.NewRequestExpect(f).Explain("user-only correct username").
+			RequestModify(func(r *request.Request) {
+				r.Addr("user-only.example.com").Proxy(proxyURLWithAuth("test", "", vhostPort))
+			}).
+			ExpectResp([]byte("user-only")).
 			Ensure()
 	})
 
