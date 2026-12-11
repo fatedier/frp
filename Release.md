@@ -10,3 +10,4 @@
 * frps now closes a multiplexed connection that opens more than two streams before login or that does not complete login within 30 seconds, and bounds the time it spends writing pre-login error replies.
 * Fixed tcpmux httpconnect proxies ignoring `httpPassword` when `httpUser` was empty, so no authentication was performed; either configured field now enables authentication.
 * Updated yamux to v0.3.1, which rejects window updates that would overflow a stream's send window.
+* Fixed xtcp visitor `allowUsers` not being enforced when the hole punching session was created directly.
