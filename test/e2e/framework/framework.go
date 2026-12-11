@@ -225,6 +225,10 @@ func (f *Framework) PortByName(name string) int {
 	return f.usedPorts[name]
 }
 
+// AllocPort returns a free port for the current spec and releases it in AfterEach.
+// Call it from a spec or setup node, not from a Ginkgo container body: ports
+// allocated while the tree is built are released after the first spec, while
+// configs that captured them keep using the old value.
 func (f *Framework) AllocPort() int {
 	port := f.portAllocator.Get()
 	ExpectTrue(port > 0, "alloc port failed")
