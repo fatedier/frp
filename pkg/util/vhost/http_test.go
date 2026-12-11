@@ -2,6 +2,8 @@ package vhost
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -344,9 +346,9 @@ func TestCheckRouteAuthByRequest(t *testing.T) {
 		Password: "secret",
 	}
 
-	t.Run("accepts nil route config", func(t *testing.T) {
+	t.Run("rejects nil route config", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
-		require.True(t, checkRouteAuthByRequest(req, nil))
+		require.False(t, checkRouteAuthByRequest(req, nil))
 	})
 
 	t.Run("accepts route without credentials", func(t *testing.T) {
@@ -428,4 +430,128 @@ func TestGetRequestRouteUser(t *testing.T) {
 
 		require.Empty(t, getRequestRouteUser(req))
 	})
+}
+
+func TestHTTPUnroutedRequestDoesNotReusePooledConn(t *testing.T) {
+	type variant struct {
+		name            string
+		domain          string
+		location        string
+		routeByHTTPUser string
+		requestPath     string
+		requestHost     string
+		proxyStyle      bool
+	}
+
+	variants := []variant{
+		{
+			name:        "plain domain",
+			domain:      "private.example",
+			requestPath: "/",
+			requestHost: "private.example",
+		},
+		{
+			name:            "route by http user",
+			domain:          "private.example",
+			routeByHTTPUser: "alice",
+			requestPath:     "/",
+			requestHost:     "private.example",
+		},
+		{
+			name:        "location prefix",
+			domain:      "private.example",
+			location:    "/api",
+			requestPath: "/api",
+			requestHost: "private.example",
+		},
+		{
+			name:        "wildcard domain",
+			domain:      "*.example.com",
+			requestPath: "/",
+			requestHost: "test.example.com",
+		},
+		{
+			name:        "proxy style absolute uri",
+			domain:      "private.example",
+			requestPath: "/",
+			requestHost: "private.example",
+			proxyStyle:  true,
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			var backendRequests atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+				backendRequests.Add(1)
+				_, _ = rw.Write([]byte("protected"))
+			}))
+			defer backend.Close()
+
+			var dials atomic.Int32
+			rp := NewHTTPReverseProxy(HTTPReverseProxyOptions{}, NewRouters())
+			require.NoError(t, rp.Register(RouteConfig{
+				Domain:          tc.domain,
+				Location:        tc.location,
+				RouteByHTTPUser: tc.routeByHTTPUser,
+				Username:        "alice",
+				Password:        "secret",
+				CreateConnFn: func(string) (net.Conn, error) {
+					dials.Add(1)
+					return net.Dial("tcp", backend.Listener.Addr().String())
+				},
+			}))
+
+			first := newUnroutedTestRequest(tc.proxyStyle, tc.requestHost, tc.requestPath, true)
+			recorder := httptest.NewRecorder()
+			rp.ServeHTTP(recorder, first)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Equal(t, "protected", recorder.Body.String())
+			require.Equal(t, int32(1), backendRequests.Load())
+			require.Equal(t, int32(1), dials.Load())
+
+			// The transport keeps idle backend connections under the route's internal
+			// host name. A request that matches no route must not reuse one of them.
+			pooledHost := tc.domain + "." +
+				base64.StdEncoding.EncodeToString([]byte(tc.location)) + "." +
+				base64.StdEncoding.EncodeToString([]byte(tc.routeByHTTPUser)) + "." +
+				base64.StdEncoding.EncodeToString(nil)
+			second := newUnroutedTestRequest(tc.proxyStyle, pooledHost, tc.requestPath, false)
+			recorder = httptest.NewRecorder()
+			rp.ServeHTTP(recorder, second)
+
+			// Record every mismatch so a regression shows both the response and
+			// whether the backend was reached.
+			if recorder.Code != http.StatusNotFound {
+				t.Errorf("unrouted request status = %d, want %d", recorder.Code, http.StatusNotFound)
+			}
+			if !bytes.Equal(recorder.Body.Bytes(), getNotFoundPageContent()) {
+				t.Errorf("unrouted response body does not match the not-found page")
+			}
+			if got := backendRequests.Load(); got != 1 {
+				t.Errorf("backend request count = %d, want 1", got)
+			}
+			if got := dials.Load(); got != 1 {
+				t.Errorf("dial count = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func newUnroutedTestRequest(proxyStyle bool, host, path string, withAuth bool) *http.Request {
+	if proxyStyle {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
+		req.Host = host
+		if withAuth {
+			req.Header.Set("Proxy-Authorization", httppkg.BasicAuth("alice", "secret"))
+		}
+		return req
+	}
+
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = host
+	if withAuth {
+		req.SetBasicAuth("alice", "secret")
+	}
+	return req
 }
