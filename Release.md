@@ -1,3 +1,7 @@
+## Improvements
+
+* Reduced CPU and memory overhead when forwarding UDP packets with the binary codec.
+
 ## Fixes
 
 * Fixed a port allocation race in frps where two proxies could be assigned the same port when a proxy reused its reserved port.
