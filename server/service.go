@@ -63,9 +63,12 @@ import (
 
 const (
 	connReadTimeout       time.Duration = 10 * time.Second
-	connWriteTimeout      time.Duration = 5 * time.Second
 	vhostReadWriteTimeout time.Duration = 30 * time.Second
 )
+
+// connWriteTimeout bounds every response written before a control session is
+// established. It is a variable so tests can shorten it.
+var connWriteTimeout = 5 * time.Second
 
 var errControlReplaced = errors.New("control was replaced during login")
 
@@ -530,7 +533,7 @@ func (svr *Service) closeResources() {
 	svr.ctlManager.Close()
 }
 
-func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool, session io.Closer) {
+func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool, session io.Closer, gate *preLoginGate) {
 	xl := xlog.FromContextSafe(ctx)
 
 	acceptedConn, err := svr.acceptConnection(ctx, conn)
@@ -562,6 +565,12 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			}
 			if err == nil {
 				ctl, err = svr.RegisterControl(controlConn, m, internal, acceptedConn.wireProtocol, acceptedConn.udpPacketCodec, session)
+				if err == nil && gate != nil {
+					// Login succeeded. Mark the session before LoginResp is
+					// written below: the client may open visitor and work
+					// streams as soon as it reads that response.
+					gate.markLoggedIn()
+				}
 			}
 		}
 
@@ -606,18 +615,26 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			acceptedConn.wireProtocol,
 			acceptedConn.clientHelloPresent,
 		); err != nil {
-			_ = acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
-				Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
-			})
+			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+				return acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
+					Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
+				})
+			}); writeErr != nil {
+				xl.Warnf("write new work conn error response error: %v", writeErr)
+			}
 			conn.Close()
 		}
 	case *msg.NewVisitorConn:
 		if err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol); err != nil {
 			xl.Warnf("register visitor conn error: %v", err)
-			_ = acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
-				ProxyName: m.ProxyName,
-				Error:     util.GenerateResponseErrorString("register visitor conn error", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
-			})
+			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+				return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
+					ProxyName: m.ProxyName,
+					Error:     util.GenerateResponseErrorString("register visitor conn error", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
+				})
+			}); writeErr != nil {
+				xl.Warnf("write visitor conn error response error: %v", writeErr)
+			}
 			conn.Close()
 		} else {
 			_ = acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
@@ -815,18 +832,25 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 					frpConn.Close()
 					return
 				}
+				gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+					_ = session.Close()
+				})
 
 				for {
 					stream, err := session.AcceptStream()
 					if err != nil {
 						log.Debugf("accept new mux stream error: %v", err)
+						gate.close()
 						session.Close()
 						return
 					}
-					go svr.handleConnection(ctx, stream, internal, session)
+					if !gate.allowStream() {
+						continue
+					}
+					go svr.handleConnection(ctx, stream, internal, session, gate)
 				}
 			} else {
-				svr.handleConnection(ctx, frpConn, internal, nil)
+				svr.handleConnection(ctx, frpConn, internal, nil, nil)
 			}
 		}(ctx, c)
 	}
@@ -842,14 +866,23 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 		}
 		// Start a new goroutine to handle connection.
 		go func(ctx context.Context, frpConn *quic.Conn) {
+			gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+				_ = frpConn.CloseWithError(0, "")
+			})
 			for {
 				stream, err := frpConn.AcceptStream(context.Background())
 				if err != nil {
 					log.Debugf("accept new quic mux stream error: %v", err)
+					gate.close()
 					_ = frpConn.CloseWithError(0, "")
 					return
 				}
-				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil)
+				if !gate.allowStream() {
+					continue
+				}
+				// The QUIC connection itself bounds the streams, so no yamux
+				// session is passed to handleConnection.
+				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
 			}
 		}(context.Background(), c)
 	}
