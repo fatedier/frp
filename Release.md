@@ -6,3 +6,4 @@
 * Fixed `pprof_enable` in the legacy server configuration being ignored unless dashboard TLS was enabled.
 * xtcp now only serves QUIC connections from the peer address obtained during NAT hole punching.
 * Fixed frps delaying new WebSocket and KCP client connections while it waited for the first byte of an idle connection.
+* Fixed HTTP vhost requests that match no route being forwarded to the reverse proxy; they now receive a 404 response directly.
