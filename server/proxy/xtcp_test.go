@@ -27,6 +27,13 @@ import (
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
+func TestDefaultAllowUsers(t *testing.T) {
+	require.Equal(t, []string{"alice"}, defaultAllowUsers(nil, "alice"))
+	require.Equal(t, []string{"alice"}, defaultAllowUsers([]string{}, "alice"))
+	require.Equal(t, []string{"bob", "carol"}, defaultAllowUsers([]string{"bob", "carol"}, "alice"))
+	require.Equal(t, []string{"*"}, defaultAllowUsers([]string{"*"}, "alice"))
+}
+
 func TestWriteNatHoleSidUsesWireV2MessageFrame(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
