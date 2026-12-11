@@ -2,6 +2,7 @@ package port
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"sync"
@@ -9,23 +10,28 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
+const defaultBlockSize = 4
+
 type Allocator struct {
 	reserved sets.Set[int]
 	used     sets.Set[int]
 	mu       sync.Mutex
 }
 
-// NewAllocator return a port allocator for testing.
-// Example: from: 10, to: 20, mod 4, index 1
-// Reserved ports: 13, 17
+// NewAllocator assigns blocks of four ports in [from, to] to nodes in round-robin order.
+// For example, with ports 10-25 and two nodes, node 0 owns 10-13 and 18-21,
+// and node 1 owns 14-17 and 22-25.
 func NewAllocator(from int, to int, mod int, index int) *Allocator {
 	pa := &Allocator{
 		reserved: sets.New[int](),
 		used:     sets.New[int](),
 	}
+	if mod <= 0 || from > to || index < 0 || index >= mod {
+		return pa
+	}
 
 	for i := from; i <= to; i++ {
-		if i%mod == index {
+		if ((i-from)/defaultBlockSize)%mod == index {
 			pa.reserved.Insert(i)
 		}
 	}
@@ -52,53 +58,99 @@ func (pa *Allocator) GetByName(portName string) int {
 	pa.mu.Lock()
 	defer pa.mu.Unlock()
 
-	for range 20 {
+	for {
 		port := pa.getByRange(builder.rangePortFrom, builder.rangePortTo)
 		if port == 0 {
 			return 0
 		}
 
-		l, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
+		pa.used.Insert(port)
+		if isPortAvailable(port) {
+			return port
+		}
+	}
+}
+
+func isPortAvailable(port int) bool {
+	// On macOS a wildcard bind can succeed while the loopback address is in use.
+	for _, host := range []string{"0.0.0.0", "127.0.0.1"} {
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		l, err := net.Listen("tcp", addr)
 		if err != nil {
-			// Maybe not controlled by us, mark it used.
-			pa.used.Insert(port)
-			continue
+			return false
 		}
 		l.Close()
 
-		udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
+		udpAddr, err := net.ResolveUDPAddr("udp", addr)
 		if err != nil {
-			continue
+			return false
 		}
 		udpConn, err := net.ListenUDP("udp", udpAddr)
 		if err != nil {
-			// Maybe not controlled by us, mark it used.
-			pa.used.Insert(port)
-			continue
+			return false
 		}
 		udpConn.Close()
-
-		pa.used.Insert(port)
-		pa.reserved.Delete(port)
-		return port
 	}
-	return 0
+	return true
 }
 
 func (pa *Allocator) getByRange(from, to int) int {
-	if from <= 0 {
-		port, _ := pa.reserved.PopAny()
-		return port
-	}
-
-	// choose a random port between from - to
-	ports := pa.reserved.UnsortedList()
-	for _, port := range ports {
-		if port >= from && port <= to {
+	for port := range pa.reserved {
+		if from <= 0 || (port >= from && port <= to) {
+			pa.reserved.Delete(port)
 			return port
 		}
 	}
 	return 0
+}
+
+// GetConsecutive allocates an available run of count ports in ascending order.
+func (pa *Allocator) GetConsecutive(count int) []int {
+	if count <= 0 {
+		return nil
+	}
+	if count == 1 {
+		p := pa.Get()
+		if p <= 0 {
+			return nil
+		}
+		return []int{p}
+	}
+
+	pa.mu.Lock()
+	defer pa.mu.Unlock()
+
+	if pa.reserved.Len() < count {
+		return nil
+	}
+	starts := pa.reserved.UnsortedList()
+	rand.Shuffle(len(starts), func(i, j int) { starts[i], starts[j] = starts[j], starts[i] })
+
+nextStart:
+	for _, start := range starts {
+		for offset := range count {
+			if !pa.reserved.Has(start + offset) {
+				continue nextStart
+			}
+		}
+		for offset := range count {
+			p := start + offset
+			if !isPortAvailable(p) {
+				pa.reserved.Delete(p)
+				pa.used.Insert(p)
+				continue nextStart
+			}
+		}
+
+		ports := make([]int, count)
+		for offset := range ports {
+			ports[offset] = start + offset
+		}
+		pa.reserved.Delete(ports...)
+		pa.used.Insert(ports...)
+		return ports
+	}
+	return nil
 }
 
 func (pa *Allocator) Release(port int) {

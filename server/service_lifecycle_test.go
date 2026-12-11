@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -112,6 +113,77 @@ func TestNewServiceDoesNotLeakWebServerOnBindFailure(t *testing.T) {
 	require.ErrorContains(t, err, ln.Addr().String())
 	require.Nil(t, svr)
 	assertLifecyclePorts(t, []string{net.JoinHostPort(cfg.WebServer.Addr, fmt.Sprint(cfg.WebServer.Port))}, true)
+}
+
+func TestNewServiceReleasesListenersOnTransportFailure(t *testing.T) {
+	for _, protocol := range []string{"kcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			blocked, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer blocked.Close()
+			cfg := &v1.ServerConfig{BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1"}
+			require.NoError(t, cfg.Complete())
+
+			// Reserve both TCP ports together to keep the test addresses distinct.
+			var (
+				addresses = make([]string, 0, 2)
+				listeners = make([]net.Listener, 0, 2)
+			)
+			for _, port := range []*int{&cfg.TCPMuxHTTPConnectPort, &cfg.BindPort} {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = ln.Close() })
+				*port = ln.Addr().(*net.TCPAddr).Port
+				addresses = append(addresses, ln.Addr().String())
+				listeners = append(listeners, ln)
+			}
+			// No service starts until every reservation has been released.
+			for _, ln := range listeners {
+				require.NoError(t, ln.Close())
+			}
+			if protocol == "kcp" {
+				cfg.KCPBindPort = blocked.LocalAddr().(*net.UDPAddr).Port
+			} else {
+				cfg.QUICBindPort = blocked.LocalAddr().(*net.UDPAddr).Port
+				kcpReservation, err := net.ListenPacket("udp", "127.0.0.1:0")
+				require.NoError(t, err)
+				cfg.KCPBindPort = kcpReservation.LocalAddr().(*net.UDPAddr).Port
+				require.NoError(t, kcpReservation.Close())
+			}
+			svr, err := NewService(cfg)
+			if svr != nil {
+				defer svr.Close()
+			}
+			require.Nil(t, svr)
+			require.ErrorContains(t, err, "listen on "+protocol+" udp address")
+			assertLifecyclePorts(t, addresses, true)
+			if protocol == "quic" {
+				conn, err := net.ListenPacket("udp", net.JoinHostPort(cfg.BindAddr, fmt.Sprint(cfg.KCPBindPort)))
+				require.NoError(t, err, "KCP listener was not released")
+				require.NoError(t, conn.Close())
+			}
+		})
+	}
+}
+
+func TestNewServiceReleasesTCPMuxOnBindFailure(t *testing.T) {
+	blocked, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer blocked.Close()
+	cfg := &v1.ServerConfig{
+		BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1",
+		BindPort:              blocked.Addr().(*net.TCPAddr).Port,
+		TCPMuxHTTPConnectPort: freeLifecycleTCPPort(t),
+	}
+	require.NoError(t, cfg.Complete())
+	svr, err := NewService(cfg)
+	if svr != nil {
+		defer svr.Close()
+	}
+	require.Nil(t, svr)
+	require.ErrorContains(t, err, "create server listener error")
+	require.ErrorContains(t, err, blocked.Addr().String())
+	assertLifecyclePorts(t, []string{net.JoinHostPort(cfg.ProxyBindAddr, fmt.Sprint(cfg.TCPMuxHTTPConnectPort))}, true)
 }
 
 func countPortManagerWorkers(t *testing.T) int {
@@ -244,10 +316,16 @@ func TestNewServiceReleasesListenersOnWebServerFailure(t *testing.T) {
 				require.ErrorContains(t, err, "failed to find any PEM data in certificate input")
 			}
 			assertLifecyclePorts(t, tcpAddresses, true)
+			// quic-go closes its UDP socket asynchronously after Listener.Close.
 			for _, address := range udpAddresses {
-				conn, err := net.ListenPacket("udp", address)
-				require.NoError(t, err, "UDP listener %s was not released", address)
-				require.NoError(t, conn.Close())
+				require.Eventually(t, func() bool {
+					conn, err := net.ListenPacket("udp", address)
+					if err != nil {
+						return false
+					}
+					_ = conn.Close()
+					return true
+				}, 2*time.Second, 10*time.Millisecond, "UDP listener %s was not released", address)
 			}
 		})
 	}

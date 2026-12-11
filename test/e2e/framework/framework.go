@@ -225,6 +225,10 @@ func (f *Framework) PortByName(name string) int {
 	return f.usedPorts[name]
 }
 
+// AllocPort returns a free port for the current spec and releases it in AfterEach.
+// Call it from a spec or setup node, not from a Ginkgo container body: ports
+// allocated while the tree is built are released after the first spec, while
+// configs that captured them keep using the old value.
 func (f *Framework) AllocPort() int {
 	port := f.portAllocator.Get()
 	ExpectTrue(port > 0, "alloc port failed")
@@ -232,29 +236,11 @@ func (f *Framework) AllocPort() int {
 	return port
 }
 
-func (f *Framework) AllocPortExcludingRanges(ranges ...[2]int) int {
-	for range 1000 {
-		port := f.portAllocator.Get()
-		ExpectTrue(port > 0, "alloc port failed")
-
-		inExcludedRange := false
-		for _, portRange := range ranges {
-			if port >= portRange[0] && port <= portRange[1] {
-				inExcludedRange = true
-				break
-			}
-		}
-		if inExcludedRange {
-			f.portAllocator.Release(port)
-			continue
-		}
-
-		f.allocatedPorts = append(f.allocatedPorts, port)
-		return port
-	}
-
-	Failf("alloc port outside excluded ranges failed")
-	return 0
+func (f *Framework) AllocConsecutivePorts(count int) []int {
+	ports := f.portAllocator.GetConsecutive(count)
+	ExpectTrue(len(ports) == count, "alloc consecutive ports failed")
+	f.allocatedPorts = append(f.allocatedPorts, ports...)
+	return ports
 }
 
 func (f *Framework) RunServer(portName string, s server.Server) {

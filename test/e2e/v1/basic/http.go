@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -254,6 +255,51 @@ var _ = ginkgo.Describe("[Feature: HTTP]", func() {
 				r.HTTP().HTTPHost("normal.example.com").HTTPAuth("test", "test")
 			}).
 			Ensure()
+	})
+
+	ginkgo.It("HTTP vhost unrouted request is not forwarded to the backend", func() {
+		vhostHTTPPort := f.AllocPort()
+		serverConf := getDefaultServerConf(vhostHTTPPort)
+
+		var backendRequests atomic.Int32
+		backendPort := f.AllocPort()
+		f.RunServer("", httpserver.New(
+			httpserver.WithBindPort(backendPort),
+			httpserver.WithHandler(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+				backendRequests.Add(1)
+				_, _ = rw.Write([]byte("protected"))
+			})),
+		))
+
+		clientConf := consts.DefaultClientConfig
+		clientConf += fmt.Sprintf(`
+			[[proxies]]
+			name = "test"
+			type = "http"
+			localPort = %d
+			customDomains = ["normal.example.com"]
+			httpUser = "alice"
+			httpPassword = "secret"
+			`, backendPort)
+
+		f.RunProcesses(serverConf, []string{clientConf})
+
+		framework.NewRequestExpect(f).Explain("authenticated request reaches the backend").Port(vhostHTTPPort).
+			RequestModify(func(r *request.Request) {
+				r.HTTP().HTTPHost("normal.example.com").HTTPAuth("alice", "secret")
+			}).
+			ExpectResp([]byte("protected")).
+			Ensure()
+		framework.ExpectEqual(backendRequests.Load(), int32(1))
+
+		// The request matches no route, so it must be answered with 404 directly
+		// instead of being forwarded through a pooled backend connection.
+		framework.NewRequestExpect(f).Explain("unrouted request does not reach the backend").Port(vhostHTTPPort).
+			RequestModify(func(r *request.Request) {
+				r.HTTP().HTTPHost("normal.example.com...")
+			}).
+			Ensure(framework.ExpectResponseCode(http.StatusNotFound))
+		framework.ExpectEqual(backendRequests.Load(), int32(1))
 	})
 
 	ginkgo.It("Wildcard domain", func() {
