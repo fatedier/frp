@@ -21,7 +21,9 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -592,4 +594,122 @@ func (m *countingServerMetrics) closedClients() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.closeCount
+}
+
+type workConnRecorder struct {
+	*msg.Conn
+	requests atomic.Int64
+}
+
+func (r *workConnRecorder) WriteMsg(m msg.Message) error {
+	if _, ok := m.(*msg.ReqWorkConn); ok {
+		r.requests.Add(1)
+	}
+	return nil
+}
+
+func newPoolTestControl(t *testing.T, size int) (*Control, *workConnRecorder) {
+	t.Helper()
+	ctl, _ := newLifecycleTestControl(t, "pool", "client", newCountingServerMetrics())
+	ctl.poolCount = size
+	ctl.workConnCh = make(chan *proxy.WorkConn, size+workConnPoolCapacityOffset)
+	ctl.sessionCtx.ServerCfg.UserConnTimeout = 1
+	rec := &workConnRecorder{Conn: ctl.sessionCtx.Conn}
+	ctl.msgDispatcher = msg.NewDispatcher(rec)
+	manager := NewControlManager(registry.NewClientRegistry())
+	mustAddAndActivate(t, manager, ctl)
+	require.True(t, ctl.Start())
+	t.Cleanup(func() {
+		_ = ctl.Close()
+		ctl.WaitClosed()
+	})
+	synctest.Wait()
+	return ctl, rec
+}
+
+func supplyWorkConn(t *testing.T, ctl *Control) {
+	t.Helper()
+	conn := newDeadlineReadConn()
+	wc := proxy.NewWorkConn(msg.NewConn(conn, msg.NewV1ReadWriter(conn)))
+	require.NoError(t, ctl.manager.RegisterWorkConn(ctl, wc))
+}
+
+func TestWorkConnBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const pool, burst = 2, 128
+		ctl, rec := newPoolTestControl(t, pool)
+		require.Equal(t, pool, int(rec.requests.Load()))
+		for range pool {
+			supplyWorkConn(t, ctl)
+		}
+		results := make(chan error, burst)
+		for range burst {
+			go func() {
+				wc, err := ctl.GetWorkConn()
+				if wc != nil {
+					_ = wc.Close()
+				}
+				results <- err
+			}()
+		}
+		// Hold all replies until every miss is waiting.
+		synctest.Wait()
+		require.Equal(t, pool+burst, int(rec.requests.Load()))
+		for range burst {
+			supplyWorkConn(t, ctl)
+		}
+		for range burst {
+			require.NoError(t, <-results)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Equal(t, pool+burst, int(rec.requests.Load()))
+		require.Len(t, ctl.workConnCh, pool)
+	})
+}
+
+func TestWorkConnRefillAfterLostReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctl, rec := newPoolTestControl(t, 2)
+		supplyWorkConn(t, ctl)
+		// Use a spare just before the initial check. Its replacement
+		// is still in flight when the original deadline passes.
+		time.Sleep(900 * time.Millisecond)
+		wc, err := ctl.GetWorkConn()
+		require.NoError(t, err)
+		_ = wc.Close()
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 3, int(rec.requests.Load()))
+		supplyWorkConn(t, ctl)
+		// One initial dial never completes. Repair only that gap once.
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 4, int(rec.requests.Load()))
+		supplyWorkConn(t, ctl)
+		require.Len(t, ctl.workConnCh, 2)
+	})
+}
+
+func TestWorkConnLateInitialBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const pool = 2 * workConnPoolCapacityOffset
+		ctl, rec := newPoolTestControl(t, pool)
+		// All initial replies arrive after the check. Both batches must fit.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.Equal(t, cap(ctl.workConnCh), int(rec.requests.Load()))
+		for range cap(ctl.workConnCh) {
+			supplyWorkConn(t, ctl)
+		}
+		for range workConnPoolCapacityOffset {
+			wc, err := ctl.GetWorkConn()
+			require.NoError(t, err)
+			_ = wc.Close()
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Len(t, ctl.workConnCh, pool)
+		require.Equal(t, cap(ctl.workConnCh), int(rec.requests.Load()))
+	})
 }

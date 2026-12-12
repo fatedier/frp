@@ -403,6 +403,11 @@ type Control struct {
 	// work connections
 	workConnCh chan *proxy.WorkConn
 
+	// Protected by lifecycleMu. Only check for lost work connections when idle.
+	activeWorkConnRequests int
+	refillTimer            *time.Timer
+	refillAfter            time.Time
+
 	// proxies in one client
 	proxies map[string]proxy.Proxy
 
@@ -526,6 +531,7 @@ func (ctl *Control) startLocked() bool {
 		return false
 	}
 	ctl.state = controlStateRunning
+	ctl.activeWorkConnRequests++ // initial pool fill
 	go ctl.worker()
 	return true
 }
@@ -609,6 +615,12 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 		}
 	}()
 
+	ctl.lifecycleMu.Lock()
+	ctl.activeWorkConnRequests++
+	ctl.lifecycleMu.Unlock()
+	var replace bool
+	defer func() { ctl.finishWorkConnRequest(replace || err != nil) }()
+
 	var ok bool
 	// get a work connection from the pool
 	select {
@@ -618,8 +630,14 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 			return
 		}
 		xl.Debugf("get work connection from pool")
+		// Replace a consumed spare, but let surplus late arrivals drain.
+		if len(ctl.workConnCh) < ctl.poolCount {
+			replace = true
+			_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
+		}
 	default:
-		// no work connections available in the poll, send message to frpc to get more
+		// A miss already requests its own connection. Asking again on success
+		// would create one extra spare per concurrent miss.
 		if err := ctl.msgDispatcher.Send(&msg.ReqWorkConn{}); err != nil {
 			return nil, fmt.Errorf("control is already closed")
 		}
@@ -639,9 +657,68 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 		}
 	}
 
-	// When we get a work connection from pool, replace it with a new one.
-	_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
 	return
+}
+
+// A failed client dial has no reply. Check the idle reserve once after
+// allowing userConnTimeout for startup, replacements or late replies.
+// Successful misses alone must not keep pushing the deadline into the future.
+func (ctl *Control) finishWorkConnRequest(expectReply bool) {
+	ctl.lifecycleMu.Lock()
+	defer ctl.lifecycleMu.Unlock()
+	ctl.activeWorkConnRequests--
+	delay := time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second
+	if ctl.state != controlStateRunning || ctl.poolCount == 0 || delay <= 0 {
+		return
+	}
+	if expectReply || ctl.refillAfter.IsZero() {
+		ctl.refillAfter = time.Now().Add(delay)
+	}
+	ctl.scheduleWorkConnCheckLocked()
+}
+
+func (ctl *Control) scheduleWorkConnCheckLocked() {
+	if ctl.state == controlStateRunning && !ctl.refillAfter.IsZero() &&
+		ctl.activeWorkConnRequests == 0 && ctl.refillTimer == nil && len(ctl.workConnCh) < ctl.poolCount {
+		ctl.refillTimer = time.AfterFunc(time.Until(ctl.refillAfter), ctl.checkWorkConnPool)
+	}
+}
+
+func (ctl *Control) checkWorkConnPool() {
+	ctl.lifecycleMu.Lock()
+	if ctl.state != controlStateRunning || ctl.activeWorkConnRequests != 0 {
+		ctl.refillTimer = nil
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	if delay := time.Until(ctl.refillAfter); delay > 0 {
+		ctl.refillTimer.Reset(delay)
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	ctl.refillTimer = nil
+	ctl.refillAfter = time.Time{}
+	// A late original batch may still arrive. Bound the speculative
+	// top-up by the channel's existing headroom.
+	missing := min(ctl.poolCount-len(ctl.workConnCh), workConnPoolCapacityOffset)
+	// Enqueueing may block. Do not start a second check or hold the lock
+	// while sending, and never retry this repair without new activity.
+	ctl.activeWorkConnRequests++
+	ctl.lifecycleMu.Unlock()
+	ctl.requestWorkConns(missing)
+	ctl.lifecycleMu.Lock()
+	ctl.activeWorkConnRequests--
+	// Only intervening requests can have set a new deadline.
+	ctl.scheduleWorkConnCheckLocked()
+	ctl.lifecycleMu.Unlock()
+}
+
+func (ctl *Control) requestWorkConns(n int) {
+	for range n {
+		if err := ctl.msgDispatcher.Send(&msg.ReqWorkConn{}); err != nil {
+			return
+		}
+	}
 }
 
 func (ctl *Control) heartbeatWorker() {
@@ -695,14 +772,15 @@ func (ctl *Control) worker() {
 	go ctl.heartbeatWorker()
 	go ctl.msgDispatcher.Run()
 	go func() {
-		for i := 0; i < ctl.poolCount; i++ {
-			// Ignore the error: it means this control is already closing.
-			_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
-		}
+		defer ctl.finishWorkConnRequest(true)
+		ctl.requestWorkConns(ctl.poolCount)
 	}()
 
 	<-ctl.msgDispatcher.Done()
 	ctl.lifecycleMu.Lock()
+	if ctl.refillTimer != nil {
+		ctl.refillTimer.Stop()
+	}
 	if ctl.state == controlStateRunning {
 		ctl.state = controlStateClosing
 	}
