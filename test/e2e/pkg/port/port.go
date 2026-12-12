@@ -73,19 +73,32 @@ func (pa *Allocator) GetByName(portName string) int {
 
 func isPortAvailable(port int) bool {
 	// On macOS a wildcard bind can succeed while the loopback address is in use.
-	for _, host := range []string{"0.0.0.0", "127.0.0.1"} {
-		addr := net.JoinHostPort(host, strconv.Itoa(port))
-		l, err := net.Listen("tcp", addr)
+	// frpc and the test clients connect to 127.0.0.1, so a process holding the
+	// port on the IPv4 wildcard address would receive their connections. Probe
+	// that address and 127.0.0.1 with tcp4/udp4. frps binds 0.0.0.0 with "tcp",
+	// which uses the dual-stack [::] wildcard on macOS, so also probe the
+	// wildcard address with "tcp"/"udp" to catch IPv6-only listeners.
+	for _, probe := range []struct {
+		host       string
+		tcpNetwork string
+		udpNetwork string
+	}{
+		{"0.0.0.0", "tcp4", "udp4"},
+		{"127.0.0.1", "tcp4", "udp4"},
+		{"0.0.0.0", "tcp", "udp"},
+	} {
+		addr := net.JoinHostPort(probe.host, strconv.Itoa(port))
+		l, err := net.Listen(probe.tcpNetwork, addr)
 		if err != nil {
 			return false
 		}
 		l.Close()
 
-		udpAddr, err := net.ResolveUDPAddr("udp", addr)
+		udpAddr, err := net.ResolveUDPAddr(probe.udpNetwork, addr)
 		if err != nil {
 			return false
 		}
-		udpConn, err := net.ListenUDP("udp", udpAddr)
+		udpConn, err := net.ListenUDP(probe.udpNetwork, udpAddr)
 		if err != nil {
 			return false
 		}
