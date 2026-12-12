@@ -86,6 +86,7 @@ frp also offers a P2P connect mode.
     * [Bandwidth Limit](#bandwidth-limit)
         * [For Each Proxy](#for-each-proxy)
     * [TCP Stream Multiplexing](#tcp-stream-multiplexing)
+    * [Connect to frps over WSS](#connect-to-frps-over-wss)
     * [Support KCP Protocol](#support-kcp-protocol)
     * [Support QUIC Protocol](#support-quic-protocol)
     * [Connection Pooling](#connection-pooling)
@@ -903,6 +904,40 @@ You can disable this feature by modify `frps.toml` and `frpc.toml`:
 # frps.toml and frpc.toml, must be same
 transport.tcpMux = false
 ```
+
+### Connect to frps over WSS
+
+`frps` accepts WebSocket upgrades on `bindPort`, but it does not terminate the outer TLS connection for `wss` on that port. To use WSS, put a TLS-terminating reverse proxy in front of `frps` and forward WebSocket upgrades, including the `/~!frp` path, to its `bindPort`. Point `frpc` at the proxy's HTTPS port.
+
+For example, with Caddy and `frps` on the same host:
+
+```toml
+# frps.toml
+bindAddr = "127.0.0.1"
+bindPort = 7000
+auth.method = "token"
+auth.token = "replace-with-a-secret"
+```
+
+```caddyfile
+frp.example.com {
+    reverse_proxy 127.0.0.1:7000
+}
+```
+
+```toml
+# frpc.toml
+serverAddr = "frp.example.com"
+serverPort = 443
+transport.protocol = "wss"
+transport.tls.useSystemCa = true
+auth.method = "token"
+auth.token = "replace-with-a-secret"
+```
+
+Replace the hostname and token with your own values. Caddy needs a valid certificate for the hostname; for automatic certificates, its public DNS record and ports 80 and 443 must be reachable. `useSystemCa` verifies the proxy's certificate. For a private CA, use `transport.tls.trustedCaFile` to trust that CA instead.
+
+In this example TLS ends at Caddy, and the Caddy-to-frps connection is plain WebSocket on loopback. Leave `frps`'s `transport.tls.force` disabled: forcing frp-layer TLS rejects this connection. Keep the backend connection private, or protect it separately if the proxy and `frps` run on different hosts. Configure your normal `[[proxies]]` entries in `frpc.toml` as well.
 
 ### Support KCP Protocol
 
