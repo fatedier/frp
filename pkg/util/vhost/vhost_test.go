@@ -16,6 +16,8 @@ package vhost
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -114,6 +116,139 @@ func TestMuxerCheckAuthCalledWhenAnyCredentialConfigured(t *testing.T) {
 				_ = conn.Close()
 			case <-time.After(2 * time.Second):
 				t.Fatal("connection was not handed to the listener")
+			}
+		})
+	}
+}
+
+func TestMuxerCheckAuthRunsBeforeSuccessHook(t *testing.T) {
+	tests := []struct {
+		name           string
+		username       string
+		password       string
+		authOK         bool
+		authErr        error
+		hookErr        error
+		wantCalls      []string
+		wantAccepted   bool
+		wantPeerClosed bool
+	}{
+		{
+			name:           "auth denied skips successHook",
+			username:       "alice",
+			password:       "secret",
+			authOK:         false,
+			wantCalls:      []string{"checkAuth"},
+			wantPeerClosed: true,
+		},
+		{
+			name:           "auth error skips successHook",
+			username:       "alice",
+			password:       "secret",
+			authOK:         true,
+			authErr:        errors.New("auth failed"),
+			wantCalls:      []string{"checkAuth"},
+			wantPeerClosed: true,
+		},
+		{
+			name:         "auth success calls checkAuth then successHook",
+			username:     "alice",
+			password:     "secret",
+			authOK:       true,
+			wantCalls:    []string{"checkAuth", "successHook"},
+			wantAccepted: true,
+		},
+		{
+			name:           "successHook error closes connection without accepting",
+			username:       "alice",
+			password:       "secret",
+			authOK:         true,
+			hookErr:        errors.New("hook failed"),
+			wantCalls:      []string{"checkAuth", "successHook"},
+			wantPeerClosed: true,
+		},
+		{
+			name:         "no credentials configured skips checkAuth and runs successHook",
+			wantCalls:    []string{"successHook"},
+			wantAccepted: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			m := &Muxer{
+				timeout:        time.Second,
+				registryRouter: NewRouters(),
+				vhostFunc: func(c net.Conn) (net.Conn, map[string]string, error) {
+					return c, map[string]string{"Host": "example.com", "Path": "", "HTTPUser": ""}, nil
+				},
+			}
+			m.SetCheckAuthFunc(func(_ net.Conn, _, _ string, _ map[string]string) (bool, error) {
+				calls = append(calls, "checkAuth")
+				return tc.authOK, tc.authErr
+			})
+			m.SetSuccessHookFunc(func(_ net.Conn, _ map[string]string) error {
+				calls = append(calls, "successHook")
+				return tc.hookErr
+			})
+			l, err := m.Listen(context.Background(), &RouteConfig{
+				Domain:   "example.com",
+				Username: tc.username,
+				Password: tc.password,
+			})
+			require.NoError(t, err)
+
+			accepted := make(chan net.Conn, 1)
+			acceptDone := make(chan struct{})
+			go func() {
+				defer close(acceptDone)
+				if conn, acceptErr := l.Accept(); acceptErr == nil {
+					accepted <- conn
+				}
+			}()
+			t.Cleanup(func() {
+				_ = l.Close()
+				<-acceptDone
+				select {
+				case conn := <-accepted:
+					_ = conn.Close()
+				default:
+				}
+			})
+
+			client, server := net.Pipe()
+			defer client.Close()
+			require.NoError(t, client.SetReadDeadline(time.Now().Add(2*time.Second)))
+
+			handled := make(chan struct{})
+			go func() {
+				defer close(handled)
+				m.handle(server)
+			}()
+
+			select {
+			case <-handled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("muxer timed out while handling the connection")
+			}
+
+			require.Equal(t, tc.wantCalls, calls)
+
+			if tc.wantAccepted {
+				select {
+				case conn := <-accepted:
+					_ = conn.Close()
+				case <-time.After(2 * time.Second):
+					t.Fatal("connection was not handed to the listener")
+				}
+			}
+
+			if tc.wantPeerClosed {
+				buf := make([]byte, 1)
+				_, readErr := client.Read(buf)
+				require.ErrorIs(t, readErr, io.EOF)
+				require.Empty(t, accepted)
 			}
 		})
 	}

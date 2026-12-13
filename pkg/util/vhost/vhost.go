@@ -189,20 +189,20 @@ func (v *Muxer) handle(c net.Conn) {
 	}
 
 	xl := xlog.FromContextSafe(l.ctx)
-	if v.successHook != nil {
-		if err := v.successHook(c, reqInfoMap); err != nil {
-			xl.Infof("success func failure on vhost connection: %v", err)
-			_ = c.Close()
-			return
-		}
-	}
-
 	// if checkAuth func exists and a username or password is configured,
 	// then verify user access
 	if l.mux.checkAuth != nil && (l.username != "" || l.password != "") {
 		ok, err := l.mux.checkAuth(c, l.username, l.password, reqInfoMap)
 		if !ok || err != nil {
 			xl.Debugf("auth failed for user: %s", l.username)
+			_ = c.Close()
+			return
+		}
+	}
+
+	if v.successHook != nil {
+		if err := v.successHook(c, reqInfoMap); err != nil {
+			xl.Infof("success func failure on vhost connection: %v", err)
 			_ = c.Close()
 			return
 		}
