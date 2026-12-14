@@ -16,7 +16,6 @@ package net
 
 import (
 	"compress/gzip"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -69,9 +68,8 @@ func (gw *HTTPGzipWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Encoding", "gzip")
-	gz := gzip.NewWriter(w)
-	defer gz.Close()
-	gzr := gzipResponseWriter{Writer: gz, ResponseWriter: w}
+	gzr := &gzipResponseWriter{ResponseWriter: w}
+	defer gzr.Close()
 	gw.h.ServeHTTP(gzr, r)
 }
 
@@ -81,11 +79,45 @@ func MakeHTTPGzipHandler(h http.Handler) http.Handler {
 	}
 }
 
+// gzipResponseWriter decides whether to compress when the response header is
+// written. The wrapped handler may remove the Content-Encoding header set
+// above (since Go 1.23, http.FileServer and http.ServeContent do this for error
+// responses such as 404), and some statuses have no body, so only compress
+// when the header is still present and the status allows a body.
 type gzipResponseWriter struct {
-	io.Writer
 	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
 }
 
-func (w gzipResponseWriter) Write(b []byte) (int, error) {
-	return w.Writer.Write(b)
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader && code >= http.StatusOK {
+		w.wroteHeader = true
+		if bodyAllowedForStatus(code) && w.Header().Get("Content-Encoding") == "gzip" {
+			w.Header().Del("Content-Length")
+			w.gz = gzip.NewWriter(w.ResponseWriter)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.gz != nil {
+		return w.gz.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *gzipResponseWriter) Close() error {
+	if w.gz != nil {
+		return w.gz.Close()
+	}
+	return nil
+}
+
+func bodyAllowedForStatus(code int) bool {
+	return code != http.StatusNoContent && code != http.StatusNotModified
 }
