@@ -114,14 +114,14 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 		return false
 	}
 
-	doFooBarHTTPRequest := func(vhostPort int, host string) []string {
+	doFooBarHTTPRequest := func(vhostPort int) []string {
 		results := []string{}
 		var wait sync.WaitGroup
 		var mu sync.Mutex
 		expectFn := func() {
 			framework.NewRequestExpect(f).Port(vhostPort).
 				RequestModify(func(r *request.Request) {
-					r.HTTP().HTTPHost(host)
+					r.HTTP().HTTPHost("example.com")
 				}).
 				Ensure(validateFooBarResponse, func(resp *request.Response) bool {
 					mu.Lock()
@@ -554,13 +554,13 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 				close(recoveryRelease)
 			}
 			runFailureRecovery()
-			results := doFooBarHTTPRequest(vhostPort, "example.com")
+			results := doFooBarHTTPRequest(vhostPort)
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 
 			// Repeat the two-failure window to verify that recovery cleared the
 			// counter before another failure sequence began.
 			runFailureRecovery()
-			results = doFooBarHTTPRequest(vhostPort, "example.com")
+			results = doFooBarHTTPRequest(vhostPort)
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 
 			// Three failed responses reach MaxFailed and remove bar from the
@@ -578,7 +578,7 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			// HTTPProxy.Close unregisters the group route before frps reports
 			// offline. Only then assert that fresh data-plane requests use foo.
 			framework.ExpectNoError(waitForServerProxyStatus(dashboardPort, "bar", "offline", 5*time.Second))
-			results = doFooBarHTTPRequest(vhostPort, "example.com")
+			results = doFooBarHTTPRequest(vhostPort)
 			framework.ExpectContainElements(results, []string{"foo"})
 			framework.ExpectNotContainElements(results, []string{"bar"})
 
@@ -591,7 +591,7 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			close(release)
 			framework.ExpectNoError(waitForSignal(recoverySignals))
 			framework.ExpectNoError(waitForProxyStatus(proxyClient, "bar", "running"))
-			results = doFooBarHTTPRequest(vhostPort, "example.com")
+			results = doFooBarHTTPRequest(vhostPort)
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 		})
 	})

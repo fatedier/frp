@@ -218,7 +218,6 @@ func (r *Request) sendHTTPRequest(method, urlstr string, host string, headers ma
 		DialContext: (&net.Dialer{
 			Timeout:   time.Second,
 			KeepAlive: 30 * time.Second,
-			DualStack: true,
 		}).DialContext,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,

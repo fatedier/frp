@@ -218,13 +218,11 @@ func LoadConfigure(b []byte, c any, strict bool, formats ...string) error {
 
 // formatTOMLError extracts line/column information from TOML decode errors.
 func formatTOMLError(err error) error {
-	var decErr *toml.DecodeError
-	if errors.As(err, &decErr) {
+	if decErr, ok := errors.AsType[*toml.DecodeError](err); ok {
 		row, col := decErr.Position()
 		return fmt.Errorf("toml: line %d, column %d: %s", row, col, decErr.Error())
 	}
-	var strictErr *toml.StrictMissingError
-	if errors.As(err, &strictErr) {
+	if strictErr, ok := errors.AsType[*toml.StrictMissingError](err); ok {
 		return strictErr
 	}
 	return err
