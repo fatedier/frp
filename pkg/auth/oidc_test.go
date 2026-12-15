@@ -67,17 +67,25 @@ func TestPingAfterLoginWithDifferentSubjectFails(t *testing.T) {
 	r.Contains(err.Error(), "received different OIDC subject in login and ping")
 }
 
+func writeTestTokenResponse(w http.ResponseWriter, token string, expiresIn int) {
+	response := map[string]any{
+		"access_token": token,
+		"token_type":   "Bearer",
+	}
+	if expiresIn > 0 {
+		response["expires_in"] = expiresIn
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(response)
+}
+
 func TestOidcAuthProviderFallsBackWhenNoExpiry(t *testing.T) {
 	r := require.New(t)
 
 	var requestCount atomic.Int32
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		requestCount.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // test-only dummy token response
-			"access_token": "fresh-test-token",
-			"token_type":   "Bearer",
-		})
+		writeTestTokenResponse(w, "fresh-test-token", 0)
 	}))
 	defer tokenServer.Close()
 
@@ -117,12 +125,7 @@ func TestOidcAuthProviderCachesToken(t *testing.T) {
 	var requestCount atomic.Int32
 	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		requestCount.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // test-only dummy token response
-			"access_token": "cached-test-token",
-			"token_type":   "Bearer",
-			"expires_in":   3600,
-		})
+		writeTestTokenResponse(w, "cached-test-token", 3600)
 	}))
 	defer tokenServer.Close()
 
@@ -173,12 +176,7 @@ func TestOidcAuthProviderRetriesOnInitialFailure(t *testing.T) {
 			})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // test-only dummy token response
-			"access_token": "retry-test-token",
-			"token_type":   "Bearer",
-			"expires_in":   3600,
-		})
+		writeTestTokenResponse(w, "retry-test-token", 3600)
 	}))
 	defer tokenServer.Close()
 
