@@ -38,6 +38,11 @@ import (
 	"github.com/fatedier/frp/pkg/util/version"
 )
 
+const (
+	defaultConfigFile       = "./frpc.toml"
+	legacyDefaultConfigFile = "./frpc.ini"
+)
+
 var (
 	cfgFile          string
 	cfgDir           string
@@ -47,7 +52,7 @@ var (
 )
 
 func init() {
-	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "./frpc.ini", "config file of frpc")
+	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", defaultConfigFile, "config file of frpc")
 	rootCmd.PersistentFlags().StringVarP(&cfgDir, "config_dir", "", "", "config directory, run one frpc service for each file in config directory")
 	rootCmd.PersistentFlags().BoolVarP(&showVersion, "version", "v", false, "version of frpc")
 	rootCmd.PersistentFlags().BoolVarP(&strictConfigMode, "strict_config", "", true, "strict config parsing mode, unknown fields will cause an errors")
@@ -59,6 +64,9 @@ func init() {
 var rootCmd = &cobra.Command{
 	Use:   "frpc",
 	Short: "frpc is the client of frp (https://github.com/fatedier/frp)",
+	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		cfgFile = resolveConfigFile(cfgFile, cmd.Flags().Changed("config"))
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if showVersion {
 			fmt.Println(version.Full())
@@ -82,6 +90,22 @@ var rootCmd = &cobra.Command{
 		}
 		return nil
 	},
+}
+
+// resolveConfigFile keeps setups that rely on the old default working: when
+// -c is not given and ./frpc.toml does not exist, an existing ./frpc.ini is
+// used instead.
+func resolveConfigFile(path string, explicit bool) string {
+	if explicit {
+		return path
+	}
+	if _, err := os.Stat(defaultConfigFile); err == nil {
+		return path
+	}
+	if _, err := os.Stat(legacyDefaultConfigFile); err == nil {
+		return legacyDefaultConfigFile
+	}
+	return path
 }
 
 func runMultipleClients(cfgDir string, unsafeFeatures *security.UnsafeFeatures) error {
