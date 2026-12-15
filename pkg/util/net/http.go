@@ -15,9 +15,14 @@
 package net
 
 import (
+	"bufio"
 	"compress/gzip"
+	"io"
+	"maps"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fatedier/frp/pkg/util/util"
@@ -63,14 +68,28 @@ type HTTPGzipWrapper struct {
 }
 
 func (gw *HTTPGzipWrapper) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if r.Header.Get("Upgrade") != "" {
 		gw.h.ServeHTTP(w, r)
 		return
 	}
-	w.Header().Set("Content-Encoding", "gzip")
+	addVaryAcceptEncoding(w.Header())
+	if r.Method == http.MethodHead || !acceptsGzip(r) {
+		gw.h.ServeHTTP(w, r)
+		return
+	}
+
 	gzr := &gzipResponseWriter{ResponseWriter: w}
-	defer gzr.Close()
+	completed := false
+	defer func() {
+		if completed {
+			_ = gzr.Close()
+		} else {
+			// A panic must not turn a partial response into a valid gzip stream.
+			gzr.discard()
+		}
+	}()
 	gw.h.ServeHTTP(gzr, r)
+	completed = true
 }
 
 func MakeHTTPGzipHandler(h http.Handler) http.Handler {
@@ -79,31 +98,109 @@ func MakeHTTPGzipHandler(h http.Handler) http.Handler {
 	}
 }
 
-// gzipResponseWriter decides whether to compress when the response header is
-// written. The wrapped handler may remove the Content-Encoding header set
-// above (since Go 1.23, http.FileServer and http.ServeContent do this for error
-// responses such as 404), and some statuses have no body, so only compress
-// when the header is still present and the status allows a body.
+func addVaryAcceptEncoding(h http.Header) {
+	for _, value := range h.Values("Vary") {
+		for token := range strings.SplitSeq(value, ",") {
+			token = strings.Trim(token, " \t")
+			if token == "*" || strings.EqualFold(token, "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, value := range r.Header.Values("Accept-Encoding") {
+		for item := range strings.SplitSeq(value, ",") {
+			coding, weight, hasWeight := strings.Cut(item, ";")
+			coding = strings.Trim(coding, " \t")
+			if !strings.EqualFold(coding, "gzip") && !strings.EqualFold(coding, "x-gzip") {
+				continue
+			}
+			if !hasWeight || positiveGzipWeight(strings.Trim(weight, " \t")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RFC 9110 permits up to three fractional digits, all zero for a weight of one.
+func positiveGzipWeight(weight string) bool {
+	name, q, ok := strings.Cut(weight, "=")
+	if !ok || !strings.EqualFold(name, "q") {
+		return false
+	}
+	whole, fraction, _ := strings.Cut(q, ".")
+	if len(fraction) > 3 {
+		return false
+	}
+	for _, digit := range fraction {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	nonzero := strings.Trim(fraction, "0") != ""
+	return whole == "1" && !nonzero || whole == "0" && nonzero
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
+// gzipResponseWriter records the final status but delays committing it until
+// the first non-empty write, a flush, or the end of the handler.
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
+	snapshot    http.Header
+	code        int
 	wroteHeader bool
+	decided     bool
+	hijacked    bool
 }
 
 func (w *gzipResponseWriter) WriteHeader(code int) {
-	if !w.wroteHeader && code >= http.StatusOK {
-		w.wroteHeader = true
-		if bodyAllowedForStatus(code) && w.Header().Get("Content-Encoding") == "gzip" {
-			w.Header().Del("Content-Length")
-			w.gz = gzip.NewWriter(w.ResponseWriter)
-		}
+	if w.wroteHeader {
+		return
 	}
-	w.ResponseWriter.WriteHeader(code)
+	if code == http.StatusSwitchingProtocols {
+		w.wroteHeader = true
+		w.decided = true
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if code >= http.StatusContinue && code < http.StatusOK {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.wroteHeader = true
+	w.code = code
+	if !bodyAllowedForStatus(code) {
+		w.decided = true
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !w.decided {
+		w.snapshot = w.Header().Clone()
+	}
 }
 
 func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if len(b) == 0 {
+		if !w.wroteHeader {
+			// Freeze the headers now and defer compression until there is a body.
+			w.WriteHeader(http.StatusOK)
+		}
+		return 0, nil
+	}
 	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
+		w.wroteHeader = true
+		w.code = http.StatusOK
+	}
+	if !w.decided {
+		w.decide(b)
 	}
 	if w.gz != nil {
 		return w.gz.Write(b)
@@ -111,13 +208,133 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+func (w *gzipResponseWriter) decide(firstChunk []byte) {
+	hdr := w.snapshot
+	if hdr == nil {
+		hdr = w.Header()
+	}
+	if !bodyAllowedForStatus(w.code) || w.code == http.StatusPartialContent ||
+		hdr.Get("Content-Range") != "" || hdr.Get("Content-Encoding") != "" {
+		w.commitHeader()
+		return
+	}
+
+	if _, hasType := hdr["Content-Type"]; !hasType {
+		hdr.Set("Content-Type", http.DetectContentType(firstChunk))
+	}
+	addVaryAcceptEncoding(hdr)
+	hdr.Set("Content-Encoding", "gzip")
+	hdr.Del("Content-Length")
+	hdr.Del("Accept-Ranges")
+	w.commitHeader()
+
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(w.ResponseWriter)
+	w.gz = gz
+}
+
+func (w *gzipResponseWriter) commitHeader() {
+	w.decided = true
+	if w.snapshot == nil {
+		w.ResponseWriter.WriteHeader(w.code)
+		return
+	}
+
+	hdr := w.Header()
+	declared := w.snapshot.Values("Trailer")
+	var live http.Header
+	if len(declared) > 0 {
+		live = maps.Clone(hdr)
+	}
+
+	// Keep prefixed trailers live while restoring the ordinary headers in place.
+	for key := range hdr {
+		if !strings.HasPrefix(key, http.TrailerPrefix) {
+			delete(hdr, key)
+		}
+	}
+	for key, values := range w.snapshot {
+		if !strings.HasPrefix(key, http.TrailerPrefix) {
+			hdr[key] = values
+		}
+	}
+	w.snapshot = nil
+	w.ResponseWriter.WriteHeader(w.code)
+
+	// Apply declared trailers after the commit so they aren't also sent as headers.
+	for _, value := range declared {
+		for token := range strings.SplitSeq(value, ",") {
+			key := http.CanonicalHeaderKey(strings.Trim(token, " \t"))
+			if values, ok := live[key]; ok {
+				hdr[key] = values
+			} else {
+				delete(hdr, key)
+			}
+		}
+	}
+}
+
 func (w *gzipResponseWriter) Close() error {
+	if w.hijacked {
+		return nil
+	}
 	if w.gz != nil {
-		return w.gz.Close()
+		err := w.gz.Close()
+		w.discard()
+		return err
+	}
+	if !w.decided && w.wroteHeader {
+		w.commitHeader()
 	}
 	return nil
 }
 
+func (w *gzipResponseWriter) discard() {
+	if w.hijacked || w.gz == nil {
+		return
+	}
+	w.gz.Reset(io.Discard)
+	gzipWriterPool.Put(w.gz)
+	w.gz = nil
+}
+
+func (w *gzipResponseWriter) Flush() {
+	_ = w.FlushError()
+}
+
+func (w *gzipResponseWriter) FlushError() error {
+	if !w.decided {
+		if !w.wroteHeader {
+			w.wroteHeader = true
+			w.code = http.StatusOK
+		}
+		w.commitHeader()
+	}
+	if w.gz != nil {
+		if err := w.gz.Flush(); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if !w.decided && w.wroteHeader {
+		w.commitHeader()
+	}
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.hijacked = true
+		w.decided = true
+	}
+	return conn, rw, err
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func bodyAllowedForStatus(code int) bool {
-	return code != http.StatusNoContent && code != http.StatusNotModified
+	return (code < http.StatusContinue || code >= http.StatusOK) &&
+		code != http.StatusNoContent && code != http.StatusNotModified
 }
