@@ -56,7 +56,7 @@ func TestValidateDomainConfigForServerRejectsSubdomainHostCaseInsensitively(t *t
 		{
 			name:          "external domain",
 			subDomainHost: "frp.example.com",
-			customDomain: "victim.example.net",
+			customDomain:  "victim.example.net",
 		},
 		{
 			name:          "trailing dot custom domain",
