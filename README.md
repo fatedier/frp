@@ -1237,7 +1237,7 @@ customDomains = ["test2"]
 localPort = 8080
 ```
 
-In the above configuration - frps can be contacted on port 1337 with a HTTP CONNECT header such as:
+In the above configuration - frps can be contacted on port 1337 with an HTTP CONNECT header such as:
 
 ```
 CONNECT test1 HTTP/1.1\r\n\r\n
