@@ -193,15 +193,15 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.NoError(t, routers.Add("example.com.", "", "", "exact"))
 	require.NoError(t, routers.Add("*.example.com.", "/api", "", "wildcard"))
 
-	route, ok := routers.GetByRoute("example.com", "/", "")
+	route, ok := routers.getByRoute("example.com", "/", "")
 	require.True(t, ok)
 	require.Equal(t, "exact", route.payload)
 
-	route, ok = routers.GetByRoute("EXAMPLE.COM.", "/", "")
+	route, ok = routers.getByRoute("EXAMPLE.COM.", "/", "")
 	require.True(t, ok)
 	require.Equal(t, "exact", route.payload)
 
-	route, ok = routers.GetByRoute("www.example.com.", "/api/users", "")
+	route, ok = routers.getByRoute("www.example.com.", "/api/users", "")
 	require.True(t, ok)
 	require.Equal(t, "wildcard", route.payload)
 
@@ -210,7 +210,7 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.Equal(t, "exact", route.payload)
 
 	routers.Del("example.com", "", "")
-	_, ok = routers.GetByRoute("example.com.", "/", "")
+	_, ok = routers.getByRoute("example.com.", "/", "")
 	require.False(t, ok)
 }
 
