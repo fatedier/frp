@@ -205,7 +205,9 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "wildcard", route.payload)
 
-	require.Equal(t, "exact", routers.Get("example.com."))
+	route, ok = routers.Get("example.com.", "/", "") 	
+	require.True(t, ok) 	
+	require.Equal(t, "exact", route.payload)
 
 	routers.Del("example.com", "", "")
 	_, ok = routers.GetByRoute("example.com.", "/", "")
@@ -276,6 +278,6 @@ func TestRoutersConcurrentGetByRouteAndAdd(t *testing.T) {
 
 	close(errCh)
 	for err := range errCh {
-		require.True(t, ok)
+		require.NoError(t, err)
 	}
 }
