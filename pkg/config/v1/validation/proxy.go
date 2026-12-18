@@ -78,9 +78,9 @@ func validateDomainConfigForClient(c *v1.DomainConfig) error {
 }
 
 func validateDomainConfigForServer(c *v1.DomainConfig, s *v1.ServerConfig) error {
-	subDomainHost := strings.ToLower(s.SubDomainHost)
+	subDomainHost := strings.TrimSuffix(strings.ToLower(s.SubDomainHost), ".")
 	for _, domain := range c.CustomDomains {
-		canonicalDomain := strings.ToLower(domain)
+		canonicalDomain := strings.TrimSuffix(strings.ToLower(domain), ".")
 		if subDomainHost != "" && len(strings.Split(subDomainHost, ".")) < len(strings.Split(canonicalDomain, ".")) {
 			if strings.HasSuffix(canonicalDomain, "."+subDomainHost) {
 				return fmt.Errorf("custom domain [%s] should not belong to subdomain host [%s]", domain, s.SubDomainHost)
