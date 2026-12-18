@@ -205,8 +205,8 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "wildcard", route.payload)
 
-	route, ok = routers.Get("example.com.", "/", "") 	
-	require.True(t, ok) 	
+	route, ok = routers.Get("example.com.", "/", "")
+	require.True(t, ok)
 	require.Equal(t, "exact", route.payload)
 
 	routers.Del("example.com", "", "")
