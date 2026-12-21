@@ -3,6 +3,7 @@ package vhost
 import (
 	"cmp"
 	"errors"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -41,7 +42,12 @@ func normalizeDomain(domain string) string {
 	// A bracketed IPv6 literal ("[::1]") and the bare address ("::1")
 	// denote the same host; CanonicalHost returns the bare form.
 	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
-		domain = domain[1 : len(domain)-1]
+		// Only a valid IPv6 literal loses its brackets. A bracketed DNS
+		// or wildcard name (e.g. "[*.example.com]") must stay as-is so
+		// it cannot become an ordinary route and bypass domain checks.
+		if inner := domain[1 : len(domain)-1]; strings.Contains(inner, ":") && net.ParseIP(inner) != nil {
+			domain = inner
+		}
 	}
 	return domain
 }
