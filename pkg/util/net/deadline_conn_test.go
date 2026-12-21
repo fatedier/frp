@@ -80,11 +80,12 @@ func TestReadDeadlineConnInterruptedReadKeepsStreamUsable(t *testing.T) {
 func TestReadDeadlineConnFutureDeadline(t *testing.T) {
 	conn, peer := newCompressedPipe(t)
 
-	require.NoError(t, conn.SetDeadline(time.Now().Add(50*time.Millisecond)))
 	start := time.Now()
+	deadline := start.Add(50 * time.Millisecond)
+	require.NoError(t, conn.SetDeadline(deadline))
 	_, err := conn.Read(make([]byte, 16))
 	requireTimeout(t, err)
-	require.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond)
+	require.False(t, time.Now().Before(deadline), "read returned before the deadline")
 
 	// Reads keep failing while the deadline is in the past.
 	_, err = conn.Read(make([]byte, 16))
