@@ -66,7 +66,9 @@ func CanonicalHost(host string) (string, error) {
 	// SplitHostPort above removes them when a port is present. Strip them
 	// so both forms canonicalise to the same host.
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
+		if inner := host[1 : len(host)-1]; strings.Contains(inner, ":") && net.ParseIP(inner) != nil {
+			host = inner
+		}
 	}
 	return host, nil
 }
