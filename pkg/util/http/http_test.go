@@ -35,6 +35,8 @@ func TestCanonicalHost(t *testing.T) {
 		{host: "::1", want: "::1"},
 		{host: "[2001:DB8::1]", want: "2001:db8::1"},
 		{host: "[2001:DB8::1]:443", want: "2001:db8::1"},
+		{host: "[example.com]", want: "[example.com]"},
+		{host: "[*.example.com]", want: "[*.example.com]"},
 	}
 	for _, tt := range tests {
 		got, err := CanonicalHost(tt.host)
