@@ -58,6 +58,35 @@ func TestValidateDomainConfigForServerRejectsSubdomainHostCaseInsensitively(t *t
 			subDomainHost: "frp.example.com",
 			customDomain:  "victim.example.net",
 		},
+		{
+			name:          "trailing dot custom domain",
+			subDomainHost: "frp.example.com",
+			customDomain:  "victim.frp.example.com.",
+			wantErr:       true,
+		},
+		{
+			name:          "trailing dot subdomain host",
+			subDomainHost: "frp.example.com.",
+			customDomain:  "victim.frp.example.com",
+			wantErr:       true,
+		},
+		{
+			name:          "trailing dot wildcard domain",
+			subDomainHost: "frp.example.com",
+			customDomain:  "*.frp.example.com.",
+			wantErr:       true,
+		},
+		{
+			name:          "mixed case trailing dot domains",
+			subDomainHost: "FRP.Example.Com.",
+			customDomain:  "victim.FRP.example.com.",
+			wantErr:       true,
+		},
+		{
+			name:          "external trailing dot domain",
+			subDomainHost: "frp.example.com",
+			customDomain:  "victim.example.net.",
+		},
 	}
 
 	for _, tt := range tests {

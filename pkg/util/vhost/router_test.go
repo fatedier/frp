@@ -188,6 +188,32 @@ func TestRoutersGetByRouteNoMatch(t *testing.T) {
 	}
 }
 
+func TestRoutersTrailingDotDomain(t *testing.T) {
+	routers := NewRouters()
+	require.NoError(t, routers.Add("example.com.", "", "", "exact"))
+	require.NoError(t, routers.Add("*.example.com.", "/api", "", "wildcard"))
+
+	route, ok := routers.getByRoute("example.com", "/", "")
+	require.True(t, ok)
+	require.Equal(t, "exact", route.payload)
+
+	route, ok = routers.getByRoute("EXAMPLE.COM.", "/", "")
+	require.True(t, ok)
+	require.Equal(t, "exact", route.payload)
+
+	route, ok = routers.getByRoute("www.example.com.", "/api/users", "")
+	require.True(t, ok)
+	require.Equal(t, "wildcard", route.payload)
+
+	route, ok = routers.Get("example.com.", "/", "")
+	require.True(t, ok)
+	require.Equal(t, "exact", route.payload)
+
+	routers.Del("example.com", "", "")
+	_, ok = routers.getByRoute("example.com.", "/", "")
+	require.False(t, ok)
+}
+
 func TestRoutersConcurrentGetByRouteAndAdd(t *testing.T) {
 	routers := NewRouters()
 	require.NoError(t, routers.Add("*.example.com", "/api", "", "wildcard"))
