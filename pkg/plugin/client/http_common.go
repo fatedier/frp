@@ -18,7 +18,9 @@ package client
 
 import (
 	"context"
+	"io"
 	stdlog "log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"time"
@@ -118,7 +120,16 @@ func (p *httpBridgePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
 	if p.useSourceRemoteAddr && connInfo.SrcAddr != nil {
 		wrapConn.SetRemoteAddr(connInfo.SrcAddr)
 	}
-	_ = p.l.PutConn(wrapConn)
+
+	var conn net.Conn = wrapConn
+	if connInfo.Conn != io.ReadWriteCloser(connInfo.UnderlyingConn) {
+		// net/http interrupts pending reads with a past read deadline, for
+		// example on hijack and at the end of each request. Readers such as the
+		// one used for compression keep that timeout error forever, so handle
+		// read deadlines above them instead of on the underlying connection.
+		conn = netpkg.NewReadDeadlineConn(wrapConn)
+	}
+	_ = p.l.PutConn(conn)
 }
 
 func (p *httpBridgePlugin) Close() error {

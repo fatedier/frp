@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/onsi/ginkgo/v2"
 	pp "github.com/pires/go-proxyproto"
 
@@ -288,6 +290,142 @@ var _ = ginkgo.Describe("[Feature: Client-Plugins]", func() {
 			}).
 			ExpectResp([]byte("test")).
 			Ensure()
+	})
+
+	ginkgo.It("https2http websocket with compression", func() {
+		generator := &cert.SelfSignedCertGenerator{}
+		artifacts, err := generator.Generate("example.com")
+		framework.ExpectNoError(err)
+		crtPath := f.WriteTempFile("server.crt", string(artifacts.Cert))
+		keyPath := f.WriteTempFile("server.key", string(artifacts.Key))
+
+		serverConf := consts.DefaultServerConfig
+		vhostHTTPSPort := f.AllocPort()
+		serverConf += fmt.Sprintf(`
+		vhostHTTPSPort = %d
+		`, vhostHTTPSPort)
+
+		localPort := f.AllocPort()
+		clientConf := consts.DefaultClientConfig + fmt.Sprintf(`
+		[[proxies]]
+		name = "https2http"
+		type = "https"
+		customDomains = ["example.com"]
+		transport.useCompression = true
+		[proxies.plugin]
+		type = "https2http"
+		localAddr = "127.0.0.1:%d"
+		crtPath = "%s"
+		keyPath = "%s"
+		`, localPort, crtPath, keyPath)
+
+		upgrader := websocket.Upgrader{}
+		localServer := httpserver.New(
+			httpserver.WithBindPort(localPort),
+			httpserver.WithHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				c, err := upgrader.Upgrade(w, req, nil)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				for {
+					mt, message, err := c.ReadMessage()
+					if err != nil {
+						return
+					}
+					if err := c.WriteMessage(mt, message); err != nil {
+						return
+					}
+				}
+			})),
+		)
+		f.RunServer("", localServer)
+
+		f.RunProcesses(serverConf, []string{clientConf})
+
+		dialer := websocket.Dialer{
+			NetDial: func(network, _ string) (net.Conn, error) {
+				return net.Dial(network, net.JoinHostPort("127.0.0.1", strconv.Itoa(vhostHTTPSPort)))
+			},
+			TLSClientConfig: &tls.Config{
+				ServerName:         "example.com",
+				InsecureSkipVerify: true,
+			},
+			HandshakeTimeout: 5 * time.Second,
+		}
+		c, _, err := dialer.Dial("wss://example.com/", nil)
+		framework.ExpectNoError(err)
+		defer c.Close()
+
+		for i := range 3 {
+			content := fmt.Sprintf("%s-%d", consts.TestString, i)
+			framework.ExpectNoError(c.NetConn().SetDeadline(time.Now().Add(5 * time.Second)))
+			framework.ExpectNoError(c.WriteMessage(websocket.TextMessage, []byte(content)))
+			_, msg, err := c.ReadMessage()
+			framework.ExpectNoError(err)
+			framework.ExpectEqualValues(content, string(msg))
+		}
+	})
+
+	ginkgo.It("https2http keep-alive requests with compression", func() {
+		generator := &cert.SelfSignedCertGenerator{}
+		artifacts, err := generator.Generate("example.com")
+		framework.ExpectNoError(err)
+		crtPath := f.WriteTempFile("server.crt", string(artifacts.Cert))
+		keyPath := f.WriteTempFile("server.key", string(artifacts.Key))
+
+		serverConf := consts.DefaultServerConfig
+		vhostHTTPSPort := f.AllocPort()
+		serverConf += fmt.Sprintf(`
+		vhostHTTPSPort = %d
+		`, vhostHTTPSPort)
+
+		localPort := f.AllocPort()
+		clientConf := consts.DefaultClientConfig + fmt.Sprintf(`
+		[[proxies]]
+		name = "https2http"
+		type = "https"
+		customDomains = ["example.com"]
+		transport.useCompression = true
+		[proxies.plugin]
+		type = "https2http"
+		localAddr = "127.0.0.1:%d"
+		crtPath = "%s"
+		keyPath = "%s"
+		`, localPort, crtPath, keyPath)
+
+		localServer := httpserver.New(
+			httpserver.WithBindPort(localPort),
+			httpserver.WithHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				_, _ = w.Write([]byte(req.URL.Path))
+			})),
+		)
+		f.RunServer("", localServer)
+
+		f.RunProcesses(serverConf, []string{clientConf})
+
+		// Send several requests over one TLS connection, so each one after the
+		// first reuses the work connection after net/http finished a request.
+		conn, err := tls.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(vhostHTTPSPort)), &tls.Config{
+			ServerName:         "example.com",
+			InsecureSkipVerify: true,
+		})
+		framework.ExpectNoError(err)
+		defer conn.Close()
+		framework.ExpectNoError(conn.SetDeadline(time.Now().Add(10 * time.Second)))
+
+		br := bufio.NewReader(conn)
+		for i := range 3 {
+			path := fmt.Sprintf("/req-%d", i)
+			_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: example.com\r\n\r\n", path)
+			framework.ExpectNoError(err)
+			resp, err := http.ReadResponse(br, nil)
+			framework.ExpectNoError(err)
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			framework.ExpectNoError(err)
+			framework.ExpectEqualValues(path, string(body))
+		}
 	})
 
 	ginkgo.It("https2https", func() {
