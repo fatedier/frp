@@ -214,6 +214,27 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRoutersIPv6Domain(t *testing.T) {
+	routers := NewRouters()
+	require.NoError(t, routers.Add("[::1]", "", "", "bracketed"))
+	require.NoError(t, routers.Add("2001:db8::1", "", "", "bare"))
+
+	for _, host := range []string{"::1", "[::1]"} {
+		route, ok := routers.getByRoute(host, "/", "")
+		require.True(t, ok, host)
+		require.Equal(t, "bracketed", route.payload)
+	}
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]"} {
+		route, ok := routers.getByRoute(host, "/", "")
+		require.True(t, ok, host)
+		require.Equal(t, "bare", route.payload)
+	}
+
+	routers.Del("::1", "", "")
+	_, ok := routers.getByRoute("[::1]", "/", "")
+	require.False(t, ok)
+}
+
 func TestRoutersConcurrentGetByRouteAndAdd(t *testing.T) {
 	routers := NewRouters()
 	require.NoError(t, routers.Add("*.example.com", "/api", "", "wildcard"))
