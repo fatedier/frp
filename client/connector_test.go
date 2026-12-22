@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	fmux "github.com/fatedier/yamux"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/quic-go/quic-go/qlogwriter"
@@ -32,7 +33,19 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/transport"
+	"github.com/fatedier/frp/pkg/util/xlog"
 )
+
+func TestConnectorYamuxConfig(t *testing.T) {
+	c := &defaultConnectorImpl{ctx: t.Context(), cfg: &v1.ClientCommonConfig{}}
+	c.cfg.Transport.TCPMuxKeepaliveInterval = 17
+	cfg := c.yamuxConfig()
+	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
+	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
+	require.Equal(t, 17*time.Second, cfg.KeepAliveInterval)
+	require.IsType(t, xlog.LogWriter{}, cfg.LogOutput)
+	require.NoError(t, fmux.VerifyConfig(cfg))
+}
 
 func TestNewConnector(t *testing.T) {
 	for _, protocol := range []string{"quic", "QuIc", "tcp", "kcp", "websocket", "wss", ""} {

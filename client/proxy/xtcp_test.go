@@ -17,15 +17,26 @@
 package proxy
 
 import (
+	"io"
 	"net"
 	"testing"
 	"time"
 
+	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
+
+func TestXTCPProxyYamuxConfig(t *testing.T) {
+	cfg := newXTCPYamuxConfig()
+	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
+	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
+	require.Equal(t, 10*time.Second, cfg.KeepAliveInterval)
+	require.Equal(t, io.Discard, cfg.LogOutput)
+	require.NoError(t, fmux.VerifyConfig(cfg))
+}
 
 func TestReadNatHoleSidUsesSelectedWireProtocol(t *testing.T) {
 	for _, tc := range []struct {

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/fatedier/golib/net/mux"
+	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
@@ -38,11 +39,23 @@ import (
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/util"
+	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/proxy"
 	"github.com/fatedier/frp/server/registry"
 	"github.com/fatedier/frp/server/visitor"
 )
+
+func TestServiceYamuxConfig(t *testing.T) {
+	svr := &Service{cfg: &v1.ServerConfig{}}
+	svr.cfg.Transport.TCPMuxKeepaliveInterval = 19
+	cfg := svr.yamuxConfig(t.Context())
+	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
+	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
+	require.Equal(t, 19*time.Second, cfg.KeepAliveInterval)
+	require.IsType(t, xlog.LogWriter{}, cfg.LogOutput)
+	require.NoError(t, fmux.VerifyConfig(cfg))
+}
 
 func TestWriteWithDeadlineTimesOutAndClearsDeadline(t *testing.T) {
 	serverConn, clientConn := net.Pipe()

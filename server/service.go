@@ -786,6 +786,11 @@ func (ac *acceptedConnection) handleClientHello(conn net.Conn, wireConn *wire.Co
 	return nil
 }
 
+func (svr *Service) yamuxConfig(ctx context.Context) *fmux.Config {
+	interval := time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
+	return netpkg.NewYamuxConfig(interval, xlog.NewTraceWriter(xlog.FromContextSafe(ctx)))
+}
+
 // HandleListener accepts connections from client and call handleConnection to handle them.
 // If internal is true, it means that this listener is used for internal communication like ssh tunnel gateway.
 // TODO(fatedier): Pass some parameters of listener/connection through context to avoid passing too many parameters.
@@ -821,12 +826,7 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 			}
 
 			if lo.FromPtr(svr.cfg.Transport.TCPMux) && !internal {
-				fmuxCfg := fmux.DefaultConfig()
-				fmuxCfg.KeepAliveInterval = time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
-				// Use trace level for yamux logs
-				fmuxCfg.LogOutput = xlog.NewTraceWriter(xlog.FromContextSafe(ctx))
-				fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-				session, err := fmux.Server(frpConn, fmuxCfg)
+				session, err := fmux.Server(frpConn, svr.yamuxConfig(ctx))
 				if err != nil {
 					log.Warnf("failed to create mux connection: %v", err)
 					frpConn.Close()

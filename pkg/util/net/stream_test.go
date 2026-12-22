@@ -188,9 +188,9 @@ func TestCompressionConnDeadlinesDuringClose(t *testing.T) {
 	})
 }
 
-func newYamuxStreamPair(t *testing.T) (*yamux.Stream, *yamux.Stream) {
+func newYamuxStreamPair(t *testing.T) (*yamux.Stream, *yamux.Stream, uint32) {
 	t.Helper()
-	cfg := yamux.DefaultConfig()
+	cfg := NewYamuxConfig(30*time.Second, io.Discard)
 	cfg.EnableKeepAlive = false
 	cfg.StreamCloseTimeout = 2 * time.Second
 	left, right := net.Pipe()
@@ -204,7 +204,7 @@ func newYamuxStreamPair(t *testing.T) (*yamux.Stream, *yamux.Stream) {
 	require.NoError(t, err)
 	peer, err := server.AcceptStream()
 	require.NoError(t, err)
-	return stream, peer
+	return stream, peer, cfg.InitialStreamWindowSize
 }
 
 // Signal once the codec holds its I/O lock and has reached the stream.
@@ -234,11 +234,11 @@ func TestCompressionConnYamuxClose(t *testing.T) {
 		{name: "flow-controlled-write", blockWrite: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stream, peer := newYamuxStreamPair(t)
+			stream, peer, initialWindow := newYamuxStreamPair(t)
 			defer peer.Close()
 			if tc.blockWrite {
-				// Exhaust the send window. The peer never reads or returns credit.
-				_, err := stream.Write(make([]byte, yamux.DefaultConfig().MaxStreamWindowSize))
+				// The peer never reads, so the window cannot grow beyond its initial size.
+				_, err := stream.Write(make([]byte, initialWindow))
 				require.NoError(t, err)
 			}
 			started := make(chan struct{})
@@ -274,7 +274,7 @@ func TestCompressionConnYamuxClose(t *testing.T) {
 }
 
 func TestCompressionConnYamuxGracefulClose(t *testing.T) {
-	left, right := newYamuxStreamPair(t)
+	left, right, _ := newYamuxStreamPair(t)
 	conn, peer := WithCompressionConn(left), WithCompressionConn(right)
 	defer peer.Close()
 	_, err := io.WriteString(conn, "payload")
