@@ -71,15 +71,15 @@ func (sv *STCPVisitor) handleConn(userConn net.Conn) {
 		tunnelErr = err
 		return
 	}
-	defer visitorConn.Close()
 
-	remote, recycleFn, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
+	remote, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
 	if err != nil {
+		_ = visitorConn.Close()
 		xl.Warnf("wrapVisitorConn error: %v", err)
 		tunnelErr = err
 		return
 	}
-	defer recycleFn()
+	defer remote.Close()
 
 	libio.Join(userConn, remote)
 }

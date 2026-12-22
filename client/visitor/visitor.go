@@ -17,12 +17,9 @@ package visitor
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"time"
-
-	libio "github.com/fatedier/golib/io"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
@@ -200,18 +197,16 @@ func (v *BaseVisitor) dialRawVisitorConn(cfg *v1.VisitorBaseConfig) (net.Conn, e
 	return visitorConn, nil
 }
 
-func wrapVisitorConn(conn io.ReadWriteCloser, cfg *v1.VisitorBaseConfig) (io.ReadWriteCloser, func(), error) {
-	rwc := conn
+func wrapVisitorConn(conn net.Conn, cfg *v1.VisitorBaseConfig) (net.Conn, error) {
 	if cfg.Transport.UseEncryption {
 		var err error
-		rwc, err = libio.WithEncryption(rwc, []byte(cfg.SecretKey))
+		conn, err = netpkg.WithEncryptionConn(conn, []byte(cfg.SecretKey))
 		if err != nil {
-			return nil, func() {}, fmt.Errorf("create encryption stream error: %v", err)
+			return nil, fmt.Errorf("create encryption stream error: %w", err)
 		}
 	}
-	recycleFn := func() {}
 	if cfg.Transport.UseCompression {
-		rwc, recycleFn = libio.WithCompressionFromPool(rwc)
+		conn = netpkg.WithCompressionConn(conn)
 	}
-	return rwc, recycleFn, nil
+	return conn, nil
 }

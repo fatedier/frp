@@ -69,8 +69,9 @@ func NewStaticFilePlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 }
 
 func (sp *StaticFilePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
-	_ = sp.l.PutConn(wrapConn)
+	if err := sp.l.PutConn(connInfo.Conn); err != nil {
+		_ = connInfo.Conn.Close()
+	}
 }
 
 func (sp *StaticFilePlugin) Name() string {

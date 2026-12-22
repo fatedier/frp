@@ -182,16 +182,16 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 		return
 	}
 
-	muxConnRWCloser, recycleFn, err := wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
+	muxConn, err := wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
 		xl.Errorf("%v", err)
 		tunnelConn.Close()
 		tunnelErr = err
 		return
 	}
-	defer recycleFn()
+	defer muxConn.Close()
 
-	_, _, errs := libio.Join(userConn, muxConnRWCloser)
+	_, _, errs := libio.Join(userConn, muxConn)
 	xl.Debugf("join connections closed")
 	if len(errs) > 0 {
 		xl.Tracef("join connections errors: %v", errs)

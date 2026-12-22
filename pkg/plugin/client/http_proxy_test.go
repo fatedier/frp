@@ -68,10 +68,7 @@ func TestHTTPProxyHandleFragmentedConnectMethod(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 
-	go hp.Handle(context.Background(), &ConnectionInfo{
-		Conn:           serverConn,
-		UnderlyingConn: serverConn,
-	})
+	go hp.Handle(context.Background(), &ConnectionInfo{Conn: serverConn})
 
 	require.NoError(clientConn.SetDeadline(time.Now().Add(5 * time.Second)))
 

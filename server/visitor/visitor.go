@@ -16,12 +16,9 @@ package visitor
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"slices"
 	"sync"
-
-	libio "github.com/fatedier/golib/io"
 
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
@@ -85,19 +82,18 @@ func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey 
 			return
 		}
 
-		var rwc io.ReadWriteCloser = conn
+		// On failure the service still needs the raw connection to send NewVisitorConnResp.
 		if useEncryption {
-			if rwc, err = libio.WithEncryption(rwc, []byte(l.sk)); err != nil {
-				err = fmt.Errorf("create encryption connection failed: %v", err)
+			if conn, err = netpkg.WithEncryptionConn(conn, []byte(l.sk)); err != nil {
+				err = fmt.Errorf("create encryption connection failed: %w", err)
 				return
 			}
 		}
 		if useCompression {
-			rwc = libio.WithCompression(rwc)
+			conn = netpkg.WithCompressionConn(conn)
 		}
-		visitorConn := netpkg.WrapReadWriteCloserToConn(rwc, conn)
-		err = l.l.PutConn(&wireProtocolConn{
-			Conn:           visitorConn,
+		err = l.l.TryPutConn(&wireProtocolConn{
+			Conn:           conn,
 			wireProtocol:   wireProtocol,
 			udpPacketCodec: udpPacketCodec,
 		})

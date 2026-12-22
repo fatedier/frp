@@ -15,12 +15,13 @@
 package net
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
-
-	"github.com/fatedier/golib/errors"
 )
+
+var errListenerFull = errors.New("put conn error: listener is full")
 
 // InternalListener is a listener that can be used to accept connections from
 // other goroutines.
@@ -45,17 +46,27 @@ func (l *InternalListener) Accept() (net.Conn, error) {
 }
 
 func (l *InternalListener) PutConn(conn net.Conn) error {
-	err := errors.PanicToError(func() {
-		select {
-		case l.acceptCh <- conn:
-		default:
-			conn.Close()
-		}
-	})
-	if err != nil {
+	err := l.TryPutConn(conn)
+	if err == errListenerFull {
+		_ = conn.Close()
+		return nil
+	}
+	return err
+}
+
+// TryPutConn leaves ownership with the caller if the listener is closed or full.
+func (l *InternalListener) TryPutConn(conn net.Conn) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
 		return fmt.Errorf("put conn error: listener is closed")
 	}
-	return nil
+	select {
+	case l.acceptCh <- conn:
+		return nil
+	default:
+		return errListenerFull
+	}
 }
 
 func (l *InternalListener) Close() error {
