@@ -264,6 +264,23 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 	}
 }
 
+// The server limits the uncompressed payload, above encryption and compression.
+func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
+	transport := pxy.configurer.GetBaseConfig().Transport
+	if transport.UseEncryption {
+		encrypted, err := netpkg.WithEncryptionConn(conn, pxy.encryptionKey)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("create encryption stream error: %w", err)
+		}
+		conn = encrypted
+	}
+	if transport.UseCompression {
+		conn = netpkg.WithCompressionConn(conn)
+	}
+	return limit.NewConn(conn, pxy.GetLimiter()), nil
+}
+
 // HandleUserTCPConnection is used for incoming user TCP connections.
 func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 	xl := xlog.FromContextSafe(pxy.Context())
@@ -289,27 +306,15 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 	if err != nil {
 		return
 	}
-	defer workConn.Close()
 
-	var local io.ReadWriteCloser = workConn
 	xl.Tracef("handler user tcp connection, use_encryption: %t, use_compression: %t",
 		cfg.Transport.UseEncryption, cfg.Transport.UseCompression)
-	if cfg.Transport.UseEncryption {
-		local, err = libio.WithEncryption(local, pxy.encryptionKey)
-		if err != nil {
-			xl.Errorf("create encryption stream error: %v", err)
-			return
-		}
+	local, err := pxy.wrapWorkConn(workConn)
+	if err != nil {
+		xl.Errorf("wrap work connection: %v", err)
+		return
 	}
-	if cfg.Transport.UseCompression {
-		var recycleFn func()
-		local, recycleFn = libio.WithCompressionFromPool(local)
-		defer recycleFn()
-	}
-
-	if pxy.GetLimiter() != nil {
-		local = libio.WrapReadWriteCloser(limit.NewReader(local, pxy.GetLimiter()), limit.NewWriter(local, pxy.GetLimiter()), local.Close)
-	}
+	defer local.Close()
 
 	xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
 		workConn.RemoteAddr().String(), userConn.LocalAddr().String(), userConn.RemoteAddr().String())

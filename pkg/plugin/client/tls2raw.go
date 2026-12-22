@@ -25,7 +25,6 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/transport"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -57,8 +56,7 @@ func NewTLS2RawPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin, 
 func (p *TLS2RawPlugin) Handle(ctx context.Context, connInfo *ConnectionInfo) {
 	xl := xlog.FromContextSafe(ctx)
 
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
-	tlsConn := tls.Server(wrapConn, p.tlsConfig)
+	tlsConn := tls.Server(connInfo.Conn, p.tlsConfig)
 
 	if err := tlsConn.Handshake(); err != nil {
 		xl.Warnf("tls handshake error: %v", err)

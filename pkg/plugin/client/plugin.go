@@ -17,7 +17,6 @@ package client
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 
@@ -55,8 +54,8 @@ func Create(pluginName string, pluginCtx PluginContext, options v1.ClientPluginO
 }
 
 type ConnectionInfo struct {
-	Conn           io.ReadWriteCloser
-	UnderlyingConn net.Conn
+	// The plugin is responsible for closing Conn.
+	Conn net.Conn
 
 	ProxyProtocolHeader *pp.Header
 	SrcAddr             net.Addr

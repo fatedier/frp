@@ -34,8 +34,11 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fatedier/frp/pkg/config/types"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	clientplugin "github.com/fatedier/frp/pkg/plugin/client"
+	"github.com/fatedier/frp/pkg/util/limit"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	serverproxy "github.com/fatedier/frp/server/proxy"
@@ -43,8 +46,27 @@ import (
 
 const workConnTimeout = 5 * time.Second
 
+func newWorkProxy(t *testing.T, plugin v1.TypedClientPluginOptions, transport v1.ProxyTransport) *BaseProxy {
+	t.Helper()
+	pxy := &BaseProxy{
+		ctx:           t.Context(),
+		xl:            xlog.New(),
+		encryptionKey: []byte("work-conn-test"),
+		limiter:       limit.NewBandwidthLimiter(transport.BandwidthLimit.Bytes()),
+		baseCfg: &v1.ProxyBaseConfig{
+			Transport:    transport,
+			ProxyBackend: v1.ProxyBackend{Plugin: plugin},
+		},
+	}
+	require.NoError(t, pxy.Run())
+	t.Cleanup(pxy.Close)
+	return pxy
+}
+
 func forEachWorkTransport(t *testing.T, plugin v1.TypedClientPluginOptions, test func(*testing.T, *BaseProxy)) {
 	t.Helper()
+	bandwidth, err := types.NewBandwidthQuantity("1MB")
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name      string
 		transport v1.ProxyTransport
@@ -52,25 +74,14 @@ func forEachWorkTransport(t *testing.T, plugin v1.TypedClientPluginOptions, test
 		{"compression", v1.ProxyTransport{UseCompression: true}},
 		{"encryption", v1.ProxyTransport{UseEncryption: true}},
 		{"both", v1.ProxyTransport{UseCompression: true, UseEncryption: true}},
+		{"both-with-limit", v1.ProxyTransport{UseCompression: true, UseEncryption: true, BandwidthLimit: bandwidth}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pxy := &BaseProxy{
-				ctx:           t.Context(),
-				xl:            xlog.New(),
-				encryptionKey: []byte("work-conn-test"),
-				baseCfg: &v1.ProxyBaseConfig{
-					Transport:    tc.transport,
-					ProxyBackend: v1.ProxyBackend{Plugin: plugin},
-				},
-			}
-			require.NoError(t, pxy.Run())
-			t.Cleanup(pxy.Close)
-			test(t, pxy)
+			test(t, newWorkProxy(t, plugin, tc.transport))
 		})
 	}
 }
 
-// Pair frpc's pooled compression path with the non-pooled frps HTTP path.
 // Read StartWorkConn before handing the raw client connection to frpc.
 func newWorkConnPair(t *testing.T, pxy *BaseProxy) (net.Conn, net.Conn, *msg.StartWorkConn) {
 	t.Helper()
@@ -102,7 +113,7 @@ func newWorkConnPair(t *testing.T, pxy *BaseProxy) (net.Conn, net.Conn, *msg.Sta
 	})
 	require.NoError(t, err)
 	t.Cleanup(frps.Close)
-	peer, err := frps.(*serverproxy.HTTPProxy).GetRealConn("127.0.0.1:1234")
+	peer, err := frps.(*serverproxy.HTTPProxy).GetRealConn("192.0.2.1:1234")
 	require.NoError(t, err)
 	t.Cleanup(func() { peer.Close() })
 	var start msg.StartWorkConn
@@ -113,15 +124,9 @@ func newWorkConnPair(t *testing.T, pxy *BaseProxy) (net.Conn, net.Conn, *msg.Sta
 func TestWorkConnReadDeadlineRecovery(t *testing.T) {
 	forEachWorkTransport(t, v1.TypedClientPluginOptions{}, func(t *testing.T, pxy *BaseProxy) {
 		raw, peer, _ := newWorkConnPair(t, pxy)
-		stream, recycle, err := pxy.wrapWorkConn(raw, pxy.encryptionKey)
+		client, err := pxy.wrapWorkConn(raw, pxy.encryptionKey)
 		require.NoError(t, err)
-		t.Cleanup(func() {
-			stream.Close()
-			if recycle != nil {
-				recycle()
-			}
-		})
-		client := netpkg.WrapReadWriteCloserToConn(stream, raw)
+		t.Cleanup(func() { client.Close() })
 		// Bound the test even when both read deadlines have been cleared.
 		timer := time.AfterFunc(workConnTimeout, func() { raw.Close() })
 		t.Cleanup(func() { timer.Stop() })
@@ -201,6 +206,53 @@ func newHTTPPluginConn(t *testing.T, pxy *BaseProxy) (net.Conn, *timeoutObserver
 		}
 	})
 	return conn, observer
+}
+
+type closeObserverPlugin struct {
+	clientplugin.Plugin
+	closed chan net.Conn
+}
+
+func (p *closeObserverPlugin) Handle(ctx context.Context, info *clientplugin.ConnectionInfo) {
+	// Observe completion of the outer Close, after the compression codec is recycled.
+	conn := info.Conn
+	info.Conn = netpkg.WrapCloseNotifyConn(conn, func(error) { p.closed <- conn })
+	p.Plugin.Handle(ctx, info)
+}
+
+func TestHTTPSPluginForwardsSourceAndRecyclesConn(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Forwarded-For", r.Header.Get("X-Forwarded-For"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+	pxy := newWorkProxy(t, v1.TypedClientPluginOptions{
+		Type:                v1.PluginHTTPS2HTTP,
+		ClientPluginOptions: &v1.HTTPS2HTTPPluginOptions{LocalAddr: backend.Listener.Addr().String()},
+	}, v1.ProxyTransport{UseEncryption: true, UseCompression: true})
+	closed := make(chan net.Conn, 1)
+	pxy.proxyPlugin = &closeObserverPlugin{Plugin: pxy.proxyPlugin, closed: closed}
+	conn, _ := newHTTPPluginConn(t, pxy)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend.URL, nil)
+	require.NoError(t, err)
+	req.Close = true
+	require.NoError(t, req.Write(conn))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	require.Equal(t, "192.0.2.1", resp.Header.Get("X-Forwarded-For"))
+
+	select {
+	case stream := <-closed:
+		_, err = stream.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		_, err = stream.Write([]byte("after close"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	case <-time.After(workConnTimeout):
+		t.Fatal("plugin did not close its compressed connection")
+	}
 }
 
 func servePluginBackend(w http.ResponseWriter, r *http.Request) {

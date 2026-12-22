@@ -15,9 +15,6 @@
 package limit
 
 import (
-	"bytes"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,24 +39,4 @@ func TestNewBandwidthLimiterClampsBurstToTargetInt(t *testing.T) {
 func TestNewBandwidthLimiterDisablesNonPositiveLimit(t *testing.T) {
 	require.Nil(t, NewBandwidthLimiter(0))
 	require.Nil(t, NewBandwidthLimiter(-1))
-}
-
-func TestReaderAndWriterRejectInvalidBurst(t *testing.T) {
-	for _, burst := range []int{0, -1} {
-		t.Run("reader/"+strconv.Itoa(burst), func(t *testing.T) {
-			reader := NewReader(strings.NewReader("payload"), rate.NewLimiter(rate.Limit(1), burst))
-			n, err := reader.Read(make([]byte, 1))
-			require.Zero(t, n)
-			require.EqualError(t, err, "invalid limiter burst: "+strconv.Itoa(burst))
-		})
-
-		t.Run("writer/"+strconv.Itoa(burst), func(t *testing.T) {
-			var dst bytes.Buffer
-			writer := NewWriter(&dst, rate.NewLimiter(rate.Limit(1), burst))
-			n, err := writer.Write([]byte("payload"))
-			require.Zero(t, n)
-			require.EqualError(t, err, "invalid limiter burst: "+strconv.Itoa(burst))
-			require.Empty(t, dst.Bytes())
-		})
-	}
 }

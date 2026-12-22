@@ -114,11 +114,13 @@ func newHTTPBridgeReverseProxy(
 }
 
 func (p *httpBridgePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
+	conn := connInfo.Conn
 	if p.useSourceRemoteAddr && connInfo.SrcAddr != nil {
-		wrapConn.SetRemoteAddr(connInfo.SrcAddr)
+		conn = netpkg.WithRemoteAddr(conn, connInfo.SrcAddr)
 	}
-	_ = p.l.PutConn(wrapConn)
+	if err := p.l.PutConn(conn); err != nil {
+		_ = conn.Close()
+	}
 }
 
 func (p *httpBridgePlugin) Close() error {

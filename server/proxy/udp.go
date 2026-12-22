@@ -17,20 +17,16 @@ package proxy
 import (
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"reflect"
 	"strconv"
 	"time"
 
 	"github.com/fatedier/golib/errors"
-	libio "github.com/fatedier/golib/io"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/udp"
-	"github.com/fatedier/frp/pkg/util/limit"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/server/metrics"
 )
 
@@ -198,37 +194,32 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 				}
 				continue
 			}
-			// close the old workConn and replace it with a new one
-			if pxy.workConn != nil {
-				pxy.workConn.Close()
-			}
-
-			var rwc io.ReadWriteCloser = workConn
-			if pxy.cfg.Transport.UseEncryption {
-				rwc, err = libio.WithEncryption(rwc, pxy.encryptionKey)
-				if err != nil {
-					xl.Errorf("create encryption stream error: %v", err)
-					workConn.Close()
-					continue
-				}
-			}
-			if pxy.cfg.Transport.UseCompression {
-				rwc = libio.WithCompression(rwc)
-			}
-
-			if pxy.GetLimiter() != nil {
-				rwc = libio.WrapReadWriteCloser(limit.NewReader(rwc, pxy.GetLimiter()), limit.NewWriter(rwc, pxy.GetLimiter()), rwc.Close)
-			}
-
-			pxy.workConn = netpkg.WrapReadWriteCloserToConn(rwc, workConn)
-			// Plain UDP payload follows the negotiated wire protocol for message framing.
-			payloadRW, err := msg.NewUDPPacketReadWriter(pxy.workConn, pxy.wireProtocol, pxy.udpPacketCodec)
+			workConn, err = pxy.wrapWorkConn(workConn)
 			if err != nil {
-				xl.Errorf("create UDP packet read writer: %v", err)
-				pxy.workConn.Close()
+				xl.Errorf("wrap work connection: %v", err)
 				continue
 			}
-			payloadConn := msg.NewConn(pxy.workConn, payloadRW)
+
+			// Plain UDP payload follows the negotiated wire protocol for message framing.
+			payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.wireProtocol, pxy.udpPacketCodec)
+			if err != nil {
+				xl.Errorf("create UDP packet read writer: %v", err)
+				_ = workConn.Close()
+				continue
+			}
+			pxy.mu.Lock()
+			if pxy.isClosed {
+				pxy.mu.Unlock()
+				_ = workConn.Close()
+				return
+			}
+			oldConn := pxy.workConn
+			pxy.workConn = workConn
+			pxy.mu.Unlock()
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
+			payloadConn := msg.NewConn(workConn, payloadRW)
 			ctx, cancel := context.WithCancel(context.Background())
 			go workConnReaderFn(payloadConn)
 			go workConnSenderFn(payloadConn, ctx)

@@ -30,7 +30,6 @@ import (
 	libnet "github.com/fatedier/golib/net"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
 )
 
@@ -72,32 +71,33 @@ func (hp *HTTPProxy) Name() string {
 }
 
 func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
-
-	sc, rd := libnet.NewSharedConn(wrapConn)
+	conn := connInfo.Conn
+	sc, rd := libnet.NewSharedConn(conn)
 	firstBytes := make([]byte, len(http.MethodConnect))
-	_ = wrapConn.SetReadDeadline(time.Now().Add(httpProxyReadHeaderTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(httpProxyReadHeaderTimeout))
 	_, err := io.ReadFull(rd, firstBytes)
 	if err != nil {
-		_ = wrapConn.SetReadDeadline(time.Time{})
-		wrapConn.Close()
+		_ = conn.SetReadDeadline(time.Time{})
+		_ = conn.Close()
 		return
 	}
 
 	if strings.EqualFold(string(firstBytes), http.MethodConnect) {
 		bufRd := bufio.NewReader(sc)
 		request, err := http.ReadRequest(bufRd)
-		_ = wrapConn.SetReadDeadline(time.Time{})
+		_ = conn.SetReadDeadline(time.Time{})
 		if err != nil {
-			wrapConn.Close()
+			_ = conn.Close()
 			return
 		}
-		hp.handleConnectReq(request, libio.WrapReadWriteCloser(bufRd, wrapConn, wrapConn.Close))
+		hp.handleConnectReq(request, libio.WrapReadWriteCloser(bufRd, conn, conn.Close))
 		return
 	}
 
-	_ = wrapConn.SetReadDeadline(time.Time{})
-	_ = hp.l.PutConn(sc)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err := hp.l.PutConn(sc); err != nil {
+		_ = sc.Close()
+	}
 }
 
 func (hp *HTTPProxy) Close() error {
