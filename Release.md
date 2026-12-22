@@ -1,3 +1,7 @@
+## Improvements
+
+* Upgraded yamux to v0.4.0 with pooled segmented receive buffers and dynamic stream receive windows (512 KiB to 6 MiB) to reduce memory usage and improve keepalive stability under high load.
+
 ## Fixes
 
 * Fixed frps sending duplicate work connection requests on pool misses during bursts, which could overflow the pool and log `work connection pool is full, discarding` errors.

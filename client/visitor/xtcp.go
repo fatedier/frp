@@ -334,6 +334,10 @@ func NewKCPTunnelSession() TunnelSession {
 	return &KCPTunnelSession{}
 }
 
+func newXTCPYamuxConfig() *fmux.Config {
+	return netpkg.NewYamuxConfig(10*time.Second, io.Discard)
+}
+
 func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
 	listenConn.Close()
 	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
@@ -347,11 +351,7 @@ func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) er
 		return fmt.Errorf("create kcp connection from udp connection error: %v", err)
 	}
 
-	fmuxCfg := fmux.DefaultConfig()
-	fmuxCfg.KeepAliveInterval = 10 * time.Second
-	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-	fmuxCfg.LogOutput = io.Discard
-	session, err := fmux.Client(remote, fmuxCfg)
+	session, err := fmux.Client(remote, newXTCPYamuxConfig())
 	if err != nil {
 		remote.Close()
 		return fmt.Errorf("initial client session error: %v", err)

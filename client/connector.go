@@ -94,10 +94,13 @@ type defaultConnectorImpl struct {
 	closeOnce  sync.Once
 }
 
+func (c *defaultConnectorImpl) yamuxConfig() *fmux.Config {
+	interval := time.Duration(c.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
+	return netpkg.NewYamuxConfig(interval, xlog.NewTraceWriter(xlog.FromContextSafe(c.ctx)))
+}
+
 // Open establishes a shared yamux session when TCPMux is enabled.
 func (c *defaultConnectorImpl) Open() error {
-	xl := xlog.FromContextSafe(c.ctx)
-
 	if !lo.FromPtr(c.cfg.Transport.TCPMux) {
 		return nil
 	}
@@ -107,12 +110,7 @@ func (c *defaultConnectorImpl) Open() error {
 		return err
 	}
 
-	fmuxCfg := fmux.DefaultConfig()
-	fmuxCfg.KeepAliveInterval = time.Duration(c.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
-	// Use trace level for yamux logs
-	fmuxCfg.LogOutput = xlog.NewTraceWriter(xl)
-	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-	session, err := fmux.Client(conn, fmuxCfg)
+	session, err := fmux.Client(conn, c.yamuxConfig())
 	if err != nil {
 		conn.Close()
 		return err

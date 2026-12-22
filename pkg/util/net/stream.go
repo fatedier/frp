@@ -21,7 +21,18 @@ import (
 	"time"
 
 	libio "github.com/fatedier/golib/io"
+	fmux "github.com/fatedier/yamux"
 )
+
+// NewYamuxConfig lets busy streams grow their receive windows up to 6 MiB.
+func NewYamuxConfig(keepAliveInterval time.Duration, logOutput io.Writer) *fmux.Config {
+	cfg := fmux.DefaultConfig()
+	cfg.InitialStreamWindowSize = 512 * 1024
+	cfg.MaxStreamWindowSize = 6 * 1024 * 1024
+	cfg.KeepAliveInterval = keepAliveInterval
+	cfg.LogOutput = logOutput
+	return cfg
+}
 
 // WithEncryptionConn encrypts the stream and leaves deadlines and addresses on conn.
 func WithEncryptionConn(conn net.Conn, key []byte) (net.Conn, error) {
