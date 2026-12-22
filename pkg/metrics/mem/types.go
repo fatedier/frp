@@ -82,6 +82,7 @@ type ServerStatistics struct {
 
 type Collector interface {
 	GetServer() *ServerStats
+	GetAllProxies() []*ProxyStats
 	GetProxiesByType(proxyType string) []*ProxyStats
 	GetProxiesByTypeAndName(proxyType string, proxyName string) *ProxyStats
 	GetProxyByName(proxyName string) *ProxyStats
