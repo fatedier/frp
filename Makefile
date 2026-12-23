@@ -2,12 +2,12 @@ export PATH := $(PATH):`go env GOPATH`/bin
 export GO111MODULE=on
 LDFLAGS := -s -w
 # Preserve an explicit environment override for the benchmark runner's own tag detection.
-bench: NOWEB_TAG := $(NOWEB_TAG)
+bench bench-e2e-quick bench-e2e: NOWEB_TAG := $(NOWEB_TAG)
 NOWEB_TAG = $(shell [ ! -d web/frps/dist ] || [ ! -d web/frpc/dist ] && echo ',noweb')
 FRP_COMPAT_BASELINE_COUNT ?= 8
 FRP_COMPAT_FLOOR_VERSION ?= 0.61.0
 
-.PHONY: web web-ci frps-web frpc-web frps frpc bench bench-compare e2e-compatibility-smoke e2e-compatibility e2e-compatibility-floor
+.PHONY: web web-ci frps-web frpc-web frps frpc bench bench-compare bench-e2e-quick bench-e2e e2e-compatibility-smoke e2e-compatibility e2e-compatibility-floor
 
 all: env fmt web build
 
@@ -59,6 +59,12 @@ bench:
 
 bench-compare:
 	./hack/run-bench.sh --compare "$(OLD)" "$(NEW)" $(BENCHSTAT_ARGS)
+
+bench-e2e-quick:
+	./hack/run-bench-e2e.sh --mode=quick
+
+bench-e2e:
+	./hack/run-bench-e2e.sh --mode=docker
 
 e2e:
 	./hack/run-e2e.sh

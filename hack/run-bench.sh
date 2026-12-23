@@ -27,7 +27,7 @@ if [ "${1:-}" = "--compare" ]; then
 
     # Newer benchstat splits tables on every differing file header by default.
     if benchstat -h 2>&1 | grep -q '^[[:space:]]*-ignore '; then
-        set -- -ignore frp-commit,frp-branch,go-version "$@"
+        set -- -ignore frp-commit,frp-branch,go-version,frp-version,bench-mode,gomaxprocs "$@"
     fi
     exec benchstat "$@" "$old" "$new"
 fi
