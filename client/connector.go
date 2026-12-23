@@ -90,6 +90,9 @@ type defaultConnectorImpl struct {
 	ctx context.Context
 	cfg *v1.ClientCommonConfig
 
+	tlsMu           sync.Mutex
+	cachedTLSConfig *tls.Config
+
 	muxSession *fmux.Session
 	closeOnce  sync.Once
 }
@@ -132,30 +135,37 @@ func (c *defaultConnectorImpl) Connect() (net.Conn, error) {
 	return c.realConnect()
 }
 
+func (c *defaultConnectorImpl) tlsConfig() (*tls.Config, error) {
+	cfg := c.cfg.Transport.TLS
+	if !lo.FromPtr(cfg.Enable) && c.cfg.Transport.Protocol != "wss" {
+		return nil, nil
+	}
+
+	c.tlsMu.Lock()
+	defer c.tlsMu.Unlock()
+	if c.cachedTLSConfig != nil {
+		return c.cachedTLSConfig, nil
+	}
+
+	serverName := cfg.ServerName
+	if serverName == "" {
+		serverName = c.cfg.ServerAddr
+	}
+	config, err := transport.NewClientTLSConfigWithSystemCA(cfg.CertFile, cfg.KeyFile, cfg.TrustedCaFile, serverName, cfg.UseSystemCa)
+	if err != nil {
+		return nil, err
+	}
+	config.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+	c.cachedTLSConfig = config
+	return config, nil
+}
+
 func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 	xl := xlog.FromContextSafe(c.ctx)
-	var tlsConfig *tls.Config
-	var err error
-	tlsEnable := lo.FromPtr(c.cfg.Transport.TLS.Enable)
-	if c.cfg.Transport.Protocol == "wss" {
-		tlsEnable = true
-	}
-	if tlsEnable {
-		sn := c.cfg.Transport.TLS.ServerName
-		if sn == "" {
-			sn = c.cfg.ServerAddr
-		}
-
-		tlsConfig, err = transport.NewClientTLSConfigWithSystemCA(
-			c.cfg.Transport.TLS.CertFile,
-			c.cfg.Transport.TLS.KeyFile,
-			c.cfg.Transport.TLS.TrustedCaFile,
-			sn,
-			c.cfg.Transport.TLS.UseSystemCa)
-		if err != nil {
-			xl.Warnf("fail to build tls configuration, err: %v", err)
-			return nil, err
-		}
+	tlsConfig, err := c.tlsConfig()
+	if err != nil {
+		xl.Warnf("fail to build tls configuration, err: %v", err)
+		return nil, err
 	}
 
 	proxyType, addr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
