@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
 	"golang.org/x/time/rate"
 
@@ -82,20 +84,20 @@ type Proxy interface {
 }
 
 type BaseProxy struct {
-	name           string
-	rc             *controller.ResourceController
-	listeners      []net.Listener
-	usedPortsNum   int
-	poolCount      int
-	getWorkConnFn  GetWorkConnFn
-	serverCfg      *v1.ServerConfig
-	encryptionKey  []byte
-	limiter        *rate.Limiter
-	userInfo       plugin.UserInfo
-	loginMsg       *msg.Login
-	configurer     v1.ProxyConfigurer
-	wireProtocol   string
-	udpPacketCodec string
+	name            string
+	rc              *controller.ResourceController
+	listeners       []net.Listener
+	usedPortsNum    int
+	poolCount       int
+	getWorkConnFn   GetWorkConnFn
+	serverCfg       *v1.ServerConfig
+	encryptionBlock cipher.Block
+	limiter         *rate.Limiter
+	userInfo        plugin.UserInfo
+	loginMsg        *msg.Login
+	configurer      v1.ProxyConfigurer
+	wireProtocol    string
+	udpPacketCodec  string
 
 	mu  sync.RWMutex
 	xl  *xlog.Logger
@@ -268,7 +270,7 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
 	transport := pxy.configurer.GetBaseConfig().Transport
 	if transport.UseEncryption {
-		encrypted, err := netpkg.WithEncryptionConn(conn, pxy.encryptionKey)
+		encrypted, err := netpkg.WithEncryptionBlockConn(conn, pxy.encryptionBlock)
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("create encryption stream error: %w", err)
@@ -528,6 +530,7 @@ type Options struct {
 	Configurer         v1.ProxyConfigurer
 	ServerCfg          *v1.ServerConfig
 	EncryptionKey      []byte
+	EncryptionBlock    cipher.Block
 	WireProtocol       string
 	UDPPacketCodec     string
 }
@@ -542,22 +545,30 @@ func NewProxy(ctx context.Context, options *Options) (pxy Proxy, err error) {
 		limiter = limit.NewBandwidthLimiter(limitBytes)
 	}
 
+	block := options.EncryptionBlock
+	if block == nil && configurer.GetBaseConfig().Transport.UseEncryption {
+		block, err = libcrypto.NewBlock(options.EncryptionKey)
+		if err != nil {
+			return nil, fmt.Errorf("derive proxy encryption block: %w", err)
+		}
+	}
+
 	basePxy := BaseProxy{
-		name:           configurer.GetBaseConfig().Name,
-		rc:             options.ResourceController,
-		listeners:      make([]net.Listener, 0),
-		poolCount:      options.PoolCount,
-		getWorkConnFn:  options.GetWorkConnFn,
-		serverCfg:      options.ServerCfg,
-		encryptionKey:  options.EncryptionKey,
-		limiter:        limiter,
-		xl:             xl,
-		ctx:            xlog.NewContext(ctx, xl),
-		userInfo:       options.UserInfo,
-		loginMsg:       options.LoginMsg,
-		configurer:     configurer,
-		wireProtocol:   options.WireProtocol,
-		udpPacketCodec: options.UDPPacketCodec,
+		name:            configurer.GetBaseConfig().Name,
+		rc:              options.ResourceController,
+		listeners:       make([]net.Listener, 0),
+		poolCount:       options.PoolCount,
+		getWorkConnFn:   options.GetWorkConnFn,
+		serverCfg:       options.ServerCfg,
+		encryptionBlock: block,
+		limiter:         limiter,
+		xl:              xl,
+		ctx:             xlog.NewContext(ctx, xl),
+		userInfo:        options.UserInfo,
+		loginMsg:        options.LoginMsg,
+		configurer:      configurer,
+		wireProtocol:    options.WireProtocol,
+		udpPacketCodec:  options.UDPPacketCodec,
 	}
 
 	factory := proxyFactoryRegistry[reflect.TypeOf(configurer)]

@@ -124,7 +124,7 @@ func newWorkConnPair(t *testing.T, pxy *BaseProxy) (net.Conn, net.Conn, *msg.Sta
 func TestWorkConnReadDeadlineRecovery(t *testing.T) {
 	forEachWorkTransport(t, v1.TypedClientPluginOptions{}, func(t *testing.T, pxy *BaseProxy) {
 		raw, peer, _ := newWorkConnPair(t, pxy)
-		client, err := pxy.wrapWorkConn(raw, pxy.encryptionKey)
+		client, err := pxy.wrapWorkConn(raw, pxy.encryptionBlock)
 		require.NoError(t, err)
 		t.Cleanup(func() { client.Close() })
 		// Bound the test even when both read deadlines have been cleared.

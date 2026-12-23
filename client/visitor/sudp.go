@@ -198,7 +198,7 @@ func (sv *SUDPVisitor) getNewVisitorConn() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := wrapVisitorConn(rawConn, sv.cfg.GetBaseConfig())
+	conn, err := sv.wrapVisitorConn(rawConn, sv.cfg.GetBaseConfig())
 	if err != nil {
 		rawConn.Close()
 		return nil, err

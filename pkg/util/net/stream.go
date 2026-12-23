@@ -15,11 +15,13 @@
 package net
 
 import (
+	"crypto/cipher"
 	"io"
 	"net"
 	"sync"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
 	fmux "github.com/fatedier/yamux"
 )
@@ -36,7 +38,16 @@ func NewYamuxConfig(keepAliveInterval time.Duration, logOutput io.Writer) *fmux.
 
 // WithEncryptionConn encrypts the stream and leaves deadlines and addresses on conn.
 func WithEncryptionConn(conn net.Conn, key []byte) (net.Conn, error) {
-	rwc, err := libio.WithEncryption(conn, key)
+	block, err := libcrypto.NewBlock(key)
+	if err != nil {
+		return nil, err
+	}
+	return WithEncryptionBlockConn(conn, block)
+}
+
+// WithEncryptionBlockConn creates a fresh stream using a shared block from libcrypto.NewBlock.
+func WithEncryptionBlockConn(conn net.Conn, block cipher.Block) (net.Conn, error) {
+	rwc, err := libio.WithEncryptionBlock(conn, block)
 	if err != nil {
 		return nil, err
 	}

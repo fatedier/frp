@@ -72,7 +72,7 @@ func (sv *STCPVisitor) handleConn(userConn net.Conn) {
 		return
 	}
 
-	remote, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
+	remote, err := sv.wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
 	if err != nil {
 		_ = visitorConn.Close()
 		xl.Warnf("wrapVisitorConn error: %v", err)

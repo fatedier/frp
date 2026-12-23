@@ -15,16 +15,57 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"testing"
 
+	libcrypto "github.com/fatedier/golib/crypto"
+	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
+
+func TestProxyWorkConnEncryptionBlock(t *testing.T) {
+	cfg := &v1.TCPProxyConfig{}
+	cfg.Transport.UseEncryption = true
+	key := []byte("work-key")
+	for _, name := range []string{"provided", "key-only"} {
+		t.Run(name, func(t *testing.T) {
+			opts := &Options{Configurer: cfg, EncryptionKey: bytes.Clone(key)}
+			if name == "provided" {
+				block, err := libcrypto.NewBlock(key)
+				require.NoError(t, err)
+				opts.EncryptionBlock = block
+				opts.EncryptionKey = []byte("ignored")
+			}
+			proxy, err := NewProxy(t.Context(), opts)
+			require.NoError(t, err)
+			pxy := proxy.(*TCPProxy)
+			require.NotNil(t, pxy.encryptionBlock)
+			if opts.EncryptionBlock != nil {
+				require.Same(t, opts.EncryptionBlock, pxy.encryptionBlock)
+			}
+			clear(opts.EncryptionKey)
+
+			var buf bytes.Buffer
+			raw := netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(&buf, &buf, nil), nil)
+			conn, err := pxy.wrapWorkConn(raw)
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = io.WriteString(conn, "work payload")
+			require.NoError(t, err)
+			got, err := libcrypto.Decode(buf.Bytes(), key)
+			require.NoError(t, err)
+			require.Equal(t, "work payload", string(got))
+		})
+	}
+}
 
 func TestWorkConnStartWritesStartWorkConn(t *testing.T) {
 	client, server := net.Pipe()

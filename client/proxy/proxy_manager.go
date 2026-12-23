@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"reflect"
@@ -40,8 +41,8 @@ type Manager struct {
 	closed bool
 	mu     sync.RWMutex
 
-	encryptionKey []byte
-	clientCfg     *v1.ClientCommonConfig
+	encryptionBlock cipher.Block
+	clientCfg       *v1.ClientCommonConfig
 
 	ctx            context.Context
 	udpPacketCodec string
@@ -50,20 +51,20 @@ type Manager struct {
 func NewManager(
 	ctx context.Context,
 	clientCfg *v1.ClientCommonConfig,
-	encryptionKey []byte,
+	encryptionBlock cipher.Block,
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
 	udpPacketCodec string,
 ) *Manager {
 	return &Manager{
-		proxies:        make(map[string]*Wrapper),
-		msgTransporter: msgTransporter,
-		vnetController: vnetController,
-		closed:         false,
-		encryptionKey:  encryptionKey,
-		clientCfg:      clientCfg,
-		ctx:            ctx,
-		udpPacketCodec: udpPacketCodec,
+		proxies:         make(map[string]*Wrapper),
+		msgTransporter:  msgTransporter,
+		vnetController:  vnetController,
+		closed:          false,
+		encryptionBlock: encryptionBlock,
+		clientCfg:       clientCfg,
+		ctx:             ctx,
+		udpPacketCodec:  udpPacketCodec,
 	}
 }
 
@@ -204,7 +205,7 @@ func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
 	for _, cfg := range proxyCfgs {
 		name := cfg.GetBaseConfig().Name
 		if _, ok := pm.proxies[name]; !ok {
-			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionKey, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec)
+			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionBlock, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec)
 			if pm.inWorkConnCallback != nil {
 				pxy.SetInWorkConnCallback(pm.inWorkConnCallback)
 			}

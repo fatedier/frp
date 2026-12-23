@@ -15,10 +15,13 @@
 package visitor
 
 import (
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"slices"
 	"sync"
+
+	libcrypto "github.com/fatedier/golib/crypto"
 
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
@@ -27,6 +30,7 @@ import (
 type listenerBundle struct {
 	l          *netpkg.InternalListener
 	sk         string
+	encBlock   cipher.Block
 	allowUsers []string
 }
 
@@ -44,6 +48,11 @@ func NewManager() *Manager {
 }
 
 func (vm *Manager) Listen(name string, sk string, allowUsers []string) (*netpkg.InternalListener, error) {
+	block, err := libcrypto.NewBlock([]byte(sk))
+	if err != nil {
+		return nil, fmt.Errorf("derive visitor encryption block: %w", err)
+	}
+
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 
@@ -55,6 +64,7 @@ func (vm *Manager) Listen(name string, sk string, allowUsers []string) (*netpkg.
 	vm.listeners[name] = &listenerBundle{
 		l:          l,
 		sk:         sk,
+		encBlock:   block,
 		allowUsers: allowUsers,
 	}
 	return l, nil
@@ -84,7 +94,7 @@ func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey 
 
 		// On failure the service still needs the raw connection to send NewVisitorConnResp.
 		if useEncryption {
-			if conn, err = netpkg.WithEncryptionConn(conn, []byte(l.sk)); err != nil {
+			if conn, err = netpkg.WithEncryptionBlockConn(conn, l.encBlock); err != nil {
 				err = fmt.Errorf("create encryption connection failed: %w", err)
 				return
 			}

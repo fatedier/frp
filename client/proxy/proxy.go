@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"reflect"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
 	libnet "github.com/fatedier/golib/net"
 	"golang.org/x/time/rate"
@@ -61,7 +63,20 @@ func NewProxy(
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
 	udpPacketCodec string,
-) (pxy Proxy) {
+) Proxy {
+	return newProxy(ctx, pxyConf, clientCfg, encryptionKey, nil, msgTransporter, vnetController, udpPacketCodec)
+}
+
+func newProxy(
+	ctx context.Context,
+	pxyConf v1.ProxyConfigurer,
+	clientCfg *v1.ClientCommonConfig,
+	encryptionKey []byte,
+	encryptionBlock cipher.Block,
+	msgTransporter transport.MessageTransporter,
+	vnetController *vnet.Controller,
+	udpPacketCodec string,
+) Proxy {
 	var limiter *rate.Limiter
 	limitBytes := pxyConf.GetBaseConfig().Transport.BandwidthLimit.Bytes()
 	if limitBytes > 0 && pxyConf.GetBaseConfig().Transport.BandwidthLimitMode == types.BandwidthLimitModeClient {
@@ -69,15 +84,16 @@ func NewProxy(
 	}
 
 	baseProxy := BaseProxy{
-		baseCfg:        pxyConf.GetBaseConfig(),
-		clientCfg:      clientCfg,
-		encryptionKey:  encryptionKey,
-		limiter:        limiter,
-		msgTransporter: msgTransporter,
-		vnetController: vnetController,
-		xl:             xlog.FromContextSafe(ctx),
-		ctx:            ctx,
-		udpPacketCodec: udpPacketCodec,
+		baseCfg:         pxyConf.GetBaseConfig(),
+		clientCfg:       clientCfg,
+		encryptionKey:   encryptionKey,
+		encryptionBlock: encryptionBlock,
+		limiter:         limiter,
+		msgTransporter:  msgTransporter,
+		vnetController:  vnetController,
+		xl:              xlog.FromContextSafe(ctx),
+		ctx:             ctx,
+		udpPacketCodec:  udpPacketCodec,
 	}
 
 	factory := proxyFactoryRegistry[reflect.TypeOf(pxyConf)]
@@ -88,12 +104,13 @@ func NewProxy(
 }
 
 type BaseProxy struct {
-	baseCfg        *v1.ProxyBaseConfig
-	clientCfg      *v1.ClientCommonConfig
-	encryptionKey  []byte
-	msgTransporter transport.MessageTransporter
-	vnetController *vnet.Controller
-	limiter        *rate.Limiter
+	baseCfg         *v1.ProxyBaseConfig
+	clientCfg       *v1.ClientCommonConfig
+	encryptionKey   []byte
+	encryptionBlock cipher.Block
+	msgTransporter  transport.MessageTransporter
+	vnetController  *vnet.Controller
+	limiter         *rate.Limiter
 	// proxyPlugin is used to handle connections instead of dialing to local service.
 	// It's only validate for TCP protocol now.
 	proxyPlugin        plugin.Plugin
@@ -105,7 +122,22 @@ type BaseProxy struct {
 	udpPacketCodec string
 }
 
+// Direct callers can provide just a key. The service already supplies a shared block.
+func (pxy *BaseProxy) initEncryption() error {
+	if pxy.baseCfg.Transport.UseEncryption && pxy.encryptionBlock == nil {
+		block, err := libcrypto.NewBlock(pxy.encryptionKey)
+		if err != nil {
+			return fmt.Errorf("derive proxy encryption block: %w", err)
+		}
+		pxy.encryptionBlock = block
+	}
+	return nil
+}
+
 func (pxy *BaseProxy) Run() error {
+	if err := pxy.initEncryption(); err != nil {
+		return err
+	}
 	if pxy.baseCfg.Plugin.Type != "" {
 		p, err := plugin.Create(pxy.baseCfg.Plugin.Type, plugin.PluginContext{
 			Name:           pxy.baseCfg.Name,
@@ -129,10 +161,10 @@ func (pxy *BaseProxy) Close() {
 }
 
 // The client limits bytes on the wire, below encryption and compression.
-func (pxy *BaseProxy) wrapWorkConn(conn net.Conn, encKey []byte) (net.Conn, error) {
+func (pxy *BaseProxy) wrapWorkConn(conn net.Conn, block cipher.Block) (net.Conn, error) {
 	wrapped := limit.NewConn(conn, pxy.limiter)
 	if pxy.baseCfg.Transport.UseEncryption {
-		encrypted, err := netpkg.WithEncryptionConn(wrapped, encKey)
+		encrypted, err := netpkg.WithEncryptionBlockConn(wrapped, block)
 		if err != nil {
 			_ = wrapped.Close()
 			return nil, fmt.Errorf("create encryption stream error: %w", err)
@@ -155,11 +187,11 @@ func (pxy *BaseProxy) InWorkConn(conn net.Conn, m *msg.StartWorkConn) {
 			return
 		}
 	}
-	pxy.HandleTCPWorkConnection(conn, m, pxy.encryptionKey)
+	pxy.HandleTCPWorkConnection(conn, m, pxy.encryptionBlock)
 }
 
 // Common handler for tcp work connections.
-func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWorkConn, encKey []byte) {
+func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWorkConn, block cipher.Block) {
 	xl := pxy.xl
 	baseCfg := pxy.baseCfg
 
@@ -186,7 +218,7 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 		}
 	}
 
-	remote, err := pxy.wrapWorkConn(workConn, encKey)
+	remote, err := pxy.wrapWorkConn(workConn, block)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
 		return
