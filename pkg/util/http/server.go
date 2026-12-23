@@ -131,9 +131,15 @@ func (s *Server) RouteRegister(register func(helper *RouterRegisterHelper)) {
 }
 
 func (s *Server) registerPprofHandlers() {
-	s.router.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	s.router.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	s.router.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	s.router.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	s.router.PathPrefix("/debug/pprof/").HandlerFunc(pprof.Index)
+	authed := s.router.NewRoute().Subrouter()
+	authed.Use(s.authMiddleware)
+	// Use exact routes rather than a prefix so cmdline and unknown endpoints
+	// cannot reach pprof.Index's fallback dispatch.
+	authed.HandleFunc("/debug/pprof/", pprof.Index)
+	authed.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	authed.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	authed.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	for _, name := range []string{"allocs", "block", "goroutine", "heap", "mutex", "threadcreate"} {
+		authed.Handle("/debug/pprof/"+name, pprof.Handler(name))
+	}
 }
