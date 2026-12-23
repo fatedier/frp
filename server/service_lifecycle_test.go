@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
@@ -18,6 +20,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
+	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
 type lifecycleListener struct {
@@ -329,6 +332,40 @@ func TestNewServiceReleasesListenersOnWebServerFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServiceHTTPVhostIdleConnections(t *testing.T) {
+	svr, _, _ := newLifecycleTestService(t, true)
+	defer svr.Close()
+	require.Equal(t, 120*time.Second, svr.httpVhostServer.IdleTimeout)
+
+	closed := make(chan struct{})
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			close(closed)
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+	require.NoError(t, svr.rc.HTTPReverseProxy.Register(vhost.RouteConfig{
+		Domain: "example.com",
+		CreateConnFn: func(string) (net.Conn, error) {
+			return net.Dial("tcp", backend.Listener.Addr().String())
+		},
+	}))
+	rw := httptest.NewRecorder()
+	svr.httpVhostServer.Handler.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusNoContent, rw.Code)
+	select {
+	case <-closed:
+		t.Fatal("backend connection closed before service shutdown")
+	default:
+	}
+	require.NoError(t, svr.Close())
+	waitForSignal(t, closed, "idle HTTP backend connection to close")
 }
 
 func TestServiceRunAfterEarlyShutdown(t *testing.T) {

@@ -123,6 +123,8 @@ type RouteConfig struct {
 	CreateConnFn           CreateConnFunc
 	ChooseEndpointFn       ChooseEndpointFunc
 	CreateConnByEndpointFn CreateConnByEndpointFunc
+
+	poolKeyPrefix string
 }
 
 // listen for a new domain name, if rewriteHost is not empty and rewriteHost func is not nil,

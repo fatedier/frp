@@ -91,13 +91,15 @@ func (r *Routers) Del(domain, location, httpUser string) {
 	if !found {
 		return
 	}
-	newVrs := make([]*Router, 0)
-	for _, vr := range vrs {
-		if vr.location != location {
-			newVrs = append(newVrs, vr)
-		}
+	vrs = slices.DeleteFunc(vrs, func(vr *Router) bool { return vr.location == location })
+	if len(vrs) > 0 {
+		routersByHTTPUser[httpUser] = vrs
+		return
 	}
-	routersByHTTPUser[httpUser] = newVrs
+	delete(routersByHTTPUser, httpUser)
+	if len(routersByHTTPUser) == 0 {
+		delete(r.indexByDomain, domain)
+	}
 }
 
 // Get returns the best location match for an exact host and exact HTTP user.

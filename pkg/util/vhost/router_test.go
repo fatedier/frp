@@ -60,6 +60,29 @@ func TestRoutersGet(t *testing.T) {
 	})
 }
 
+func TestRoutersDelPrunesEmptyKeys(t *testing.T) {
+	const domain = "example.com"
+	routers := NewRouters()
+	require.NoError(t, routers.Add(domain, "/api", "alice", 1))
+	require.NoError(t, routers.Add(domain, "/app", "alice", 2))
+	require.NoError(t, routers.Add(domain, "/", "", 3))
+
+	routers.Del(domain, "/api", "alice")
+	route, ok := routers.Get(domain, "/app", "alice")
+	require.True(t, ok)
+	require.Equal(t, 2, route.payload)
+	routers.Del("EXAMPLE.COM.", "/app", "alice")
+	require.NotContains(t, routers.indexByDomain[domain], "alice")
+	require.Contains(t, routers.indexByDomain[domain], "")
+	routers.Del(domain, "/", "")
+	require.NotContains(t, routers.indexByDomain, domain)
+
+	require.NoError(t, routers.Add(domain, "/api", "alice", 4))
+	route, ok = routers.Get(domain, "/api", "alice")
+	require.True(t, ok)
+	require.Equal(t, 4, route.payload)
+}
+
 func TestRoutersGetByRoute(t *testing.T) {
 	routers := NewRouters()
 	require.NoError(t, routers.Add("example.com", "/api", "alice", "exact-user"))

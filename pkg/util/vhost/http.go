@@ -41,28 +41,50 @@ type HTTPReverseProxyOptions struct {
 
 type HTTPReverseProxy struct {
 	proxy       http.Handler
+	transport   *http.Transport
 	vhostRouter *Routers
-
-	responseHeaderTimeout time.Duration
 }
 
 func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *HTTPReverseProxy {
 	if option.ResponseHeaderTimeoutS <= 0 {
 		option.ResponseHeaderTimeoutS = 60
 	}
-	rp := &HTTPReverseProxy{
-		responseHeaderTimeout: time.Duration(option.ResponseHeaderTimeoutS) * time.Second,
-		vhostRouter:           vhostRouter,
+	rp := &HTTPReverseProxy{vhostRouter: vhostRouter}
+	rp.transport = &http.Transport{
+		ResponseHeaderTimeout: time.Duration(option.ResponseHeaderTimeoutS) * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   64,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			info := ctx.Value(RouteInfoKey).(*RequestRouteInfo)
+			if rc, _ := ctx.Value(RouteConfigKey).(*RouteConfig); rc != nil {
+				return rc.createConnection(info, true)
+			}
+			return rp.CreateConnection(info, true)
+		},
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			// Use proxy mode if there is host in HTTP first request line.
+			// GET http://example.com/ HTTP/1.1
+			// Host: example.com
+			//
+			// Normal:
+			// GET / HTTP/1.1
+			// Host: example.com
+			urlHost := req.Context().Value(RouteInfoKey).(*RequestRouteInfo).URLHost
+			if urlHost != "" {
+				return req.URL, nil
+			}
+			return nil, nil
+		},
 	}
-	proxy := &httputil.ReverseProxy{
+	rp.proxy = &httputil.ReverseProxy{
+		Transport: rp.transport,
 		// Modify incoming requests by route policies.
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.Header["X-Forwarded-For"] = r.In.Header["X-Forwarded-For"]
 			r.SetXForwarded()
 			req := r.Out
 			req.URL.Scheme = "http"
-			reqRouteInfo := req.Context().Value(RouteInfoKey).(*RequestRouteInfo)
-			originalHost, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
 
 			rc := req.Context().Value(RouteConfigKey).(*RouteConfig)
 			if rc != nil {
@@ -70,19 +92,25 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 					req.Host = rc.RewriteHost
 				}
 
-				var endpoint string
+				// The transport pools connections by route and endpoint.
+				poolKey := rc.poolKeyPrefix
+				if poolKey == "" {
+					// HTTP groups register directly with the router.
+					poolKey = rc.buildPoolKeyPrefix()
+				}
 				if rc.ChooseEndpointFn != nil {
-					// ignore error here, it will use CreateConnFn instead later
-					endpoint, _ = rc.ChooseEndpointFn()
+					// Leave connection errors to the route's dial callback.
+					endpoint, _ := rc.ChooseEndpointFn()
+					reqRouteInfo := req.Context().Value(RouteInfoKey).(*RequestRouteInfo)
 					reqRouteInfo.Endpoint = endpoint
+					if endpoint != "" {
+						poolKey += base64.StdEncoding.EncodeToString([]byte(endpoint))
+					}
+					originalHost, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
 					log.Tracef("choose endpoint name [%s] for http request host [%s] path [%s] httpuser [%s]",
 						endpoint, originalHost, reqRouteInfo.URL, reqRouteInfo.HTTPUser)
 				}
-				// Set {domain}.{location}.{routeByHTTPUser}.{endpoint} as URL host here to let http transport reuse connections.
-				req.URL.Host = rc.Domain + "." +
-					base64.StdEncoding.EncodeToString([]byte(rc.Location)) + "." +
-					base64.StdEncoding.EncodeToString([]byte(rc.RouteByHTTPUser)) + "." +
-					base64.StdEncoding.EncodeToString([]byte(endpoint))
+				req.URL.Host = poolKey
 
 				for k, v := range rc.Headers {
 					req.Header.Set(k, v)
@@ -100,29 +128,6 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 			}
 			return nil
 		},
-		// Create a connection to one proxy routed by route policy.
-		Transport: &http.Transport{
-			ResponseHeaderTimeout: rp.responseHeaderTimeout,
-			IdleConnTimeout:       60 * time.Second,
-			MaxIdleConnsPerHost:   5,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return rp.CreateConnection(ctx.Value(RouteInfoKey).(*RequestRouteInfo), true)
-			},
-			Proxy: func(req *http.Request) (*url.URL, error) {
-				// Use proxy mode if there is host in HTTP first request line.
-				// GET http://example.com/ HTTP/1.1
-				// Host: example.com
-				//
-				// Normal:
-				// GET / HTTP/1.1
-				// Host: example.com
-				urlHost := req.Context().Value(RouteInfoKey).(*RequestRouteInfo).URLHost
-				if urlHost != "" {
-					return req.URL, nil
-				}
-				return nil, nil
-			},
-		},
 		BufferPool: pool.NewBuffer(32 * 1024),
 		ErrorLog:   stdlog.New(log.NewWriteLogger(log.WarnLevel, 2), "", 0),
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
@@ -136,18 +141,27 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 			writeNotFound(rw)
 		},
 	}
-	rp.proxy = proxy
 	return rp
+}
+
+// Close closes idle connections to HTTP backends.
+func (rp *HTTPReverseProxy) Close() {
+	if rp != nil && rp.transport != nil {
+		rp.transport.CloseIdleConnections()
+	}
+}
+
+func (rc *RouteConfig) buildPoolKeyPrefix() string {
+	return rc.Domain + "." +
+		base64.StdEncoding.EncodeToString([]byte(rc.Location)) + "." +
+		base64.StdEncoding.EncodeToString([]byte(rc.RouteByHTTPUser)) + "."
 }
 
 // Register register the route config to reverse proxy
 // reverse proxy will use CreateConnFn from routeCfg to create a connection to the remote service
 func (rp *HTTPReverseProxy) Register(routeCfg RouteConfig) error {
-	err := rp.vhostRouter.Add(routeCfg.Domain, routeCfg.Location, routeCfg.RouteByHTTPUser, &routeCfg)
-	if err != nil {
-		return err
-	}
-	return nil
+	routeCfg.poolKeyPrefix = routeCfg.buildPoolKeyPrefix()
+	return rp.vhostRouter.Add(routeCfg.Domain, routeCfg.Location, routeCfg.RouteByHTTPUser, &routeCfg)
 }
 
 // UnRegister unregister route config by domain and location
@@ -168,18 +182,23 @@ func (rp *HTTPReverseProxy) GetRouteConfig(domain, location, routeByHTTPUser str
 func (rp *HTTPReverseProxy) CreateConnection(reqRouteInfo *RequestRouteInfo, byEndpoint bool) (net.Conn, error) {
 	host, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
 	vr, ok := rp.vhostRouter.getByRoute(host, reqRouteInfo.URL, reqRouteInfo.HTTPUser)
+	var rc *RouteConfig
 	if ok {
-		if byEndpoint {
-			fn := vr.payload.(*RouteConfig).CreateConnByEndpointFn
-			if fn != nil {
-				return fn(reqRouteInfo.Endpoint, reqRouteInfo.RemoteAddr)
-			}
+		rc = vr.payload.(*RouteConfig)
+	}
+	return rc.createConnection(reqRouteInfo, byEndpoint)
+}
+
+func (rc *RouteConfig) createConnection(reqRouteInfo *RequestRouteInfo, byEndpoint bool) (net.Conn, error) {
+	if rc != nil {
+		if byEndpoint && rc.CreateConnByEndpointFn != nil {
+			return rc.CreateConnByEndpointFn(reqRouteInfo.Endpoint, reqRouteInfo.RemoteAddr)
 		}
-		fn := vr.payload.(*RouteConfig).CreateConnFn
-		if fn != nil {
-			return fn(reqRouteInfo.RemoteAddr)
+		if rc.CreateConnFn != nil {
+			return rc.CreateConnFn(reqRouteInfo.RemoteAddr)
 		}
 	}
+	host, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
 	return nil, fmt.Errorf("%v: %s %s %s", ErrNoRouteFound, host, reqRouteInfo.URL, reqRouteInfo.HTTPUser)
 }
 
@@ -281,7 +300,7 @@ func (rp *HTTPReverseProxy) injectRequestInfoToCtx(req *http.Request) *http.Requ
 	newctx := req.Context()
 	newctx = context.WithValue(newctx, RouteInfoKey, reqRouteInfo)
 	newctx = context.WithValue(newctx, RouteConfigKey, rc)
-	return req.Clone(newctx)
+	return req.WithContext(newctx)
 }
 
 func writeNotFound(rw http.ResponseWriter) {
