@@ -187,7 +187,13 @@ func (v *BaseVisitor) dialRawVisitorConn(cfg *v1.VisitorBaseConfig) (net.Conn, e
 		UseEncryption:  cfg.Transport.UseEncryption,
 		UseCompression: cfg.Transport.UseCompression,
 	}
-	err = visitorConn.WriteMsg(newVisitorConnMsg)
+	err = func() error {
+		if timeout := time.Duration(v.clientCfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+			_ = visitorConn.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = visitorConn.SetWriteDeadline(time.Time{}) }()
+		}
+		return visitorConn.WriteMsg(newVisitorConnMsg)
+	}()
 	if err != nil {
 		visitorConn.Close()
 		return nil, fmt.Errorf("send newVisitorConnMsg to server error: %v", err)

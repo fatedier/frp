@@ -17,14 +17,89 @@ package visitor
 import (
 	"bytes"
 	"io"
+	"net"
+	"os"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/msg"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
+
+type visitorDeadlineConn struct {
+	net.Conn
+	writes []time.Time
+	reads  []time.Time
+}
+
+func (c *visitorDeadlineConn) SetWriteDeadline(d time.Time) error {
+	c.writes = append(c.writes, d)
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func (c *visitorDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.reads = append(c.reads, d)
+	return c.Conn.SetReadDeadline(d)
+}
+
+func TestDialRawVisitorConnWriteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout int64
+		block   bool
+	}{
+		{"blocked", 1, true},
+		{"cleared", 1, false},
+		{"zero", 0, false},
+		{"negative", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				raw, peer := net.Pipe()
+				defer raw.Close()
+				defer peer.Close()
+				conn := &visitorDeadlineConn{Conn: raw}
+				v := &BaseVisitor{
+					clientCfg: &v1.ClientCommonConfig{Transport: v1.ClientTransportConfig{DialServerTimeout: tc.timeout}},
+					helper: &visitorHelperImpl{connectServerFn: func() (*msg.Conn, error) {
+						return msg.NewConn(conn, msg.NewV1ReadWriter(conn)), nil
+					}},
+				}
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() {
+					_, err := v.dialRawVisitorConn(&v1.VisitorBaseConfig{ServerName: "test"})
+					done <- err
+				}()
+				if tc.block {
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.Len(t, done, 1)
+					require.ErrorContains(t, <-done, os.ErrDeadlineExceeded.Error())
+					require.Empty(t, conn.reads)
+				} else {
+					require.NoError(t, msg.ReadMsgInto(peer, &msg.NewVisitorConn{}))
+					synctest.Wait()
+				}
+				if tc.timeout > 0 {
+					require.Equal(t, []time.Time{start.Add(time.Second), {}}, conn.writes)
+				} else {
+					require.Empty(t, conn.writes)
+				}
+				if !tc.block {
+					require.NoError(t, msg.WriteMsg(peer, &msg.NewVisitorConnResp{}))
+					require.NoError(t, <-done)
+					require.Equal(t, []time.Time{start.Add(10 * time.Second), {}}, conn.reads)
+				}
+			})
+		})
+	}
+}
 
 func TestVisitorEncryptionBlockReload(t *testing.T) {
 	vm := NewManager(t.Context(), "", &v1.ClientCommonConfig{}, nil, nil, nil)
