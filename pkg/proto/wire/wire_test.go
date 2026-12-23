@@ -24,6 +24,93 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type countingBuffer struct {
+	bytes.Buffer
+	writes int
+}
+
+func (b *countingBuffer) Write(p []byte) (int, error) {
+	b.writes++
+	return b.Buffer.Write(p)
+}
+
+func TestWriteFrameSingleWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"small", bytes.Repeat([]byte{0xa5}, 128)},
+		{"medium", bytes.Repeat([]byte{0x5a}, 1472)},
+		{"near limit", bytes.Repeat([]byte{0xfe}, DefaultMaxFramePayloadSize-1)},
+		{"limit", bytes.Repeat([]byte{0xff}, DefaultMaxFramePayloadSize)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf countingBuffer
+			conn := NewConn(&buf)
+			want := binary.BigEndian.AppendUint32([]byte{0x12, 0x34, 0, 0}, uint32(len(tc.payload)))
+			want = append(want, tc.payload...)
+			require.NoError(t, conn.WriteFrame(&Frame{Type: 0x1234, Payload: tc.payload}))
+			require.Equal(t, 1, buf.writes)
+			require.Equal(t, want, buf.Bytes())
+
+			got, err := conn.ReadFrame()
+			require.NoError(t, err)
+			require.Equal(t, &Frame{Type: 0x1234, Payload: want[8:]}, got)
+		})
+	}
+}
+
+func TestWriteFrameRejectsInvalidFrame(t *testing.T) {
+	var buf countingBuffer
+	conn := NewConn(&buf)
+	require.EqualError(t, conn.WriteFrame(&Frame{Flags: 3}), "unsupported frame flags: 3")
+	require.EqualError(t, conn.WriteFrame(&Frame{Payload: make([]byte, DefaultMaxFramePayloadSize+1)}),
+		"frame payload length 65537 exceeds limit 65536")
+	require.Zero(t, buf.writes)
+}
+
+type shortFrameWriter struct {
+	io.Reader
+	writes int
+	err    error
+}
+
+func (w *shortFrameWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return len(p) - 1, w.err
+}
+
+func TestWriteFrameShortWrite(t *testing.T) {
+	// Preserve the writer's error, even when a short write incorrectly returns nil.
+	for _, want := range []error{nil, io.ErrClosedPipe} {
+		w := &shortFrameWriter{err: want}
+		got := NewConn(w).WriteFrame(&Frame{Type: FrameTypeMessage, Payload: []byte("data")})
+		if got != want {
+			t.Fatalf("WriteFrame returned %v, want original writer error %v", got, want)
+		}
+		require.Equal(t, 1, w.writes)
+	}
+}
+
+func TestWriteFrameWithHeadroom(t *testing.T) {
+	var buf countingBuffer
+	conn := NewConn(&buf)
+	conn.maxFramePayloadSize = 1
+	require.Error(t, conn.WriteFrameWithHeadroom(FrameTypeMessage, make([]byte, FrameHeaderSize-1)))
+	require.EqualError(t, conn.WriteFrameWithHeadroom(FrameTypeMessage, make([]byte, FrameHeaderSize+2)),
+		"frame payload length 2 exceeds limit 1")
+	require.Zero(t, buf.writes)
+
+	data := bytes.Repeat([]byte{0xff}, FrameHeaderSize+1)
+	require.NoError(t, conn.WriteFrameWithHeadroom(FrameTypeMessage, data))
+	require.Equal(t, 1, buf.writes)
+	require.Equal(t, []byte{0, 16, 0, 0, 0, 0, 0, 1, 0xff}, data)
+	require.Equal(t, data, buf.Bytes())
+}
+
 func TestFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	conn := NewConn(&buf)

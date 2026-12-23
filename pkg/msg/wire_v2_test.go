@@ -24,8 +24,23 @@ import (
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
+type countingBuffer struct {
+	bytes.Buffer
+	writes int
+}
+
+func (b *countingBuffer) Write(p []byte) (int, error) {
+	b.writes++
+	return b.Buffer.Write(p)
+}
+
+func expectedV2MessageBytes(payload []byte) []byte {
+	header := binary.BigEndian.AppendUint32([]byte{0, 16, 0, 0}, uint32(len(payload)))
+	return append(header, payload...)
+}
+
 func TestV2ReadWriterRoundTrip(t *testing.T) {
-	var buf bytes.Buffer
+	var buf countingBuffer
 	rw := NewV2ReadWriter(&buf)
 
 	in := &Login{
@@ -33,7 +48,11 @@ func TestV2ReadWriterRoundTrip(t *testing.T) {
 		RunID:   "run-id",
 		User:    "user",
 	}
+	frame, err := EncodeV2MessageFrame(in)
+	require.NoError(t, err)
 	require.NoError(t, rw.WriteMsg(in))
+	require.Equal(t, 1, buf.writes)
+	require.Equal(t, expectedV2MessageBytes(frame.Payload), buf.Bytes())
 
 	out, err := rw.ReadMsg()
 	require.NoError(t, err)

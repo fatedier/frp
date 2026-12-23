@@ -63,11 +63,12 @@ func BenchmarkConnWriteFrame(b *testing.B) {
 	for _, size := range []int{128, 1024, 32 << 10} {
 		b.Run(fmt.Sprintf("payload-%d", size), func(b *testing.B) {
 			frame := &Frame{Type: FrameTypeMessage, Payload: bytes.Repeat([]byte{0x5a}, size)}
-			var buf bytes.Buffer
+			var buf countingBuffer
 			conn := NewConn(&buf)
 			if err := conn.WriteFrame(frame); err != nil {
 				b.Fatal(err)
 			}
+			buf.writes = 0
 			b.ReportAllocs()
 			b.SetBytes(int64(buf.Len()))
 			for b.Loop() {
@@ -76,6 +77,7 @@ func BenchmarkConnWriteFrame(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			b.ReportMetric(float64(buf.writes)/float64(b.N), "writes/op")
 			wireBenchmarkBytesSink = buf.Bytes()
 		})
 	}

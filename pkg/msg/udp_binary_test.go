@@ -35,13 +35,10 @@ func TestUDPPacketBinaryRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	out, err := DecodeUDPPacketBinary(body)
 	require.NoError(t, err)
+	clear(body) // The public decoder must own the content and both addresses.
 	require.Equal(t, in.Content, out.Content)
 	require.Equal(t, in.LocalAddr.String(), out.LocalAddr.String())
 	require.Equal(t, in.RemoteAddr.String(), out.RemoteAddr.String())
-	body[len(body)-1] ^= 0xff
-	body[25] ^= 0xff
-	require.Equal(t, byte(0xa5), out.Content[len(out.Content)-1], "decoded payload must own frame bytes")
-	require.Equal(t, byte(203), out.RemoteAddr.IP.To4()[0], "decoded address must own frame bytes")
 }
 
 func TestUDPPacketBinarySizesAndOptionalLocalAddress(t *testing.T) {
@@ -172,35 +169,69 @@ func TestV2BinaryUDPPacketReadWriterWriteMsgMatchesEncoder(t *testing.T) {
 				RemoteAddr: &net.UDPAddr{IP: net.ParseIP("fe80::2"), Port: 54321, Zone: "en1"},
 			},
 		},
+		{
+			name: "IPv6 remote only at frame limit",
+			packet: UDPPacket{
+				Content:    bytes.Repeat([]byte{0x5a}, MaxUDPPayloadSize),
+				RemoteAddr: &net.UDPAddr{IP: net.ParseIP("fe80::2"), Port: 54321, Zone: "eth0"},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expectedBody, err := EncodeUDPPacketBinary(&tc.packet)
 			require.NoError(t, err)
 
-			var buf bytes.Buffer
+			var buf countingBuffer
 			rw := NewV2BinaryUDPPacketReadWriter(&buf)
 			var message Message = &tc.packet
 			if tc.asValue {
 				message = tc.packet
 			}
 			require.NoError(t, rw.WriteMsg(message))
+			require.Equal(t, 1, buf.writes)
+			payload := binary.BigEndian.AppendUint16(nil, V2TypeUDPPacketBinary)
+			require.Equal(t, expectedV2MessageBytes(append(payload, expectedBody...)), buf.Bytes())
 
-			frame, err := wire.NewConn(&buf).ReadFrame()
-			require.NoError(t, err)
-			require.Equal(t, wire.FrameTypeMessage, frame.Type)
-			require.GreaterOrEqual(t, len(frame.Payload), 2)
-			require.Equal(t, V2TypeUDPPacketBinary, binary.BigEndian.Uint16(frame.Payload[:2]))
-			require.Equal(t, expectedBody, frame.Payload[2:])
+			var out UDPPacket
+			require.NoError(t, rw.ReadMsgInto(&out))
+			require.Equal(t, len(out.Content), cap(out.Content))
+			if len(tc.packet.Content) == 0 {
+				require.Nil(t, out.Content)
+			} else {
+				require.Equal(t, tc.packet.Content, out.Content)
+			}
 		})
 	}
 }
 
+func TestV2BinaryUDPPacketWriteRejectsInvalidPacket(t *testing.T) {
+	var buf countingBuffer
+	rw := NewV2BinaryUDPPacketReadWriter(&buf)
+	require.EqualError(t, rw.WriteMsg((*UDPPacket)(nil)), "nil UDP packet")
+	require.EqualError(t, rw.WriteMsg(UDPPacket{}), "UDP packet missing remote address")
+	packet := &UDPPacket{
+		Content:    make([]byte, MaxUDPPayloadSize+1),
+		RemoteAddr: &net.UDPAddr{IP: net.ParseIP("fe80::2"), Zone: "eth00"},
+	}
+	require.EqualError(t, rw.WriteMsg(packet), "UDP payload length 65508 exceeds limit 65507")
+	packet.Content = packet.Content[:MaxUDPPayloadSize]
+	require.EqualError(t, rw.WriteMsg(packet), "v2 frame payload length 65537 exceeds limit 65536")
+	require.Zero(t, buf.writes)
+}
+
 func TestV2BinaryUDPPacketReadWriterPreservesOtherMessages(t *testing.T) {
-	var buf bytes.Buffer
+	var buf countingBuffer
 	rw := NewV2BinaryUDPPacketReadWriter(&buf)
 	in := &UDPPacket{Content: []byte("udp"), RemoteAddr: &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321}}
 	require.NoError(t, rw.WriteMsg(in))
-	require.NoError(t, rw.WriteMsg(&Ping{Timestamp: 7}))
+	require.Equal(t, 1, buf.writes)
+	start := buf.Len()
+	ping := &Ping{Timestamp: 7}
+	want, err := EncodeV2MessageFrame(ping)
+	require.NoError(t, err)
+	require.NoError(t, rw.WriteMsg(ping))
+	require.Equal(t, 2, buf.writes)
+	require.Equal(t, expectedV2MessageBytes(want.Payload), buf.Bytes()[start:])
 	frameConn := wire.NewConn(&buf)
 	frame, err := frameConn.ReadFrame()
 	require.NoError(t, err)
@@ -208,6 +239,29 @@ func TestV2BinaryUDPPacketReadWriterPreservesOtherMessages(t *testing.T) {
 	frame, err = frameConn.ReadFrame()
 	require.NoError(t, err)
 	require.Equal(t, V2TypePing, binary.BigEndian.Uint16(frame.Payload[:2]))
+}
+
+func TestV2BinaryUDPPacketReadsAreIndependent(t *testing.T) {
+	rw := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+	remote := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 54321}
+	for _, content := range []string{"one", "two", "end"} {
+		require.NoError(t, rw.WriteMsg(&UDPPacket{Content: []byte(content), RemoteAddr: remote}))
+	}
+
+	m, err := rw.ReadMsg()
+	require.NoError(t, err)
+	first := m.(*UDPPacket)
+	var second UDPPacket
+	require.NoError(t, rw.ReadMsgInto(&second))
+	m, err = rw.ReadMsg()
+	require.NoError(t, err)
+	last := m.(*UDPPacket)
+	require.Equal(t, []byte("end"), last.Content)
+	clear(last.Content)
+	require.Equal(t, []byte("one"), first.Content)
+	require.Equal(t, []byte("two"), second.Content)
+	require.Equal(t, len(first.Content), cap(first.Content))
+	require.Equal(t, len(second.Content), cap(second.Content))
 }
 
 func TestV2BinaryUDPPacketReadWriterRoundTripAndCodecInvariant(t *testing.T) {

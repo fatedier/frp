@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/fatedier/frp/pkg/proto/wire"
@@ -98,6 +99,16 @@ func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 // DecodeUDPPacketBinary decodes a V2 binary UDP packet body and returns data
 // that does not alias the input frame buffer.
 func DecodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
+	packet, err := decodeUDPPacketBinary(body)
+	if err != nil {
+		return nil, err
+	}
+	packet.Content = slices.Clone(packet.Content)
+	return packet, nil
+}
+
+// decodeUDPPacketBinary borrows Content from body. Addresses own their IP bytes.
+func decodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
 	if len(body) < 3 {
 		return nil, fmt.Errorf("UDP packet body too short: %d", len(body))
 	}
@@ -143,7 +154,9 @@ func DecodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
 	if remaining > payloadLen {
 		return nil, fmt.Errorf("trailing UDP packet bytes: %d", remaining-payloadLen)
 	}
-	packet.Content = append([]byte(nil), body[offset:offset+payloadLen]...)
+	if payloadLen > 0 {
+		packet.Content = slices.Clip(body[offset:])
+	}
 	return packet, nil
 }
 
@@ -280,13 +293,13 @@ func (rw *V2BinaryUDPPacketReadWriter) WriteMsg(message Message) error {
 		}
 		return rw.conn.WriteFrame(frame)
 	}
-	// Encode after 2 bytes of headroom for the message type, so the body is not copied.
-	payload, err := encodeUDPPacketBinary(packet, 2)
+	// Reserve both headers so the packet body goes straight into the final buffer.
+	buf, err := encodeUDPPacketBinary(packet, wire.FrameHeaderSize+2)
 	if err != nil {
 		return err
 	}
-	binary.BigEndian.PutUint16(payload[:2], V2TypeUDPPacketBinary)
-	return rw.conn.WriteFrame(&wire.Frame{Type: wire.FrameTypeMessage, Payload: payload})
+	binary.BigEndian.PutUint16(buf[wire.FrameHeaderSize:], V2TypeUDPPacketBinary)
+	return rw.conn.WriteFrameWithHeadroom(wire.FrameTypeMessage, buf)
 }
 
 func decodeV2BinaryUDPPacketFrame(frame *wire.Frame) (*UDPPacket, error) {
@@ -299,7 +312,8 @@ func decodeV2BinaryUDPPacketFrame(frame *wire.Frame) (*UDPPacket, error) {
 	if binary.BigEndian.Uint16(frame.Payload[:2]) != V2TypeUDPPacketBinary {
 		return nil, unexpectedV2UDPPacketType(frame)
 	}
-	return DecodeUDPPacketBinary(frame.Payload[2:])
+	// ReadFrame gives each packet its own payload, so Content can keep that slice.
+	return decodeUDPPacketBinary(frame.Payload[2:])
 }
 
 func isV2MessageType(frame *wire.Frame, typeID uint16) bool {
