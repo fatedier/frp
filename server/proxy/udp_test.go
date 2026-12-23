@@ -1,0 +1,294 @@
+// Copyright 2026 The frp Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/stretchr/testify/require"
+
+	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/transport"
+	frpnet "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/xlog"
+	"github.com/fatedier/frp/server/controller"
+	"github.com/fatedier/frp/server/metrics"
+	"github.com/fatedier/frp/server/ports"
+)
+
+type udpTrafficRecorder struct {
+	metrics.ServerMetrics
+	in, out, calls atomic.Int64
+}
+
+func (r *udpTrafficRecorder) AddTrafficIn(_, _ string, n int64) {
+	r.in.Add(n)
+	r.calls.Add(1)
+}
+
+func (r *udpTrafficRecorder) AddTrafficOut(_, _ string, n int64) {
+	r.out.Add(n)
+	r.calls.Add(1)
+}
+
+func recordUDPTraffic(t testing.TB) *udpTrafficRecorder {
+	r := &udpTrafficRecorder{ServerMetrics: metrics.Server}
+	metrics.Server = r
+	t.Cleanup(func() { metrics.Server = r.ServerMetrics })
+	return r
+}
+
+func (r *udpTrafficRecorder) check(t *testing.T, in, out, calls int64) {
+	t.Helper()
+	synctest.Wait()
+	require.Equal(t, in, r.in.Load())
+	require.Equal(t, out, r.out.Load())
+	require.Equal(t, calls, r.calls.Load())
+}
+
+func newUDPTestProxy(t *testing.T) (*UDPProxy, *udpTrafficRecorder) {
+	r := recordUDPTraffic(t)
+	pxy := &UDPProxy{
+		BaseProxy: &BaseProxy{
+			name:       "udp-test",
+			configurer: &v1.UDPProxyConfig{ProxyBaseConfig: v1.ProxyBaseConfig{Type: "udp"}},
+			rc:         &controller.ResourceController{UDPPortManager: &ports.Manager{}},
+			ctx:        t.Context(),
+			xl:         xlog.New(),
+		},
+		udpConn: &net.UDPConn{},
+		sendCh:  make(chan *msg.UDPPacket),
+		readCh:  make(chan *msg.UDPPacket),
+	}
+	t.Cleanup(func() {
+		pxy.Close()
+		synctest.Wait()
+	})
+	return pxy, r
+}
+
+func startUDPWorkConn(t *testing.T, pxy *UDPProxy) *msg.Conn {
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	go pxy.runWorkConn(server, msg.NewV2ReadWriter(server))
+	return msg.NewConn(client, msg.NewV2ReadWriter(client))
+}
+
+func exchangeUDP(t *testing.T, pxy *UDPProxy, peer *msg.Conn, in, out int) {
+	t.Helper()
+	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, in)}
+	require.NoError(t, peer.WriteMsg(&msg.UDPPacket{Content: make([]byte, out)}))
+	require.NoError(t, peer.ReadMsgInto(&msg.UDPPacket{}))
+	<-pxy.readCh
+}
+
+func TestUDPMetricsThresholdAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, r := newUDPTestProxy(t)
+		peer := startUDPWorkConn(t, pxy)
+		exchangeUDP(t, pxy, peer, 32768, 33000)
+		r.check(t, 0, 0, 0)
+		exchangeUDP(t, pxy, peer, 32768, 33000)
+		r.check(t, 65536, 66000, 2)
+		exchangeUDP(t, pxy, peer, 17, 123)
+		pxy.Close()
+		r.check(t, 65536+17, 66000+123, 4)
+	})
+}
+
+func TestUDPMetricsInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := udpMetricsFlushInterval
+		udpMetricsFlushInterval = 10 * time.Millisecond
+		t.Cleanup(func() { udpMetricsFlushInterval = old })
+
+		pxy, r := newUDPTestProxy(t)
+		peer := startUDPWorkConn(t, pxy)
+		exchangeUDP(t, pxy, peer, 128, 256)
+		// Leave the next WriteMsg blocked on the pipe until the first batch flushes.
+		pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 512)}
+		time.Sleep(udpMetricsFlushInterval - time.Nanosecond)
+		r.check(t, 0, 0, 0)
+		time.Sleep(time.Nanosecond)
+		r.check(t, 128, 256, 2)
+
+		require.NoError(t, peer.ReadMsgInto(&msg.UDPPacket{}))
+		exchangeUDP(t, pxy, peer, 64, 32)
+		time.Sleep(udpMetricsFlushInterval)
+		r.check(t, 128+512+64, 256+32, 4)
+		pxy.Close()
+		r.check(t, 128+512+64, 256+32, 4)
+	})
+}
+
+func TestUDPMetricsReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, r := newUDPTestProxy(t)
+		peer := startUDPWorkConn(t, pxy)
+		exchangeUDP(t, pxy, peer, 101, 77)
+		exchangeUDP(t, pxy, peer, 4096, 1024)
+		require.NoError(t, peer.Close())
+		r.check(t, 4197, 1101, 2)
+
+		peer = startUDPWorkConn(t, pxy)
+		exchangeUDP(t, pxy, peer, 40000, 32768)
+		exchangeUDP(t, pxy, peer, 30000, 32768)
+		r.check(t, 4197+70000, 1101+65536, 4)
+		exchangeUDP(t, pxy, peer, 33, 1)
+
+		// Replace a live work connection with a partial batch in both directions.
+		peer = startUDPWorkConn(t, pxy)
+		r.check(t, 4197+70000+33, 1101+65536+1, 6)
+		exchangeUDP(t, pxy, peer, 9, 81)
+		pxy.Close()
+		r.check(t, 4197+70000+33+9, 1101+65536+1+81, 8)
+	})
+}
+
+func TestUDPWorkConnQUICBlockedWriteOnPeerFIN(t *testing.T) {
+	const window = 1024
+	serverTLS, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	serverTLS.NextProtos = []string{"frp"}
+	listener, err := quic.ListenAddr("127.0.0.1:0", serverTLS, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	clientTLS, err := transport.NewClientTLSConfig("", "", "", "")
+	require.NoError(t, err)
+	clientTLS.NextProtos = serverTLS.NextProtos
+	client, err := quic.DialAddr(ctx, listener.Addr().String(), clientTLS, &quic.Config{
+		InitialStreamReceiveWindow: window,
+		MaxStreamReceiveWindow:     window,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.CloseWithError(0, "") })
+	server, err := listener.Accept(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { server.CloseWithError(0, "") })
+
+	peer, err := client.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	require.NoError(t, peer.SetDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, msg.NewV2ReadWriter(peer).WriteMsg(&msg.UDPPacket{Content: make([]byte, 256)}))
+	stream, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	conn := frpnet.QuicStreamToNetConn(stream, server)
+
+	r := recordUDPTraffic(t)
+	pxy := &UDPProxy{
+		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
+		sendCh:    make(chan *msg.UDPPacket, 2),
+		readCh:    make(chan *msg.UDPPacket, 1),
+	}
+	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 128)}
+	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 8*window)}
+	done := make(chan struct{})
+	go func() {
+		pxy.runWorkConn(conn, msg.NewV2ReadWriter(conn))
+		close(done)
+	}()
+	t.Cleanup(func() {
+		conn.SetWriteDeadline(time.Unix(1, 0))
+		conn.Close()
+		<-done
+	})
+
+	// Wait for a full receive window without consuming data or granting more credit.
+	_, err = peer.Peek(make([]byte, window))
+	require.NoError(t, err)
+	require.NoError(t, peer.Close())
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP work connection stalled on a flow-controlled QUIC write after peer FIN")
+	}
+	require.EqualValues(t, 128, r.in.Load())
+	require.EqualValues(t, 256, r.out.Load())
+	require.EqualValues(t, 2, r.calls.Load())
+}
+
+func TestUDPMetricsConcurrent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, r := newUDPTestProxy(t)
+		peer := startUDPWorkConn(t, pxy)
+		const packets = 257
+		go func() {
+			for range packets {
+				pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 1024)}
+				if err := peer.ReadMsgInto(&msg.UDPPacket{}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+		for range packets {
+			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{Content: make([]byte, 512)}))
+			<-pxy.readCh
+		}
+		synctest.Wait()
+		pxy.Close()
+		r.check(t, packets*1024, packets*512, 5+3)
+	})
+}
+
+// Each operation accounts for one packet in each direction, excluding timers, framing and I/O.
+func BenchmarkUDPMetrics(b *testing.B) {
+	for _, size := range []int64{128, 1024} {
+		b.Run(fmt.Sprintf("%dB/direct", size), func(b *testing.B) {
+			r := recordUDPTraffic(b)
+			b.ReportAllocs()
+			b.SetBytes(2 * size)
+			for b.Loop() {
+				metrics.Server.AddTrafficIn("udp-test", "udp", size)
+				metrics.Server.AddTrafficOut("udp-test", "udp", size)
+			}
+			b.ReportMetric(float64(r.calls.Load())/float64(b.N), "calls/op")
+		})
+		b.Run(fmt.Sprintf("%dB/batched", size), func(b *testing.B) {
+			r := recordUDPTraffic(b)
+			b.ReportAllocs()
+			b.SetBytes(2 * size)
+			var pendingIn, pendingOut atomic.Int64
+			for b.Loop() {
+				if pendingIn.Add(size) >= udpMetricsFlushBytes {
+					metrics.Server.AddTrafficIn("udp-test", "udp", pendingIn.Swap(0))
+				}
+				if pendingOut.Add(size) >= udpMetricsFlushBytes {
+					metrics.Server.AddTrafficOut("udp-test", "udp", pendingOut.Swap(0))
+				}
+			}
+			if n := pendingIn.Swap(0); n > 0 {
+				metrics.Server.AddTrafficIn("udp-test", "udp", n)
+			}
+			if n := pendingOut.Swap(0); n > 0 {
+				metrics.Server.AddTrafficOut("udp-test", "udp", n)
+			}
+			require.Equal(b, int64(b.N)*size, r.in.Load())
+			require.Equal(b, int64(b.N)*size, r.out.Load())
+			b.ReportMetric(float64(r.calls.Load())/float64(b.N), "calls/op")
+		})
+	}
+}
