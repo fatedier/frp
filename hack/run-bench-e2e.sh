@@ -12,13 +12,14 @@ case ${1:---mode=docker} in
     --mode=quick|--mode=local)
         mode=${1#--mode=}
         scenarios=${BENCH_SCENARIOS:-tcp-throughput,slow-stream-mem}
-        case ",$scenarios," in
-            *,rtt-ramp,*|*,short-conn-cps,*) fail "rtt-ramp and short-conn-cps require --mode=docker" ;;
+        case ",$(printf '%s' "$scenarios" | tr -d '[:space:]')," in
+            *,rtt-ramp,*|*,short-conn-cps,*|*,weak-net,*|*,http-qps,*|*,udp-pps,*)
+                fail "rtt-ramp, short-conn-cps, weak-net, http-qps and udp-pps require --mode=docker" ;;
         esac
         ;;
     --mode=docker)
         mode=docker
-        scenarios=${BENCH_SCENARIOS:-tcp-throughput,rtt-ramp,slow-stream-mem,short-conn-cps}
+        scenarios=${BENCH_SCENARIOS:-tcp-throughput,rtt-ramp,slow-stream-mem,short-conn-cps,weak-net,http-qps,udp-pps}
         ;;
     *) fail "Usage: $0 [--mode=quick|local|docker]" ;;
 esac
