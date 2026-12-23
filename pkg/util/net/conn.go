@@ -16,6 +16,7 @@ package net
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
@@ -243,8 +244,20 @@ func (conn *wrapQuicStream) Close() error {
 }
 
 func NewCryptoReadWriter(rw io.ReadWriter, key []byte) (io.ReadWriter, error) {
-	encReader := libcrypto.NewReader(rw, key)
-	encWriter, err := libcrypto.NewWriter(rw, key)
+	block, err := libcrypto.NewBlock(key)
+	if err != nil {
+		return nil, err
+	}
+	return NewCryptoReadWriterWithBlock(rw, block)
+}
+
+// NewCryptoReadWriterWithBlock creates independent read and write streams for wire v1.
+func NewCryptoReadWriterWithBlock(rw io.ReadWriter, block cipher.Block) (io.ReadWriter, error) {
+	encReader, err := libcrypto.NewReaderWithBlock(rw, block)
+	if err != nil {
+		return nil, err
+	}
+	encWriter, err := libcrypto.NewWriterWithBlock(rw, block)
 	if err != nil {
 		return nil, err
 	}

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
@@ -68,6 +69,8 @@ func newTestControlSessionDialer(t *testing.T, protocol string, connector Connec
 		Token:  "token",
 	})
 	require.NoError(t, err)
+	block, err := libcrypto.NewBlock(authRuntime.EncryptionKey())
+	require.NoError(t, err)
 
 	return &controlSessionDialer{
 		ctx: context.Background(),
@@ -79,6 +82,7 @@ func newTestControlSessionDialer(t *testing.T, protocol string, connector Connec
 			},
 		},
 		auth:       authRuntime,
+		encBlock:   block,
 		clientSpec: clientSpec,
 		connectorCreator: func(context.Context, *v1.ClientCommonConfig) Connector {
 			return connector
@@ -117,6 +121,7 @@ func TestControlSessionDialerDialV1(t *testing.T) {
 	defer sessionCtx.Connector.Close()
 
 	require.Equal(t, "run-v1", sessionCtx.RunID)
+	require.Same(t, dialer.encBlock, sessionCtx.EncryptionBlock)
 	require.Empty(t, sessionCtx.UDPPacketCodec)
 	require.NotNil(t, sessionCtx.Conn)
 	require.NotNil(t, sessionCtx.Connector)

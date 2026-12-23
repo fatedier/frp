@@ -21,10 +21,56 @@ import (
 	"testing"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
+	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
+
+func TestEncryptionBlockCompatibility(t *testing.T) {
+	key := []byte("stream-key")
+	block, err := libcrypto.NewBlock(key)
+	require.NoError(t, err)
+
+	roundTrip := func(t *testing.T, a, b io.ReadWriter) {
+		t.Helper()
+		for _, pair := range [][2]io.ReadWriter{{a, b}, {b, a}} {
+			_, err := io.WriteString(pair[0], "message")
+			require.NoError(t, err)
+			buf := make([]byte, len("message"))
+			_, err = io.ReadFull(pair[1], buf)
+			require.NoError(t, err)
+			require.Equal(t, "message", string(buf))
+		}
+	}
+
+	t.Run("WithEncryptionBlockConn", func(t *testing.T) {
+		var buf bytes.Buffer
+		raw := WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(&buf, &buf, nil), nil)
+		defer raw.Close()
+		invalid, err := WithEncryptionBlockConn(raw, nil)
+		require.Error(t, err)
+		require.Nil(t, invalid)
+		a, err := WithEncryptionBlockConn(raw, block)
+		require.NoError(t, err)
+		b, err := WithEncryptionConn(raw, key)
+		require.NoError(t, err)
+		roundTrip(t, a, b)
+	})
+
+	t.Run("NewCryptoReadWriterWithBlock", func(t *testing.T) {
+		var buf bytes.Buffer
+		invalid, err := NewCryptoReadWriterWithBlock(&buf, nil)
+		require.Error(t, err)
+		require.Nil(t, invalid)
+		a, err := NewCryptoReadWriterWithBlock(&buf, block)
+		require.NoError(t, err)
+		b, err := NewCryptoReadWriter(&buf, key)
+		require.NoError(t, err)
+		roundTrip(t, a, b)
+	})
+}
 
 func TestNewAEADCryptoReadWriterRoundTrip(t *testing.T) {
 	clientConn, serverConn := stdnet.Pipe()

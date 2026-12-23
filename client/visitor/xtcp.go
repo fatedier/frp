@@ -182,7 +182,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 		return
 	}
 
-	muxConn, err := wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
+	muxConn, err := sv.wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
 		xl.Errorf("%v", err)
 		tunnelConn.Close()

@@ -59,6 +59,9 @@ func NewUDPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
 }
 
 func (pxy *UDPProxy) Run() (err error) {
+	if err := pxy.initEncryption(); err != nil {
+		return err
+	}
 	pxy.localAddr, err = net.ResolveUDPAddr("udp", net.JoinHostPort(pxy.cfg.LocalIP, strconv.Itoa(pxy.cfg.LocalPort)))
 	if err != nil {
 		return
@@ -90,7 +93,7 @@ func (pxy *UDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 	// close resources related with old workConn
 	pxy.Close()
 
-	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionKey)
+	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionBlock)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
 		return

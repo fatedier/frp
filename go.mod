@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
 	github.com/coreos/go-oidc/v3 v3.22.0
-	github.com/fatedier/golib v0.8.3
+	github.com/fatedier/golib v0.8.4
 	github.com/fatedier/yamux v0.4.0
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1

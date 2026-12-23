@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,7 @@ type controlSessionDialer struct {
 
 	common         *v1.ClientCommonConfig
 	auth           *auth.ClientAuth
+	encBlock       cipher.Block
 	clientSpec     *msg.ClientSpec
 	vnetController *vnet.Controller
 
@@ -93,13 +95,14 @@ func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, erro
 
 	success = true
 	return &SessionContext{
-		Common:         d.common,
-		RunID:          loginRespMsg.RunID,
-		Conn:           msg.NewConn(conn, msg.NewReadWriter(controlRW, d.common.Transport.WireProtocol)),
-		Auth:           d.auth,
-		Connector:      newMessageConnector(connector, d.common.Transport.WireProtocol),
-		VnetController: d.vnetController,
-		UDPPacketCodec: loginResult.udpPacketCodec,
+		Common:          d.common,
+		RunID:           loginRespMsg.RunID,
+		Conn:            msg.NewConn(conn, msg.NewReadWriter(controlRW, d.common.Transport.WireProtocol)),
+		Auth:            d.auth,
+		EncryptionBlock: d.encBlock,
+		Connector:       newMessageConnector(connector, d.common.Transport.WireProtocol),
+		VnetController:  d.vnetController,
+		UDPPacketCodec:  loginResult.udpPacketCodec,
 	}, nil
 }
 
@@ -221,5 +224,5 @@ func (d *controlSessionDialer) newControlReadWriter(conn net.Conn, cryptoContext
 			cryptoContext.TranscriptHash,
 		)
 	}
-	return netpkg.NewCryptoReadWriter(conn, d.auth.EncryptionKey())
+	return netpkg.NewCryptoReadWriterWithBlock(conn, d.encBlock)
 }

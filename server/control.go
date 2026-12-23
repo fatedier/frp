@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"io"
 	"math"
@@ -363,8 +364,9 @@ type SessionContext struct {
 	PluginManager *plugin.Manager
 	// verifies authentication based on selected method
 	AuthVerifier auth.Verifier
-	// key used for connection encryption
-	EncryptionKey []byte
+	// Work connections share a block. Key-only callers derive one per proxy.
+	EncryptionBlock cipher.Block
+	EncryptionKey   []byte
 	// control connection
 	Conn *msg.Conn
 	// A mux session carries exactly one control. Close it when the control is
@@ -927,6 +929,7 @@ func (ctl *Control) RegisterProxy(pxyMsg *msg.NewProxy) (remoteAddr string, err 
 		Configurer:         pxyConf,
 		ServerCfg:          ctl.sessionCtx.ServerCfg,
 		EncryptionKey:      ctl.sessionCtx.EncryptionKey,
+		EncryptionBlock:    ctl.sessionCtx.EncryptionBlock,
 		WireProtocol:       ctl.sessionCtx.WireProtocol,
 		UDPPacketCodec:     ctl.sessionCtx.UDPPacketCodec,
 	})

@@ -16,6 +16,7 @@ package client
 
 import (
 	"context"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"net"
@@ -121,7 +122,8 @@ type Service struct {
 	runID string
 
 	// Auth runtime and encryption materials
-	auth *auth.ClientAuth
+	auth     *auth.ClientAuth
+	encBlock cipher.Block
 
 	// web server for admin UI and apis
 	webServer     *httppkg.Server
@@ -174,6 +176,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	encBlock, err := crypto.NewBlock(authRuntime.EncryptionKey())
+	if err != nil {
+		return nil, fmt.Errorf("derive client encryption block: %w", err)
+	}
 
 	if options.ConfigSourceAggregator == nil {
 		return nil, fmt.Errorf("config source aggregator is required")
@@ -219,6 +225,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 	s := &Service{
 		ctx:              context.Background(),
 		auth:             authRuntime,
+		encBlock:         encBlock,
 		webServer:        webServer,
 		metricsServer:    metricsServer,
 		common:           options.Common,
@@ -371,6 +378,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 			ctx:              svr.ctx,
 			common:           svr.common,
 			auth:             svr.auth,
+			encBlock:         svr.encBlock,
 			clientSpec:       svr.clientSpec,
 			vnetController:   svr.vnetController,
 			connectorCreator: svr.connectorCreator,

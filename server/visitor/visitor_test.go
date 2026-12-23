@@ -15,16 +15,49 @@
 package visitor
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"testing"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
+	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
 )
+
+func TestManagerConcurrentEncryptedNewConn(t *testing.T) {
+	vm := NewManager()
+	listener, err := vm.Listen("stcp", "secret", []string{"*"})
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	require.NotNil(t, vm.listeners["stcp"].encBlock)
+
+	now := time.Now().Unix()
+	signKey := util.GetAuthKey("secret", now)
+	for range 4 {
+		t.Run("connection", func(t *testing.T) {
+			t.Parallel()
+			data, err := libcrypto.Encode([]byte("visitor payload"), []byte("secret"))
+			require.NoError(t, err)
+			raw := netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(bytes.NewReader(data), io.Discard, nil), nil)
+			require.NoError(t, vm.NewConn("stcp", raw, now, signKey, true, false, "user", wire.ProtocolV1))
+
+			// Each parallel caller can receive any of the queued streams.
+			conn, err := listener.Accept()
+			require.NoError(t, err)
+			defer conn.Close()
+			got, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			require.Equal(t, "visitor payload", string(got))
+		})
+	}
+}
 
 func TestManagerNewConnCarriesWireProtocolAndUDPPacketCodec(t *testing.T) {
 	vm := NewManager()

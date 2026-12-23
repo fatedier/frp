@@ -17,17 +17,71 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
+	libio "github.com/fatedier/golib/io"
 	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
+	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	plugin "github.com/fatedier/frp/pkg/plugin/client"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
+
+type xtcpStreamPlugin struct{ conn net.Conn }
+
+func (p *xtcpStreamPlugin) Name() string { return "xtcp-stream" }
+func (p *xtcpStreamPlugin) Close() error { return p.conn.Close() }
+func (p *xtcpStreamPlugin) Handle(_ context.Context, info *plugin.ConnectionInfo) {
+	p.conn = info.Conn
+}
+
+func TestXTCPStreamUsesSecretBlock(t *testing.T) {
+	serverKey := []byte("server-key")
+	cfg := &v1.XTCPProxyConfig{Secretkey: "visitor-secret"}
+	cfg.Transport.UseEncryption = true
+	pxy := NewProxy(t.Context(), cfg, &v1.ClientCommonConfig{}, serverKey, nil, nil, "").(*XTCPProxy)
+	require.NoError(t, pxy.Run())
+	require.NotNil(t, pxy.encryptionBlock)
+	require.NotNil(t, pxy.secretBlock)
+	require.NotSame(t, pxy.encryptionBlock, pxy.secretBlock)
+
+	var buf bytes.Buffer
+	raw := netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(&buf, &buf, nil), nil)
+	capture := &xtcpStreamPlugin{}
+	pxy.proxyPlugin = capture
+	pxy.handleStream(raw, &msg.StartWorkConn{})
+	require.NotNil(t, capture.conn)
+	defer pxy.Close()
+
+	peer, err := netpkg.WithEncryptionConn(raw, []byte(cfg.Secretkey))
+	require.NoError(t, err)
+	_, err = io.WriteString(peer, "visitor request")
+	require.NoError(t, err)
+	request := make([]byte, len("visitor request"))
+	_, err = io.ReadFull(capture.conn, request)
+	require.NoError(t, err)
+	require.Equal(t, "visitor request", string(request))
+
+	_, err = capture.conn.Write(request)
+	require.NoError(t, err)
+	// CFB with the wrong key yields different plaintext without a read error.
+	wrong, err := libcrypto.Decode(bytes.Clone(buf.Bytes()), serverKey)
+	require.NoError(t, err)
+	require.NotEqual(t, request, wrong)
+	response := make([]byte, len(request))
+	_, err = io.ReadFull(peer, response)
+	require.NoError(t, err)
+	require.Equal(t, request, response)
+}
 
 func TestXTCPProxyYamuxConfig(t *testing.T) {
 	cfg := newXTCPYamuxConfig()

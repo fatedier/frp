@@ -57,6 +57,9 @@ func NewSUDPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
 }
 
 func (pxy *SUDPProxy) Run() (err error) {
+	if err := pxy.initEncryption(); err != nil {
+		return err
+	}
 	pxy.localAddr, err = net.ResolveUDPAddr("udp", net.JoinHostPort(pxy.cfg.LocalIP, strconv.Itoa(pxy.cfg.LocalPort)))
 	if err != nil {
 		return
@@ -79,7 +82,7 @@ func (pxy *SUDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 	xl := pxy.xl
 	xl.Infof("incoming a new work connection for sudp proxy, %s", conn.RemoteAddr().String())
 
-	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionKey)
+	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionBlock)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
 		return

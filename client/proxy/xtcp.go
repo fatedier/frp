@@ -17,12 +17,14 @@
 package proxy
 
 import (
+	"crypto/cipher"
 	"fmt"
 	"io"
 	"net"
 	"reflect"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	fmux "github.com/fatedier/yamux"
 	"github.com/quic-go/quic-go"
 
@@ -41,7 +43,8 @@ func init() {
 type XTCPProxy struct {
 	*BaseProxy
 
-	cfg *v1.XTCPProxyConfig
+	cfg         *v1.XTCPProxyConfig
+	secretBlock cipher.Block
 }
 
 func NewXTCPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
@@ -53,6 +56,22 @@ func NewXTCPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
 		BaseProxy: baseProxy,
 		cfg:       unwrapped,
 	}
+}
+
+func (pxy *XTCPProxy) Run() error {
+	if pxy.cfg.Transport.UseEncryption && pxy.secretBlock == nil {
+		block, err := libcrypto.NewBlock([]byte(pxy.cfg.Secretkey))
+		if err != nil {
+			return fmt.Errorf("derive xtcp secret block: %w", err)
+		}
+		pxy.secretBlock = block
+	}
+	return pxy.BaseProxy.Run()
+}
+
+// XTCP streams connect directly to the visitor and use the proxy secret.
+func (pxy *XTCPProxy) handleStream(conn net.Conn, m *msg.StartWorkConn) {
+	pxy.HandleTCPWorkConnection(conn, m, pxy.secretBlock)
 }
 
 func (pxy *XTCPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkConn) {
@@ -174,7 +193,7 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 			xl.Errorf("accept connection error: %v", err)
 			return
 		}
-		go pxy.HandleTCPWorkConnection(muxConn, startWorkConnMsg, []byte(pxy.cfg.Secretkey))
+		go pxy.handleStream(muxConn, startWorkConnMsg)
 	}
 }
 
@@ -219,7 +238,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 			_ = c.CloseWithError(0, "")
 			return nil
 		}
-		go pxy.HandleTCPWorkConnection(netpkg.QuicStreamToNetConn(stream, c), startWorkConnMsg, []byte(pxy.cfg.Secretkey))
+		go pxy.handleStream(netpkg.QuicStreamToNetConn(stream, c), startWorkConnMsg)
 	}
 }
 
