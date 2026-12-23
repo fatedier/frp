@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,7 +37,7 @@ func parse(args []string) (options, error) {
 	f.StringVar(&o.bins.FRPC, "frpc", "./bin/frpc", "frpc executable with metricsServer support")
 	f.StringVar(&o.names, "scenarios", "", "comma-separated scenarios (default: all supported by mode)")
 	f.IntVar(&o.count, "count", 5, "repetitions per case")
-	f.DurationVar(&o.duration, "duration", 1500*time.Millisecond, "measurement duration per case (default for rtt-ramp: 5s)")
+	f.DurationVar(&o.duration, "duration", 1500*time.Millisecond, "measurement duration per case (rtt-ramp defaults to 5s and weak-net to 4s)")
 	f.StringVar(&o.env.Mode, "mode", "local", "local, quick or docker")
 	f.StringVar(&o.out, "out", "", "benchmark output path")
 	f.StringVar(&o.summary, "summary-out", "", "JSON summary path (default: alongside benchmark output)")
@@ -44,7 +45,7 @@ func parse(args []string) (options, error) {
 	f.StringVar(&o.env.Branch, "branch", "", "frp git branch")
 	f.StringVar(&o.env.Version, "version", "", "frp version (default: query both binaries)")
 	f.IntVar(&o.env.GOMAXPROCS, "gomaxprocs", runtime.GOMAXPROCS(0), "GOMAXPROCS for driver and both binaries")
-	f.BoolVar(&o.netns, "netns", true, "allow isolated network namespaces for rtt-ramp")
+	f.BoolVar(&o.netns, "netns", true, "allow isolated network namespaces for rtt-ramp and weak-net")
 	if err := f.Parse(args); err != nil {
 		return o, err
 	}
@@ -59,10 +60,22 @@ func parse(args []string) (options, error) {
 	if o.env.Mode != "local" && o.env.Mode != "quick" && o.env.Mode != "docker" {
 		return o, fmt.Errorf("unknown mode %q", o.env.Mode)
 	}
-	if o.count <= 0 || o.env.GOMAXPROCS <= 0 || o.duration <= 0 || o.duration+10*time.Second < 0 {
+	if o.count <= 0 || o.env.GOMAXPROCS <= 0 || o.duration <= 0 || o.duration+20*time.Second < 0 {
 		return o, errors.New("count, gomaxprocs and duration must be positive and within range")
 	}
 	return o, nil
+}
+
+func (o options) caseDuration(name string) time.Duration {
+	if !o.explicitDuration {
+		switch name {
+		case "rtt-ramp":
+			return 5 * time.Second
+		case "weak-net":
+			return 4 * time.Second
+		}
+	}
+	return o.duration
 }
 
 func (o options) selectScenarios() ([]scenarios.Scenario, error) {
@@ -178,10 +191,17 @@ func run(ctx context.Context, args []string) error {
 			return scenarios.ServeSource(ctx, args[1])
 		}
 	}
-	if len(args) == 3 && args[0] == "ramp" {
+	if len(args) == 3 && (args[0] == "ramp" || args[0] == "weak") {
 		d, err := time.ParseDuration(args[2])
 		if err != nil {
 			return err
+		}
+		if args[0] == "weak" {
+			r, err := scenarios.RunWeakLoad(ctx, args[1], d)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(r)
 		}
 		return scenarios.RunRampLoad(ctx, args[1], d)
 	}
@@ -205,10 +225,7 @@ func run(ctx context.Context, args []string) error {
 		if s.Name() == "short-conn-cps" {
 			fmt.Fprintln(os.Stderr, "pool0 requests poolCount=0. This checkout's frpc defaults 0 to 1. External binaries may differ.")
 		}
-		d := o.duration
-		if s.RequiresNetem() && !o.explicitDuration {
-			d = 5 * time.Second
-		}
+		d := o.caseDuration(s.Name())
 		for i := range o.count {
 			fmt.Fprintf(os.Stderr, "%s [%d/%d] %s per case\n", s.Name(), i+1, o.count, d)
 			samples, err := s.Run(ctx, o.bins, d)

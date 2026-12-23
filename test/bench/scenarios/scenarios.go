@@ -35,6 +35,9 @@ var All = []Scenario{
 	scenario{"rtt-ramp", true, true, ramp},
 	scenario{"slow-stream-mem", false, false, slow},
 	scenario{"short-conn-cps", true, false, short},
+	scenario{"weak-net", true, true, weak},
+	scenario{"http-qps", true, false, httpQPS},
+	scenario{"udp-pps", true, false, udpPPS},
 }
 
 const warmup = 200 * time.Millisecond

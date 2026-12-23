@@ -76,7 +76,7 @@ func TestFormat(t *testing.T) {
 }
 
 func TestConfigs(t *testing.T) {
-	server, client := configs(Transport{Mux: true, Pool: 16, Encrypt: true}, serverIP, [4]int{1, 2, 3, 4}, 5)
+	server, client, _ := configs(Transport{Mux: true, Pool: 16, Encrypt: true}, serverIP, [5]int{1, 2, 3, 4}, 5)
 	for _, s := range []string{server, client} {
 		for _, key := range []string{`metricsServer.addr = "127.0.0.1"`, "metricsServer.pprofEnable = true", "transport.tcpMux = true", `log.level = "error"`} {
 			if !strings.Contains(s, key) {
