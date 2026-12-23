@@ -193,10 +193,11 @@ func TestSessionConcurrentClientAndReport(t *testing.T) {
 	controller, sidCh := newTestController(t, []string{testAllowedUser})
 	sender := newCaptureMessageSender()
 	transporter := transport.NewMessageTransporter(sender)
+	// Valid mapped addresses let the NAT classification succeed, so analysis
+	// writes the report fields that HandleReport reads.
+	mappedAddrs := []string{"127.0.0.1:2000", "127.0.0.1:2001"}
 	visitor := newVisitorMessage(t, true)
-	// Valid mapped addresses let the visitor NAT classification succeed, so
-	// analysis writes the report fields that HandleReport reads.
-	visitor.MappedAddrs = []string{"127.0.0.1:2000", "127.0.0.1:2001"}
+	visitor.MappedAddrs = mappedAddrs
 
 	go controller.HandleVisitor(visitor, transporter, testAllowedUser)
 
@@ -212,10 +213,14 @@ func TestSessionConcurrentClientAndReport(t *testing.T) {
 		TransactionID: "client-transaction",
 		ProxyName:     visitor.ProxyName,
 		Sid:           sid,
-		MappedAddrs:   []string{"127.0.0.1:2000", "127.0.0.1:2001"},
+		MappedAddrs:   mappedAddrs,
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-done
+	}()
 	go func() {
 		defer close(done)
 		for {
@@ -239,13 +244,9 @@ func TestSessionConcurrentClientAndReport(t *testing.T) {
 			require.True(t, ok)
 			require.Empty(t, resp.Error)
 		case <-time.After(2 * time.Second):
-			close(stop)
-			<-done
 			t.Fatal("analysis did not finish; responses were not sent")
 		}
 	}
-	close(stop)
-	<-done
 }
 
 func TestHandleVisitorSessionPathWrongSignKeyForAllowedUser(t *testing.T) {
