@@ -94,13 +94,14 @@ func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, erro
 	}
 
 	success = true
+	writeTimeout := time.Duration(d.common.Transport.DialServerTimeout) * time.Second
 	return &SessionContext{
 		Common:          d.common,
 		RunID:           loginRespMsg.RunID,
 		Conn:            msg.NewConn(conn, msg.NewReadWriter(controlRW, d.common.Transport.WireProtocol)),
 		Auth:            d.auth,
 		EncryptionBlock: d.encBlock,
-		Connector:       newMessageConnector(connector, d.common.Transport.WireProtocol),
+		Connector:       newMessageConnector(connector, d.common.Transport.WireProtocol, writeTimeout),
 		VnetController:  d.vnetController,
 		UDPPacketCodec:  loginResult.udpPacketCodec,
 	}, nil
@@ -139,35 +140,38 @@ type loginExchangeResult struct {
 func (d *controlSessionDialer) exchangeLogin(conn net.Conn, loginMsg *msg.Login) (*loginExchangeResult, error) {
 	rw := msg.NewV1ReadWriter(conn)
 	var wireConn *wire.Conn
-	var clientHello wire.ClientHello
 	var clientHelloPayload []byte
 
-	if d.common.Transport.WireProtocol == wire.ProtocolV2 {
-		if err := wire.WriteMagic(conn); err != nil {
-			return nil, err
-		}
+	transport := &d.common.Transport
+	timeout := time.Duration(transport.DialServerTimeout) * time.Second
+	err := withWriteDeadline(conn, timeout, func() error {
+		if transport.WireProtocol == wire.ProtocolV2 {
+			if err := wire.WriteMagic(conn); err != nil {
+				return err
+			}
 
-		wireConn = wire.NewConn(conn)
-		rw = msg.NewV2ReadWriterWithConn(wireConn)
-		var err error
-		clientHello, err = wire.NewClientHello(wire.BootstrapInfo{
-			Transport: d.common.Transport.Protocol,
-			TLS:       lo.FromPtr(d.common.Transport.TLS.Enable) || d.common.Transport.Protocol == "wss" || d.common.Transport.Protocol == "quic",
-			TCPMux:    lo.FromPtr(d.common.Transport.TCPMux),
-		})
-		if err != nil {
-			return nil, err
+			wireConn = wire.NewConn(conn)
+			rw = msg.NewV2ReadWriterWithConn(wireConn)
+			clientHello, err := wire.NewClientHello(wire.BootstrapInfo{
+				Transport: transport.Protocol,
+				TLS:       lo.FromPtr(transport.TLS.Enable) || transport.Protocol == "wss" || transport.Protocol == "quic",
+				TCPMux:    lo.FromPtr(transport.TCPMux),
+			})
+			if err != nil {
+				return err
+			}
+			clientHelloFrame, err := wire.NewJSONFrame(wire.FrameTypeClientHello, clientHello)
+			if err != nil {
+				return err
+			}
+			if err := wireConn.WriteFrame(clientHelloFrame); err != nil {
+				return err
+			}
+			clientHelloPayload = clientHelloFrame.Payload
 		}
-		clientHelloFrame, err := wire.NewJSONFrame(wire.FrameTypeClientHello, clientHello)
-		if err != nil {
-			return nil, err
-		}
-		if err := wireConn.WriteFrame(clientHelloFrame); err != nil {
-			return nil, err
-		}
-		clientHelloPayload = clientHelloFrame.Payload
-	}
-	if err := rw.WriteMsg(loginMsg); err != nil {
+		return rw.WriteMsg(loginMsg)
+	})
+	if err != nil {
 		return nil, err
 	}
 

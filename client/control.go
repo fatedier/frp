@@ -151,7 +151,11 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 		workConn.Close()
 		return
 	}
-	if err = workConn.WriteMsg(m); err != nil {
+	timeout := time.Duration(ctl.sessionCtx.Common.Transport.DialServerTimeout) * time.Second
+	err = withWriteDeadline(workConn, timeout, func() error {
+		return workConn.WriteMsg(m)
+	})
+	if err != nil {
 		xl.Warnf("work connection write to server error: %v", err)
 		workConn.Close()
 		return

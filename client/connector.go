@@ -51,13 +51,23 @@ type MessageConnector interface {
 type messageConnector struct {
 	connector    Connector
 	wireProtocol string
+	writeTimeout time.Duration
 }
 
-func newMessageConnector(connector Connector, wireProtocol string) *messageConnector {
+func newMessageConnector(connector Connector, wireProtocol string, writeTimeout time.Duration) *messageConnector {
 	return &messageConnector{
 		connector:    connector,
 		wireProtocol: wireProtocol,
+		writeTimeout: writeTimeout,
 	}
+}
+
+func withWriteDeadline(conn net.Conn, timeout time.Duration, write func() error) error {
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	return write()
 }
 
 func (c *messageConnector) Connect() (*msg.Conn, error) {
@@ -65,9 +75,14 @@ func (c *messageConnector) Connect() (*msg.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = wire.WriteMagicIfV2(conn, c.wireProtocol); err != nil {
-		conn.Close()
-		return nil, err
+	if c.wireProtocol == wire.ProtocolV2 {
+		err = withWriteDeadline(conn, c.writeTimeout, func() error {
+			return wire.WriteMagic(conn)
+		})
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
 	}
 	return msg.NewConn(conn, msg.NewReadWriter(conn, c.wireProtocol)), nil
 }
@@ -249,7 +264,13 @@ func (c *quicConnector) Open() error {
 	}
 	staleConn, staleTr := c.conn, c.transport
 	c.conn, c.transport = nil, nil
-	dialCtx, dialCancel := context.WithCancel(c.ctx)
+	var dialCtx context.Context
+	var dialCancel context.CancelFunc
+	if timeout := time.Duration(c.cfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+		dialCtx, dialCancel = context.WithTimeout(c.ctx, timeout)
+	} else {
+		dialCtx, dialCancel = context.WithCancel(c.ctx)
+	}
 	if c.dialCancels == nil {
 		c.dialCancels = make(map[uint64]context.CancelFunc)
 	}
@@ -385,8 +406,14 @@ func (c *quicConnector) Connect() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 
+	streamCtx := c.ctx
+	if timeout := time.Duration(c.cfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithTimeout(c.ctx, timeout)
+		defer cancel()
+	}
 	// CloseWithError unblocks streams waiting for peer credit.
-	stream, err := conn.OpenStreamSync(context.Background())
+	stream, err := conn.OpenStreamSync(streamCtx)
 	if err != nil {
 		return nil, err
 	}
