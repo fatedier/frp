@@ -39,14 +39,14 @@ func NewHTTP2HTTPPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin
 		opts: opts,
 	}
 
-	rp := newHTTPBridgeReverseProxy(
+	rp, tr := newHTTPBridgeReverseProxy(
 		func(r *httputil.ProxyRequest) {
 			req := r.Out
 			rewriteHTTPPluginRequest(req, "http", p.opts.LocalAddr, p.opts.HostHeaderRewrite, p.opts.RequestHeaders)
 		},
-		nil,
+		false,
 	)
-	p.httpBridgePlugin = newHTTPBridgePluginServer(rp, false)
+	p.httpBridgePlugin = newHTTPBridgePluginServer(rp, tr, false)
 
 	return p, nil
 }

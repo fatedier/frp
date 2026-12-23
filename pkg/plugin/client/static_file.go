@@ -61,6 +61,7 @@ func NewStaticFilePlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 	sp.s = &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		_ = sp.s.Serve(listener)

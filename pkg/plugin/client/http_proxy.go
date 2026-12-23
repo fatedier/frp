@@ -38,7 +38,8 @@ func init() {
 }
 
 type HTTPProxy struct {
-	opts *v1.HTTPProxyPluginOptions
+	opts   *v1.HTTPProxyPluginOptions
+	dialer net.Dialer
 
 	l *Listener
 	s *http.Server
@@ -51,13 +52,15 @@ func NewHTTPProxyPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin
 	listener := NewProxyListener()
 
 	hp := &HTTPProxy{
-		l:    listener,
-		opts: opts,
+		l:      listener,
+		opts:   opts,
+		dialer: net.Dialer{Timeout: 30 * time.Second},
 	}
 
 	hp.s = &http.Server{
 		Handler:           hp,
 		ReadHeaderTimeout: httpProxyReadHeaderTimeout,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -70,7 +73,7 @@ func (hp *HTTPProxy) Name() string {
 	return v1.PluginHTTPProxy
 }
 
-func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
+func (hp *HTTPProxy) Handle(ctx context.Context, connInfo *ConnectionInfo) {
 	conn := connInfo.Conn
 	sc, rd := libnet.NewSharedConn(conn)
 	firstBytes := make([]byte, len(http.MethodConnect))
@@ -90,7 +93,7 @@ func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
 			_ = conn.Close()
 			return
 		}
-		hp.handleConnectReq(request, libio.WrapReadWriteCloser(bufRd, conn, conn.Close))
+		hp.handleConnectReq(request.WithContext(ctx), libio.WrapReadWriteCloser(bufRd, conn, conn.Close))
 		return
 	}
 
@@ -174,7 +177,7 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 		return
 	}
 
-	remote, err := net.Dial("tcp", req.URL.Host)
+	remote, err := hp.dialer.DialContext(req.Context(), "tcp", req.URL.Host)
 	if err != nil {
 		res := &http.Response{
 			StatusCode: 400,
