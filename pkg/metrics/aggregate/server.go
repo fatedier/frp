@@ -15,19 +15,27 @@
 package aggregate
 
 import (
+	"sync"
+	"sync/atomic"
+
 	"github.com/fatedier/frp/pkg/metrics/mem"
 	"github.com/fatedier/frp/pkg/metrics/prometheus"
 	"github.com/fatedier/frp/server/metrics"
 )
 
-// EnableMem start to mark metrics to memory monitor system.
+// EnableMem starts collecting in-memory server metrics.
 func EnableMem() {
-	sm.Add(mem.ServerMetrics)
+	sm.memOnce.Do(func() {
+		mem.Start()
+		sm.Add(mem.ServerMetrics)
+	})
 }
 
-// EnablePrometheus start to mark metrics to prometheus.
+// EnablePrometheus starts collecting Prometheus server metrics.
 func EnablePrometheus() {
-	sm.Add(prometheus.ServerMetrics)
+	sm.promOnce.Do(func() {
+		sm.Add(prometheus.ServerMetrics)
+	})
 }
 
 var sm = &serverMetrics{}
@@ -37,57 +45,78 @@ func init() {
 }
 
 type serverMetrics struct {
-	ms []metrics.ServerMetrics
+	memOnce  sync.Once
+	promOnce sync.Once
+	mu       sync.Mutex
+	ms       atomic.Pointer[[]metrics.ServerMetrics]
 }
 
-func (m *serverMetrics) Add(sm metrics.ServerMetrics) {
-	m.ms = append(m.ms, sm)
+func (m *serverMetrics) Add(collector metrics.ServerMetrics) {
+	if collector == nil {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.collectors()
+	// Published slices are immutable so forwarding never takes the writer lock.
+	next := make([]metrics.ServerMetrics, len(current)+1)
+	copy(next, current)
+	next[len(current)] = collector
+	m.ms.Store(&next)
+}
+
+func (m *serverMetrics) collectors() []metrics.ServerMetrics {
+	if p := m.ms.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (m *serverMetrics) NewClient() {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.NewClient()
 	}
 }
 
 func (m *serverMetrics) CloseClient() {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.CloseClient()
 	}
 }
 
 func (m *serverMetrics) NewProxy(name string, proxyType string, user string, clientID string) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.NewProxy(name, proxyType, user, clientID)
 	}
 }
 
 func (m *serverMetrics) CloseProxy(name string, proxyType string) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.CloseProxy(name, proxyType)
 	}
 }
 
 func (m *serverMetrics) OpenConnection(name string, proxyType string) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.OpenConnection(name, proxyType)
 	}
 }
 
 func (m *serverMetrics) CloseConnection(name string, proxyType string) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.CloseConnection(name, proxyType)
 	}
 }
 
 func (m *serverMetrics) AddTrafficIn(name string, proxyType string, trafficBytes int64) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.AddTrafficIn(name, proxyType, trafficBytes)
 	}
 }
 
 func (m *serverMetrics) AddTrafficOut(name string, proxyType string, trafficBytes int64) {
-	for _, v := range m.ms {
+	for _, v := range m.collectors() {
 		v.AddTrafficOut(name, proxyType, trafficBytes)
 	}
 }

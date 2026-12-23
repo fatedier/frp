@@ -15,6 +15,7 @@
 package mem
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -28,20 +29,22 @@ import (
 var (
 	sm = newServerMetrics()
 
-	ServerMetrics  server.ServerMetrics
-	StatsCollector Collector
+	ServerMetrics  server.ServerMetrics = sm
+	StatsCollector Collector            = sm
 )
 
-func init() {
-	ServerMetrics = sm
-	StatsCollector = sm
-	sm.run()
+// Start enables periodic cleanup of offline proxy statistics.
+func Start() {
+	sm.start()
 }
 
 type serverMetrics struct {
-	info  *ServerStatistics
-	clock clock.WithTicker
-	mu    sync.Mutex
+	info              *ServerStatistics
+	clock             clock.WithTicker
+	mu                sync.RWMutex
+	peakProxyStatsLen int
+	runOnce           sync.Once
+	stopCh            <-chan struct{}
 }
 
 func newServerMetrics() *serverMetrics {
@@ -67,8 +70,12 @@ func newServerMetricsWithClock(clk clock.WithTicker) *serverMetrics {
 	}
 }
 
+func (m *serverMetrics) start() {
+	m.runOnce.Do(m.run)
+}
+
 func (m *serverMetrics) run() {
-	go m.runUntil(nil)
+	go m.runUntil(m.stopCh)
 }
 
 func (m *serverMetrics) runUntil(stopCh <-chan struct{}) {
@@ -88,18 +95,26 @@ func (m *serverMetrics) runUntil(stopCh <-chan struct{}) {
 }
 
 func (m *serverMetrics) clearUselessInfo(continuousOfflineDuration time.Duration) (int, int) {
-	count := 0
-	total := 0
-	// To check if there are any proxies that have been closed for more than continuousOfflineDuration and remove them.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	total = len(m.info.ProxyStatistics)
+
+	count := 0
+	total := len(m.info.ProxyStatistics)
+	m.peakProxyStatsLen = max(m.peakProxyStatsLen, total)
 	for name, data := range m.info.ProxyStatistics {
 		if m.shouldClearProxyStats(data, continuousOfflineDuration) {
 			delete(m.info.ProxyStatistics, name)
 			count++
 			log.Tracef("clear proxy [%s]'s statistics data, lastCloseTime: [%s]", name, data.LastCloseTime.String())
 		}
+	}
+	remaining := len(m.info.ProxyStatistics)
+	if count > 0 && m.peakProxyStatsLen >= 1024 && remaining <= m.peakProxyStatsLen/4 {
+		// maps.Clone preserves the old table capacity even after large deletions.
+		newMap := make(map[string]*ProxyStatistics, remaining)
+		maps.Copy(newMap, m.info.ProxyStatistics)
+		m.info.ProxyStatistics = newMap
+		m.peakProxyStatsLen = remaining
 	}
 	return count, total
 }
@@ -147,6 +162,7 @@ func (m *serverMetrics) NewProxy(name string, proxyType string, user string, cli
 		}
 		m.info.ProxyStatistics[name] = proxyStats
 	}
+	m.peakProxyStatsLen = max(m.peakProxyStatsLen, len(m.info.ProxyStatistics))
 	proxyStats.User = user
 	proxyStats.ClientID = clientID
 	proxyStats.LastStartTime = m.clock.Now()
@@ -163,48 +179,38 @@ func (m *serverMetrics) CloseProxy(name string, proxyType string) {
 	}
 }
 
+// Only the counter references are safe to use after releasing the lock.
+func (m *serverMetrics) proxyCounters(name string) *ProxyStatistics {
+	m.mu.RLock()
+	proxyStats := m.info.ProxyStatistics[name]
+	m.mu.RUnlock()
+	return proxyStats
+}
+
 func (m *serverMetrics) OpenConnection(name string, _ string) {
 	m.info.CurConns.Inc(1)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	proxyStats, ok := m.info.ProxyStatistics[name]
-	if ok {
+	if proxyStats := m.proxyCounters(name); proxyStats != nil {
 		proxyStats.CurConns.Inc(1)
 	}
 }
 
 func (m *serverMetrics) CloseConnection(name string, _ string) {
 	m.info.CurConns.Dec(1)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	proxyStats, ok := m.info.ProxyStatistics[name]
-	if ok {
+	if proxyStats := m.proxyCounters(name); proxyStats != nil {
 		proxyStats.CurConns.Dec(1)
 	}
 }
 
 func (m *serverMetrics) AddTrafficIn(name string, _ string, trafficBytes int64) {
 	m.info.TotalTrafficIn.Inc(trafficBytes)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	proxyStats, ok := m.info.ProxyStatistics[name]
-	if ok {
+	if proxyStats := m.proxyCounters(name); proxyStats != nil {
 		proxyStats.TrafficIn.Inc(trafficBytes)
 	}
 }
 
 func (m *serverMetrics) AddTrafficOut(name string, _ string, trafficBytes int64) {
 	m.info.TotalTrafficOut.Inc(trafficBytes)
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	proxyStats, ok := m.info.ProxyStatistics[name]
-	if ok {
+	if proxyStats := m.proxyCounters(name); proxyStats != nil {
 		proxyStats.TrafficOut.Inc(trafficBytes)
 	}
 }
@@ -212,24 +218,24 @@ func (m *serverMetrics) AddTrafficOut(name string, _ string, trafficBytes int64)
 // Get stats data api.
 
 func (m *serverMetrics) GetServer() *ServerStats {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	s := &ServerStats{
 		TotalTrafficIn:  m.info.TotalTrafficIn.TodayCount(),
 		TotalTrafficOut: m.info.TotalTrafficOut.TodayCount(),
 		CurConns:        int64(m.info.CurConns.Count()),
 		ClientCounts:    int64(m.info.ClientCounts.Count()),
-		ProxyTypeCounts: make(map[string]int64),
 	}
+	m.mu.RLock()
+	s.ProxyTypeCounts = make(map[string]int64, len(m.info.ProxyTypeCounts))
 	for k, v := range m.info.ProxyTypeCounts {
 		s.ProxyTypeCounts[k] = int64(v.Count())
 	}
+	m.mu.RUnlock()
 	return s
 }
 
-func toProxyStats(name string, proxyStats *ProxyStatistics) *ProxyStats {
+func toProxyStats(proxyStats *ProxyStatistics) *ProxyStats {
 	ps := &ProxyStats{
-		Name:            name,
+		Name:            proxyStats.Name,
 		Type:            proxyStats.ProxyType,
 		User:            proxyStats.User,
 		ClientID:        proxyStats.ClientID,
@@ -248,53 +254,69 @@ func toProxyStats(name string, proxyStats *ProxyStatistics) *ProxyStats {
 	return ps
 }
 
-func (m *serverMetrics) GetProxiesByType(proxyType string) []*ProxyStats {
-	res := make([]*ProxyStats, 0)
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *serverMetrics) GetAllProxies() []*ProxyStats {
+	return m.getProxies(nil)
+}
 
-	for name, proxyStats := range m.info.ProxyStatistics {
-		if proxyStats.ProxyType != proxyType {
+func (m *serverMetrics) GetProxiesByType(proxyType string) []*ProxyStats {
+	return m.getProxies(&proxyType)
+}
+
+func (m *serverMetrics) getProxies(proxyType *string) []*ProxyStats {
+	m.mu.RLock()
+	size := len(m.info.ProxyStatistics)
+	if proxyType != nil {
+		size /= max(1, len(m.info.ProxyTypeCounts))
+	}
+	snapshots := make([]ProxyStatistics, 0, size)
+	for _, proxyStats := range m.info.ProxyStatistics {
+		if proxyType != nil && proxyStats.ProxyType != *proxyType {
 			continue
 		}
-		res = append(res, toProxyStats(name, proxyStats))
+		snapshots = append(snapshots, *proxyStats)
+	}
+	m.mu.RUnlock()
+
+	res := make([]*ProxyStats, len(snapshots))
+	for i := range snapshots {
+		res[i] = toProxyStats(&snapshots[i])
 	}
 	return res
 }
 
-func (m *serverMetrics) GetProxiesByTypeAndName(proxyType string, proxyName string) (res *ProxyStats) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	proxyStats, ok := m.info.ProxyStatistics[proxyName]
-	if ok && proxyStats.ProxyType == proxyType {
-		res = toProxyStats(proxyName, proxyStats)
+func (m *serverMetrics) proxySnapshot(name string) (ProxyStatistics, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if stats := m.info.ProxyStatistics[name]; stats != nil {
+		return *stats, true
 	}
-	return
+	return ProxyStatistics{}, false
 }
 
-func (m *serverMetrics) GetProxyByName(proxyName string) (res *ProxyStats) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	proxyStats, ok := m.info.ProxyStatistics[proxyName]
-	if ok {
-		res = toProxyStats(proxyName, proxyStats)
+func (m *serverMetrics) GetProxiesByTypeAndName(proxyType string, proxyName string) *ProxyStats {
+	stats, ok := m.proxySnapshot(proxyName)
+	if !ok || stats.ProxyType != proxyType {
+		return nil
 	}
-	return
+	return toProxyStats(&stats)
 }
 
-func (m *serverMetrics) GetProxyTraffic(name string) (res *ProxyTrafficInfo) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	proxyStats, ok := m.info.ProxyStatistics[name]
-	if ok {
-		res = &ProxyTrafficInfo{
-			Name: name,
-		}
-		res.TrafficIn = proxyStats.TrafficIn.GetLastDaysCount(ReserveDays)
-		res.TrafficOut = proxyStats.TrafficOut.GetLastDaysCount(ReserveDays)
+func (m *serverMetrics) GetProxyByName(proxyName string) *ProxyStats {
+	stats, ok := m.proxySnapshot(proxyName)
+	if !ok {
+		return nil
 	}
-	return
+	return toProxyStats(&stats)
+}
+
+func (m *serverMetrics) GetProxyTraffic(name string) *ProxyTrafficInfo {
+	stats, ok := m.proxySnapshot(name)
+	if !ok {
+		return nil
+	}
+	return &ProxyTrafficInfo{
+		Name:       name,
+		TrafficIn:  stats.TrafficIn.GetLastDaysCount(ReserveDays),
+		TrafficOut: stats.TrafficOut.GetLastDaysCount(ReserveDays),
+	}
 }

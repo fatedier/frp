@@ -17,10 +17,12 @@ package http
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -46,6 +48,9 @@ type fakeStatsCollector struct {
 	proxies   map[string]*mem.ProxyStats
 	traffic   map[string]*mem.ProxyTrafficInfo
 	pruneable map[string]bool
+
+	getAllCalls    int
+	getByTypeCalls []string
 }
 
 func (f *fakeStatsCollector) GetServer() *mem.ServerStats {
@@ -55,7 +60,13 @@ func (f *fakeStatsCollector) GetServer() *mem.ServerStats {
 	return &mem.ServerStats{ProxyTypeCounts: map[string]int64{}}
 }
 
+func (f *fakeStatsCollector) GetAllProxies() []*mem.ProxyStats {
+	f.getAllCalls++
+	return slices.Collect(maps.Values(f.proxies))
+}
+
 func (f *fakeStatsCollector) GetProxiesByType(proxyType string) []*mem.ProxyStats {
+	f.getByTypeCalls = append(f.getByTypeCalls, proxyType)
 	items := make([]*mem.ProxyStats, 0)
 	for _, ps := range f.proxies {
 		if ps.Type == proxyType {
@@ -394,6 +405,44 @@ func TestAPIV2ClientDetailEncodedKey(t *testing.T) {
 	}
 	if encodedResp.Data.Status.CurConns != 7 || encodedResp.Data.Status.ProxyCount != 1 {
 		t.Fatalf("encoded client detail status mismatch: %#v", encodedResp.Data.Status)
+	}
+}
+
+func TestAPIV2ProxyStatsQueries(t *testing.T) {
+	for _, tt := range []struct {
+		path      string
+		allCalls  int
+		typeCalls []string
+	}{
+		{"/api/v2/proxies", 1, nil},
+		{"/api/v2/users", 1, nil},
+		{"/api/v2/clients/alice.client-a", 1, nil},
+		{"/api/v2/proxies?type=tcp", 0, []string{"tcp"}},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			router := newV2TestRouter(newV2TestController(t))
+			collector := mem.StatsCollector.(*fakeStatsCollector)
+			resp := performRequest(router, tt.path)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("status mismatch, want %d got %d", http.StatusOK, resp.Code)
+			}
+			if collector.getAllCalls != tt.allCalls || !slices.Equal(collector.getByTypeCalls, tt.typeCalls) {
+				t.Fatalf("unexpected stats queries, GetAllProxies called %d times, GetProxiesByType called with %v",
+					collector.getAllCalls, collector.getByTypeCalls)
+			}
+			if tt.path == "/api/v2/proxies" {
+				page := decodeResponse[v2EnvelopeForTest[model.V2PageResp[model.V2ProxyResp]]](t, resp).Data
+				want := []string{"http-alice", "tcp-alice", "tcp-empty", "udp-bob"}
+				if page.Total != len(want) || len(page.Items) != len(want) {
+					t.Fatalf("proxy list mismatch: %#v", page)
+				}
+				for i, name := range want {
+					if page.Items[i].Name != name {
+						t.Fatalf("proxy[%d] = %q, want %q", i, page.Items[i].Name, name)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -808,6 +857,8 @@ func newV2TestController(t *testing.T) *Controller {
 				User:     "bob",
 				ClientID: "client-b",
 			},
+			// Unknown types must not contribute to v2 proxy, user or client totals.
+			"unknown": {Name: "unknown", Type: "unknown", User: "alice", ClientID: "client-a", CurConns: 9},
 		},
 		traffic: map[string]*mem.ProxyTrafficInfo{
 			"tcp-alice": {
