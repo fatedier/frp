@@ -34,6 +34,7 @@ func EnableMem() {
 // EnablePrometheus starts collecting Prometheus server metrics.
 func EnablePrometheus() {
 	sm.promOnce.Do(func() {
+		prometheus.Start()
 		sm.Add(prometheus.ServerMetrics)
 	})
 }
