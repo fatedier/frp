@@ -10,6 +10,8 @@
 
 ### Testing
 - `make test` - Run unit tests
+- `make bench` - Run microbenchmarks (6 × 100ms) and save results in `.cache/bench/`. Override with `BENCH_PKGS`, `BENCH_PATTERN`, `BENCH_COUNT`, `BENCH_TIME`, `BENCH_CPU`, or `BENCH_OUT`.
+- `make bench-compare OLD=old.bench NEW=new.bench` - Compare results with benchstat. Pass extra flags through `BENCHSTAT_ARGS`.
 - `make e2e` - Run end-to-end tests
 - `make e2e-trace` - Run e2e tests with trace logging
 - `make alltest` - Run all tests including vet, unit tests, and e2e
