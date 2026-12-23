@@ -15,9 +15,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -29,6 +31,7 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/transport"
+	"github.com/fatedier/frp/pkg/util/log"
 	frpnet "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
@@ -291,4 +294,118 @@ func BenchmarkUDPMetrics(b *testing.B) {
 			b.ReportMetric(float64(r.calls.Load())/float64(b.N), "calls/op")
 		})
 	}
+}
+
+type udpDeadlineConn struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *udpDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.deadlines = append(c.deadlines, d)
+	return c.Conn.SetReadDeadline(d)
+}
+
+func TestUDPWorkConnDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, _ := newUDPTestProxy(t)
+		for _, compressed := range []bool{false, true} {
+			client, server := net.Pipe()
+			record := &udpDeadlineConn{Conn: server}
+			server = record
+			if compressed {
+				client = frpnet.WithCompressionConn(client)
+				server = frpnet.WithCompressionConn(server)
+			}
+			peer := msg.NewConn(client, msg.NewV2ReadWriter(client))
+			done := make(chan struct{})
+			start := time.Now()
+			go func() {
+				pxy.runWorkConn(server, msg.NewV2ReadWriter(server))
+				close(done)
+			}()
+			synctest.Wait()
+			require.Equal(t, []time.Time{start.Add(time.Minute)}, record.deadlines)
+			time.Sleep(9 * time.Second)
+			require.NoError(t, peer.WriteMsg(&msg.Ping{}))
+			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
+			<-pxy.readCh
+			synctest.Wait()
+			require.Len(t, record.deadlines, 1)
+
+			// Pings alone keep the connection alive beyond the initial deadline.
+			for i := 1; i <= 7; i++ {
+				time.Sleep(time.Until(start.Add(time.Duration(i) * 10 * time.Second)))
+				require.NoError(t, peer.WriteMsg(&msg.Ping{}))
+				synctest.Wait()
+				require.Len(t, record.deadlines, 1+i)
+				require.Equal(t, time.Now().Add(time.Minute), record.deadlines[i])
+			}
+			time.Sleep(11 * time.Second)
+			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
+			<-pxy.readCh
+			synctest.Wait()
+			require.Len(t, record.deadlines, 9)
+			require.Equal(t, time.Now().Add(time.Minute), record.deadlines[8])
+			require.NoError(t, peer.Close())
+			<-done
+		}
+	})
+}
+
+func TestUDPWorkConnRotationClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, _ := newUDPTestProxy(t)
+		var wg sync.WaitGroup
+		start := func() *msg.Conn {
+			client, server := net.Pipe()
+			wg.Go(func() { pxy.runWorkConn(server, msg.NewV2ReadWriter(server)) })
+			return msg.NewConn(client, msg.NewV2ReadWriter(client))
+		}
+		// Block both directions on every generation, including a full readCh.
+		for range 8 {
+			peer := start()
+			synctest.Wait()
+			pxy.sendCh <- &msg.UDPPacket{Content: []byte("blocked")}
+			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
+			synctest.Wait()
+		}
+		for range 16 {
+			peer := start()
+			wg.Go(func() {
+				defer peer.Close()
+				_ = peer.WriteMsg(&msg.UDPPacket{})
+			})
+			wg.Go(pxy.Close)
+		}
+		wg.Wait()
+	})
+}
+
+func BenchmarkUDPWorkConnReader(b *testing.B) {
+	b.Cleanup(log.SetLogger(log.ErrorLevel))
+	pxy := &UDPProxy{
+		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
+		readCh:    make(chan *msg.UDPPacket),
+	}
+	client, server := net.Pipe()
+	record := &udpDeadlineConn{Conn: server}
+	done := make(chan struct{})
+	go func() {
+		pxy.runWorkConn(record, msg.NewV2ReadWriter(record))
+		close(done)
+	}()
+	// Pre-encode one frame so the timed loop measures the reader and channel handoff.
+	var frame bytes.Buffer
+	require.NoError(b, msg.NewV2ReadWriter(&frame).WriteMsg(&msg.UDPPacket{Content: make([]byte, 64)}))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := client.Write(frame.Bytes()); err != nil {
+			b.Fatal(err)
+		}
+		<-pxy.readCh
+	}
+	client.Close()
+	<-done
+	b.ReportMetric(float64(len(record.deadlines))/float64(b.N), "deadlines/op")
 }

@@ -20,9 +20,8 @@ import (
 	"net"
 	"reflect"
 	"strconv"
+	"sync"
 	"time"
-
-	"github.com/fatedier/golib/errors"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
@@ -39,12 +38,8 @@ type UDPProxy struct {
 	cfg *v1.UDPProxyConfig
 
 	localAddr *net.UDPAddr
-	readCh    chan *msg.UDPPacket
-
-	// include msg.UDPPacket and msg.Ping
-	sendCh   chan msg.Message
-	workConn net.Conn
-	closed   bool
+	closeCh   chan struct{}
+	closed    bool
 }
 
 func NewUDPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
@@ -75,98 +70,115 @@ func (pxy *UDPProxy) Close() {
 
 	if !pxy.closed {
 		pxy.closed = true
-		if pxy.workConn != nil {
-			pxy.workConn.Close()
-		}
-		if pxy.readCh != nil {
-			close(pxy.readCh)
-		}
-		if pxy.sendCh != nil {
-			close(pxy.sendCh)
+		if pxy.closeCh != nil {
+			close(pxy.closeCh)
 		}
 	}
 }
 
 func (pxy *UDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
-	xl := pxy.xl
-	xl.Infof("incoming a new work connection for udp proxy, %s", conn.RemoteAddr().String())
-	// close resources related with old workConn
-	pxy.Close()
+	pxy.mu.Lock()
+	if pxy.closed {
+		pxy.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if pxy.closeCh != nil {
+		close(pxy.closeCh)
+	}
+	closeCh := make(chan struct{})
+	pxy.closeCh = closeCh
+	pxy.mu.Unlock()
 
+	pxy.startUDPWorkConn(conn, pxy.localAddr, closeCh, pxy.cfg.Transport.ProxyProtocolVersion)
+}
+
+// UDP replaces one work connection at a time. SUDP can have several connections
+// sharing the proxy's close signal. Each connection owns its own packet channels.
+func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, closeCh <-chan struct{}, proxyProtocolVersion string) {
+	select {
+	case <-closeCh:
+		_ = conn.Close()
+		return
+	default:
+	}
+	xl := pxy.xl
+	xl.Infof("incoming a new work connection for %s proxy, %s", pxy.baseCfg.Type, conn.RemoteAddr().String())
 	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionBlock)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
 		return
 	}
-
-	// Plain UDP payload follows the configured wire protocol for message framing.
 	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.clientCfg.Transport.WireProtocol, pxy.udpPacketCodec)
 	if err != nil {
 		xl.Errorf("create UDP packet read writer: %v", err)
-		workConn.Close()
+		_ = workConn.Close()
 		return
 	}
 
-	pxy.mu.Lock()
-	pxy.workConn = workConn
 	readCh := make(chan *msg.UDPPacket, 1024)
 	sendCh := make(chan msg.Message, 1024)
-	pxy.readCh = readCh
-	pxy.sendCh = sendCh
-	pxy.closed = false
-	pxy.mu.Unlock()
+	done := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		close(done)
+		_ = workConn.Close()
+		_ = workConn.SetDeadline(time.Unix(1, 0))
+	})
+	go func() {
+		select {
+		case <-closeCh:
+			stop()
+		case <-done:
+		}
+	}()
 
-	workConnReaderFn := func(rw msg.ReadWriter, readCh chan *msg.UDPPacket) {
+	// Only this reader sends to readCh. Closing it shuts down Forwarder.
+	go func() {
+		defer stop()
+		defer close(readCh)
 		for {
-			var udpMsg msg.UDPPacket
-			if errRet := rw.ReadMsgInto(&udpMsg); errRet != nil {
-				xl.Warnf("read from workConn for udp error: %v", errRet)
+			var packet msg.UDPPacket
+			if err := payloadRW.ReadMsgInto(&packet); err != nil {
+				xl.Warnf("read from workConn for udp error: %v", err)
 				return
 			}
-			if errRet := errors.PanicToError(func() {
-				xl.Tracef("get udp package from workConn, len: %d", len(udpMsg.Content))
-				readCh <- &udpMsg
-			}); errRet != nil {
-				xl.Infof("reader goroutine for udp work connection closed: %v", errRet)
+			if xl.IsTraceEnabled() {
+				xl.Tracef("get udp package from workConn, len: %d", len(packet.Content))
+			}
+			select {
+			case readCh <- &packet:
+			case <-done:
 				return
 			}
 		}
-	}
-	workConnSenderFn := func(rw msg.ReadWriter, sendCh chan msg.Message) {
-		defer func() {
-			xl.Infof("writer goroutine for udp work connection closed")
-		}()
-		var errRet error
-		for rawMsg := range sendCh {
-			switch m := rawMsg.(type) {
-			case *msg.UDPPacket:
-				xl.Tracef("send udp package to workConn, len: %d", len(m.Content))
-			case *msg.Ping:
+	}()
+
+	// Forwarder can still be sending replies during teardown. Leave sendCh open.
+	go func() {
+		defer stop()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			var m msg.Message
+			select {
+			case m = <-sendCh:
+				if xl.IsTraceEnabled() {
+					if packet, ok := m.(*msg.UDPPacket); ok {
+						xl.Tracef("send udp package to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
+					}
+				}
+			case <-ticker.C:
 				xl.Tracef("send ping message to udp workConn")
+				m = &msg.Ping{}
+			case <-done:
+				return
 			}
-			if errRet = rw.WriteMsg(rawMsg); errRet != nil {
-				xl.Errorf("udp work write error: %v", errRet)
+			if err := payloadRW.WriteMsg(m); err != nil {
+				xl.Errorf("udp work write error: %v", err)
 				return
 			}
 		}
-	}
-	heartbeatFn := func(sendCh chan msg.Message) {
-		var errRet error
-		for {
-			time.Sleep(time.Duration(30) * time.Second)
-			if errRet = errors.PanicToError(func() {
-				sendCh <- &msg.Ping{}
-			}); errRet != nil {
-				xl.Tracef("heartbeat goroutine for udp work connection closed")
-				break
-			}
-		}
-	}
+	}()
 
-	go workConnSenderFn(payloadRW, sendCh)
-	go workConnReaderFn(payloadRW, readCh)
-	go heartbeatFn(sendCh)
-
-	// Call Forwarder with proxy protocol version (empty string means no proxy protocol)
-	udp.Forwarder(pxy.localAddr, readCh, sendCh, int(pxy.clientCfg.UDPPacketSize), pxy.cfg.Transport.ProxyProtocolVersion)
+	udp.Forwarder(localAddr, readCh, sendCh, int(pxy.clientCfg.UDPPacketSize), proxyProtocolVersion)
 }
