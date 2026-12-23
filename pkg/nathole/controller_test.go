@@ -194,6 +194,9 @@ func TestSessionConcurrentClientAndReport(t *testing.T) {
 	sender := newCaptureMessageSender()
 	transporter := transport.NewMessageTransporter(sender)
 	visitor := newVisitorMessage(t, true)
+	// Valid mapped addresses let the visitor NAT classification succeed, so
+	// analysis writes the report fields that HandleReport reads.
+	visitor.MappedAddrs = []string{"127.0.0.1:2000", "127.0.0.1:2001"}
 
 	go controller.HandleVisitor(visitor, transporter, testAllowedUser)
 
@@ -226,9 +229,21 @@ func TestSessionConcurrentClientAndReport(t *testing.T) {
 		}
 	}()
 
-	// Let HandleVisitor run the analysis while the other goroutine keeps
-	// updating the client message and reading analysis results.
-	time.Sleep(200 * time.Millisecond)
+	// Responses are sent only after NAT analysis succeeds, so receiving both
+	// without an error proves that HandleReport raced with real analysis
+	// results instead of reading default values.
+	for i := 0; i < 2; i++ {
+		select {
+		case m := <-sender.messages:
+			resp, ok := m.(*msg.NatHoleResp)
+			require.True(t, ok)
+			require.Empty(t, resp.Error)
+		case <-time.After(2 * time.Second):
+			close(stop)
+			<-done
+			t.Fatal("analysis did not finish; responses were not sent")
+		}
+	}
 	close(stop)
 	<-done
 }
