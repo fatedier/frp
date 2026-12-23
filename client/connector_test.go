@@ -17,9 +17,13 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -61,6 +65,136 @@ func TestNewConnector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDefaultConnectorTLSConfigCache(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &v1.ClientCommonConfig{ServerAddr: "example.com"}
+	opts := &cfg.Transport.TLS
+	opts.Enable = new(true)
+	opts.CertFile = filepath.Join(dir, "client.crt")
+	opts.KeyFile = filepath.Join(dir, "client.key")
+	opts.TrustedCaFile = filepath.Join(dir, "ca.crt")
+	writeCerts := func() []byte {
+		t.Helper()
+		server, err := transport.NewServerTLSConfig("", "", "")
+		require.NoError(t, err)
+		cert := server.Certificates[0]
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		require.NoError(t, err)
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+		require.NoError(t, os.WriteFile(opts.CertFile, certPEM, 0o600))
+		require.NoError(t, os.WriteFile(opts.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600))
+		require.NoError(t, os.WriteFile(opts.TrustedCaFile, certPEM, 0o600))
+		return cert.Certificate[0]
+	}
+
+	original := writeCerts()
+	c := NewConnector(t.Context(), cfg).(*defaultConnectorImpl)
+	first, err := c.tlsConfig()
+	require.NoError(t, err)
+	require.Equal(t, cfg.ServerAddr, first.ServerName)
+	require.NotNil(t, first.ClientSessionCache)
+	require.Equal(t, original, first.Certificates[0].Certificate[0])
+
+	require.NoError(t, os.Remove(opts.TrustedCaFile))
+	next := NewConnector(t.Context(), cfg).(*defaultConnectorImpl)
+	_, err = next.tlsConfig()
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.Remove(opts.CertFile))
+	require.NoError(t, os.Remove(opts.KeyFile))
+	cached, err := c.tlsConfig()
+	require.NoError(t, err)
+	require.Same(t, first, cached)
+
+	replacement := writeCerts()
+	reloaded, err := next.tlsConfig()
+	require.NoError(t, err)
+	require.NotSame(t, first, reloaded)
+	require.NotSame(t, first.ClientSessionCache, reloaded.ClientSessionCache)
+	require.Equal(t, replacement, reloaded.Certificates[0].Certificate[0])
+	require.False(t, first.RootCAs.Equal(reloaded.RootCAs))
+}
+
+func newTestTLSConnector(t testing.TB, version uint16) Connector {
+	t.Helper()
+	server, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	server.MinVersion, server.MaxVersion = version, version
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", server)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = conn.Write([]byte{1})
+			}()
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	cfg := &v1.ClientCommonConfig{ServerAddr: addr.IP.String(), ServerPort: addr.Port}
+	cfg.Transport.Protocol = "tcp"
+	cfg.Transport.TCPMux = new(false)
+	cfg.Transport.TLS.Complete()
+	c := NewConnector(t.Context(), cfg)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Open())
+	return c
+}
+
+func dialTestTLS(t testing.TB, c Connector) tls.ConnectionState {
+	t.Helper()
+	conn, err := c.Connect()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	// Read application data so TLS 1.3 processes the post-handshake ticket.
+	_, err = io.ReadFull(conn, make([]byte, 1))
+	require.NoError(t, err)
+	return conn.(*tls.Conn).ConnectionState()
+}
+
+func TestDefaultConnectorTLSSessionResumption(t *testing.T) {
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		t.Run(tls.VersionName(version), func(t *testing.T) {
+			c := newTestTLSConnector(t, version)
+			first := dialTestTLS(t, c)
+			require.Equal(t, version, first.Version)
+			require.False(t, first.DidResume)
+			require.True(t, dialTestTLS(t, c).DidResume)
+		})
+	}
+}
+
+func TestDefaultConnectorConcurrentTLS(t *testing.T) {
+	c := newTestTLSConnector(t, tls.VersionTLS13)
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			require.True(t, dialTestTLS(t, c).HandshakeComplete)
+			require.True(t, dialTestTLS(t, c).DidResume)
+		})
+	}
+}
+
+func BenchmarkDefaultConnectorTLS(b *testing.B) {
+	c := newTestTLSConnector(b, tls.VersionTLS13)
+	dialTestTLS(b, c)
+	b.ReportAllocs()
+	resumed := 0
+	for b.Loop() {
+		if dialTestTLS(b, c).DidResume {
+			resumed++
+		}
+	}
+	b.ReportMetric(float64(resumed)/float64(b.N), "resumed/op")
 }
 
 func listenQUICLoopbackUDP(t *testing.T, network string) *net.UDPConn {
