@@ -87,9 +87,10 @@ func BenchmarkDecodeV2MessageFrame(b *testing.B) {
 func BenchmarkV2ReadWriter(b *testing.B) {
 	for _, tc := range v2BenchmarkCases() {
 		b.Run("WriteMsg/"+tc.name, func(b *testing.B) {
-			var buf bytes.Buffer
+			var buf countingBuffer
 			rw := NewV2ReadWriter(&buf)
 			require.NoError(b, rw.WriteMsg(tc.msg))
+			buf.writes = 0
 			b.ReportAllocs()
 			b.SetBytes(int64(buf.Len()))
 			for b.Loop() {
@@ -98,6 +99,7 @@ func BenchmarkV2ReadWriter(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			b.ReportMetric(float64(buf.writes)/float64(b.N), "writes/op")
 			v2BenchmarkBytesSink = buf.Bytes()
 		})
 

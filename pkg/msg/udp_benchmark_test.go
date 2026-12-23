@@ -137,12 +137,13 @@ func BenchmarkUDPPacketV2CodecWrite(b *testing.B) {
 				{name: "binary", value: wire.UDPPacketCodecBinary},
 			} {
 				b.Run(fmt.Sprintf("payload-%d/%s/%s", payloadSize, tc.name, codec.name), func(b *testing.B) {
-					var buf bytes.Buffer
+					var buf countingBuffer
 					rw, err := NewUDPPacketReadWriter(&buf, wire.ProtocolV2, codec.value)
 					if err != nil {
 						b.Fatal(err)
 					}
 					expected := udpBenchmarkWireBytes(b, tc.packet, codec.value)
+					b.ReportAllocs()
 					b.SetBytes(int64(len(expected)))
 					for b.Loop() {
 						buf.Reset()
@@ -150,6 +151,7 @@ func BenchmarkUDPPacketV2CodecWrite(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
+					b.ReportMetric(float64(buf.writes)/float64(b.N), "writes/op")
 					if !bytes.Equal(buf.Bytes(), expected) {
 						b.Fatalf("encoded packet mismatch: got %d bytes, want %d", buf.Len(), len(expected))
 					}
@@ -178,6 +180,7 @@ func BenchmarkUDPPacketV2CodecRead(b *testing.B) {
 						b.Fatal(err)
 					}
 					var decoded Message
+					b.ReportAllocs()
 					b.SetBytes(int64(len(encoded)))
 					for b.Loop() {
 						stream.Reset(encoded)
