@@ -152,6 +152,13 @@ type HTTPPluginOptions struct {
 	Path      string   `json:"path"`
 	Ops       []string `json:"ops"`
 	TLSVerify bool     `json:"tlsVerify,omitempty"`
+	// TimeoutSeconds limits each HTTP request, including reading the response.
+	// The default is 30 seconds.
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
+}
+
+func (o *HTTPPluginOptions) Complete() {
+	o.TimeoutSeconds = util.EmptyOr(o.TimeoutSeconds, 30)
 }
 
 type HeaderOperations struct {

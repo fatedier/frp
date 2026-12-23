@@ -61,7 +61,10 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
 		errs = AppendError(errs, fmt.Errorf("invalid transport.maxPoolCount, must be non-negative"))
 	}
 
-	for _, p := range c.HTTPPlugins {
+	for i, p := range c.HTTPPlugins {
+		if p.TimeoutSeconds < 0 {
+			errs = AppendError(errs, fmt.Errorf("invalid httpPlugins[%d].timeoutSeconds, must be non-negative", i))
+		}
 		if !lo.Every(SupportedHTTPPluginOps, p.Ops) {
 			errs = AppendError(errs, fmt.Errorf("invalid http plugin ops, optional values are %v", SupportedHTTPPluginOps))
 		}

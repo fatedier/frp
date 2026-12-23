@@ -27,6 +27,7 @@ import (
 
 	"github.com/fatedier/frp/pkg/msg"
 	frplog "github.com/fatedier/frp/pkg/util/log"
+	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
 type testPlugin struct {
@@ -89,34 +90,34 @@ var mutablePluginOps = []struct {
 	{name: "new user conn", op: OpNewUserConn},
 }
 
-func callMutableWithUser(m *Manager, op string, user string) (string, error) {
+func callMutableWithUser(ctx context.Context, m *Manager, op string, user string) (string, error) {
 	switch op {
 	case OpLogin:
-		got, err := m.Login(&LoginContent{Login: msg.Login{User: user}})
+		got, err := m.Login(ctx, &LoginContent{Login: msg.Login{User: user}})
 		if got == nil {
 			return "", err
 		}
 		return got.User, err
 	case OpNewProxy:
-		got, err := m.NewProxy(&NewProxyContent{User: UserInfo{User: user}})
+		got, err := m.NewProxy(ctx, &NewProxyContent{User: UserInfo{User: user}})
 		if got == nil {
 			return "", err
 		}
 		return got.User.User, err
 	case OpPing:
-		got, err := m.Ping(&PingContent{User: UserInfo{User: user}})
+		got, err := m.Ping(ctx, &PingContent{User: UserInfo{User: user}})
 		if got == nil {
 			return "", err
 		}
 		return got.User.User, err
 	case OpNewWorkConn:
-		got, err := m.NewWorkConn(&NewWorkConnContent{User: UserInfo{User: user}})
+		got, err := m.NewWorkConn(ctx, &NewWorkConnContent{User: UserInfo{User: user}})
 		if got == nil {
 			return "", err
 		}
 		return got.User.User, err
 	case OpNewUserConn:
-		got, err := m.NewUserConn(&NewUserConnContent{User: UserInfo{User: user}})
+		got, err := m.NewUserConn(ctx, &NewUserConnContent{User: UserInfo{User: user}})
 		if got == nil {
 			return "", err
 		}
@@ -176,6 +177,25 @@ func mutateMutableContent(t *testing.T, op string, content any, user string) any
 	}
 }
 
+func TestPluginRequestContext(t *testing.T) {
+	var empty context.Context
+	ctx, xl := newPluginRequestContext(empty)
+	if ctx.Err() != nil || GetReqidFromContext(ctx) == "" || xlog.FromContextSafe(ctx) != xl {
+		t.Fatal("expected a live request context with a request ID and logger")
+	}
+
+	type key struct{}
+	parent, cancel := context.WithCancel(context.WithValue(ctx, key{}, "value"))
+	child, childLog := newPluginRequestContext(parent)
+	cancel()
+	if child.Err() != context.Canceled || child.Value(key{}) != "value" {
+		t.Fatal("request context lost parent cancellation or values")
+	}
+	if childLog == xl || xlog.FromContextSafe(child) != childLog || GetReqidFromContext(child) == GetReqidFromContext(ctx) {
+		t.Fatal("expected a separate request logger and request ID")
+	}
+}
+
 func TestManagerMutableContentAcrossOps(t *testing.T) {
 	for _, tt := range mutablePluginOps {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,7 +233,7 @@ func TestManagerMutableContentAcrossOps(t *testing.T) {
 				},
 			})
 
-			got, err := callMutableWithUser(m, tt.op, "initial")
+			got, err := callMutableWithUser(t.Context(), m, tt.op, "initial")
 			if err != nil {
 				t.Fatalf("mutable op failed: %v", err)
 			}
@@ -244,7 +264,7 @@ func TestManagerMutableContentRejectStopsChain(t *testing.T) {
 		},
 	})
 
-	got, err := m.Ping(&PingContent{})
+	got, err := m.Ping(t.Context(), &PingContent{})
 	if err == nil {
 		t.Fatal("expected reject error")
 	}
@@ -281,7 +301,7 @@ func TestManagerMutableContentPluginErrorLogLevel(t *testing.T) {
 				},
 			})
 
-			_, err := callMutableWithUser(m, tt.op, "initial")
+			_, err := callMutableWithUser(t.Context(), m, tt.op, "initial")
 			if err == nil {
 				t.Fatal("expected plugin error")
 			}
@@ -315,7 +335,7 @@ func TestManagerCloseProxyAggregatesErrors(t *testing.T) {
 		})
 	}
 
-	err := m.CloseProxy(&CloseProxyContent{})
+	err := m.CloseProxy(t.Context(), &CloseProxyContent{})
 	if err == nil {
 		t.Fatal("expected close proxy error")
 	}
