@@ -61,6 +61,8 @@ func (cfg *ClientCfg) checkVisitorAllowed(visitorUser string) error {
 }
 
 type Session struct {
+	mu sync.RWMutex
+
 	sid            string
 	analysisKey    string
 	recommandMode  int
@@ -81,24 +83,24 @@ type Session struct {
 	notifyCh chan struct{}
 }
 
-func (s *Session) genAnalysisKey() {
+func (s *Session) genAnalysisKey(vm *msg.NatHoleVisitor, cm *msg.NatHoleClient, vNatFeature, cNatFeature *NatFeature) string {
 	hash := md5.New()
-	vIPs := slices.Compact(parseIPs(s.visitorMsg.MappedAddrs))
+	vIPs := slices.Compact(parseIPs(vm.MappedAddrs))
 	if len(vIPs) > 0 {
 		hash.Write([]byte(vIPs[0]))
 	}
-	hash.Write([]byte(s.vNatFeature.NatType))
-	hash.Write([]byte(s.vNatFeature.Behavior))
-	hash.Write([]byte(strconv.FormatBool(s.vNatFeature.RegularPortsChange)))
+	hash.Write([]byte(vNatFeature.NatType))
+	hash.Write([]byte(vNatFeature.Behavior))
+	hash.Write([]byte(strconv.FormatBool(vNatFeature.RegularPortsChange)))
 
-	cIPs := slices.Compact(parseIPs(s.clientMsg.MappedAddrs))
+	cIPs := slices.Compact(parseIPs(cm.MappedAddrs))
 	if len(cIPs) > 0 {
 		hash.Write([]byte(cIPs[0]))
 	}
-	hash.Write([]byte(s.cNatFeature.NatType))
-	hash.Write([]byte(s.cNatFeature.Behavior))
-	hash.Write([]byte(strconv.FormatBool(s.cNatFeature.RegularPortsChange)))
-	s.analysisKey = hex.EncodeToString(hash.Sum(nil))
+	hash.Write([]byte(cNatFeature.NatType))
+	hash.Write([]byte(cNatFeature.Behavior))
+	hash.Write([]byte(strconv.FormatBool(cNatFeature.RegularPortsChange)))
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 type Controller struct {
@@ -232,15 +234,22 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 		return
 	}
 
+	session.mu.RLock()
+	clientMsg := session.clientMsg
+	clientTransporter := session.clientTransporter
+	session.mu.RUnlock()
+
 	// Make hole-punching decisions based on the NAT information of the client and visitor.
-	vResp, cResp, err := c.analysis(session)
+	vResp, cResp, err := c.analysis(session, clientMsg)
 	if err != nil {
 		log.Debugf("sid [%s] analysis error: %v", sid, err)
 		vResp = c.GenNatHoleResponse(session.visitorMsg.TransactionID, nil, err.Error())
-		cResp = c.GenNatHoleResponse(session.clientMsg.TransactionID, nil, err.Error())
+		cResp = c.GenNatHoleResponse(clientMsg.TransactionID, nil, err.Error())
 	}
+	session.mu.Lock()
 	session.cResp = cResp
 	session.vResp = vResp
+	session.mu.Unlock()
 
 	// send response to visitor and client
 	var g errgroup.Group
@@ -257,7 +266,7 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 		if cResp.DetectBehavior.Role == "sender" {
 			time.Sleep(1 * time.Second)
 		}
-		_ = session.clientTransporter.Send(cResp)
+		_ = clientTransporter.Send(cResp)
 		return nil
 	})
 	_ = g.Wait()
@@ -273,8 +282,10 @@ func (c *Controller) HandleClient(m *msg.NatHoleClient, transporter transport.Me
 		return
 	}
 	log.Tracef("handle client message, sid [%s], server name: %s", session.sid, m.ProxyName)
+	session.mu.Lock()
 	session.clientMsg = m
 	session.clientTransporter = transporter
+	session.mu.Unlock()
 	select {
 	case session.notifyCh <- struct{}{}:
 	default:
@@ -289,11 +300,16 @@ func (c *Controller) HandleReport(m *msg.NatHoleReport) {
 		log.Tracef("sid [%s] report make hole success: %v, but session not found", m.Sid, m.Success)
 		return
 	}
+	session.mu.RLock()
+	analysisKey := session.analysisKey
+	mode := session.recommandMode
+	index := session.recommandIndex
+	session.mu.RUnlock()
 	if m.Success {
-		c.analyzer.ReportSuccess(session.analysisKey, session.recommandMode, session.recommandIndex)
+		c.analyzer.ReportSuccess(analysisKey, mode, index)
 	}
 	log.Infof("sid [%s] report make hole success: %v, mode %v, index %v",
-		m.Sid, m.Success, session.recommandMode, session.recommandIndex)
+		m.Sid, m.Success, mode, index)
 }
 
 func (c *Controller) GenNatHoleResponse(transactionID string, session *Session, errInfo string) *msg.NatHoleResp {
@@ -310,8 +326,7 @@ func (c *Controller) GenNatHoleResponse(transactionID string, session *Session, 
 
 // analysis analyzes the NAT type and behavior of the visitor and client, then makes hole-punching decisions.
 // return the response to the visitor and client.
-func (c *Controller) analysis(session *Session) (*msg.NatHoleResp, *msg.NatHoleResp, error) {
-	cm := session.clientMsg
+func (c *Controller) analysis(session *Session, cm *msg.NatHoleClient) (*msg.NatHoleResp, *msg.NatHoleResp, error) {
 	vm := session.visitorMsg
 
 	cNatFeature, err := ClassifyNATFeature(cm.MappedAddrs, parseIPs(cm.AssistedAddrs))
@@ -323,15 +338,18 @@ func (c *Controller) analysis(session *Session) (*msg.NatHoleResp, *msg.NatHoleR
 	if err != nil {
 		return nil, nil, fmt.Errorf("classify visitor nat feature error: %v", err)
 	}
-	session.cNatFeature = cNatFeature
-	session.vNatFeature = vNatFeature
-	session.genAnalysisKey()
+	analysisKey := session.genAnalysisKey(vm, cm, vNatFeature, cNatFeature)
 
-	mode, index, cBehavior, vBehavior := c.analyzer.GetRecommandBehaviors(session.analysisKey, cNatFeature, vNatFeature)
+	mode, index, cBehavior, vBehavior := c.analyzer.GetRecommandBehaviors(analysisKey, cNatFeature, vNatFeature)
+	session.mu.Lock()
+	session.analysisKey = analysisKey
 	session.recommandMode = mode
 	session.recommandIndex = index
+	session.cNatFeature = cNatFeature
+	session.vNatFeature = vNatFeature
 	session.cBehavior = cBehavior
 	session.vBehavior = vBehavior
+	session.mu.Unlock()
 
 	timeoutMs := max(cBehavior.SendDelayMs, vBehavior.SendDelayMs) + 5000
 	if cBehavior.ListenRandomPorts > 0 || vBehavior.ListenRandomPorts > 0 {

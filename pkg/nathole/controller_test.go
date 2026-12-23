@@ -189,6 +189,50 @@ func TestHandleVisitorSessionPathChecksAllowUsers(t *testing.T) {
 	})
 }
 
+func TestSessionConcurrentClientAndReport(t *testing.T) {
+	controller, sidCh := newTestController(t, []string{testAllowedUser})
+	sender := newCaptureMessageSender()
+	transporter := transport.NewMessageTransporter(sender)
+	visitor := newVisitorMessage(t, true)
+
+	go controller.HandleVisitor(visitor, transporter, testAllowedUser)
+
+	var sid string
+	select {
+	case sid = <-sidCh:
+		require.NotEmpty(t, sid)
+	case <-time.After(2 * time.Second):
+		t.Fatal("visitor was not admitted")
+	}
+
+	clientMsg := &msg.NatHoleClient{
+		TransactionID: "client-transaction",
+		ProxyName:     visitor.ProxyName,
+		Sid:           sid,
+		MappedAddrs:   []string{"127.0.0.1:2000", "127.0.0.1:2001"},
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				controller.HandleClient(clientMsg, transporter)
+				controller.HandleReport(&msg.NatHoleReport{Sid: sid, Success: true})
+			}
+		}
+	}()
+
+	// Let HandleVisitor run the analysis while the other goroutine keeps
+	// updating the client message and reading analysis results.
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	<-done
+}
+
 func TestHandleVisitorSessionPathWrongSignKeyForAllowedUser(t *testing.T) {
 	controller, sidCh := newTestController(t, []string{testAllowedUser})
 	requireRejection(t, controller, sidCh, testAllowedUser, false, testSignatureErr)
