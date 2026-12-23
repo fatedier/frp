@@ -91,8 +91,9 @@ func ForwardUserConn(udpConn *net.UDPConn, readCh <-chan *msg.UDPPacket, sendCh 
 }
 
 const (
-	sessionTimeout = 30 * time.Second
-	sessionRefresh = 5 * time.Second
+	defaultMaxSessions = 16384
+	sessionTimeout     = 30 * time.Second
+	sessionRefresh     = 5 * time.Second
 )
 
 type udpSession struct {
@@ -100,6 +101,12 @@ type udpSession struct {
 	start       time.Time
 	lastRefresh atomic.Int64  // Monotonic nanoseconds since start.
 	ready       chan struct{} // Only used when the first datagram must include a proxy header.
+
+	key           netip.AddrPort
+	unrepliedPrev *udpSession
+	unrepliedNext *udpSession
+	inUnreplied   bool
+	replied       atomic.Bool
 }
 
 func (s *udpSession) refreshDeadline() {
@@ -134,10 +141,13 @@ type forwarder struct {
 	bufSize              int
 	proxyProtocolVersion string
 	dial                 func(*net.UDPAddr) (net.Conn, error)
+	maxSessions          int
 
-	mu       sync.RWMutex
-	sessions map[netip.AddrPort]*udpSession // nil after shutdown
-	writers  sync.WaitGroup
+	mu            sync.RWMutex
+	sessions      map[netip.AddrPort]*udpSession // nil after shutdown
+	unrepliedHead *udpSession
+	unrepliedTail *udpSession
+	writers       sync.WaitGroup
 }
 
 func Forwarder(dstAddr *net.UDPAddr, readCh <-chan *msg.UDPPacket, sendCh chan<- msg.Message, bufSize int, proxyProtocolVersion string) {
@@ -156,6 +166,44 @@ func Forwarder(dstAddr *net.UDPAddr, readCh <-chan *msg.UDPPacket, sendCh chan<-
 	}()
 }
 
+func (f *forwarder) sessionLimit() int {
+	if f.maxSessions <= 0 {
+		return defaultMaxSessions
+	}
+	return f.maxSessions
+}
+
+// The unreplied queue is ordered by session creation and protected by f.mu.
+func (f *forwarder) addUnreplied(s *udpSession) {
+	s.unrepliedPrev = f.unrepliedTail
+	if f.unrepliedTail == nil {
+		f.unrepliedHead = s
+	} else {
+		f.unrepliedTail.unrepliedNext = s
+	}
+	f.unrepliedTail = s
+	s.inUnreplied = true
+}
+
+func (f *forwarder) removeUnreplied(s *udpSession) {
+	if !s.inUnreplied {
+		return
+	}
+	prev, next := s.unrepliedPrev, s.unrepliedNext
+	if prev == nil {
+		f.unrepliedHead = next
+	} else {
+		prev.unrepliedNext = next
+	}
+	if next == nil {
+		f.unrepliedTail = prev
+	} else {
+		next.unrepliedPrev = prev
+	}
+	s.unrepliedPrev, s.unrepliedNext = nil, nil
+	s.inUnreplied = false
+}
+
 func (f *forwarder) forward(packet *msg.UDPPacket) {
 	if packet == nil {
 		return
@@ -164,15 +212,18 @@ func (f *forwarder) forward(packet *msg.UDPPacket) {
 	if !key.IsValid() {
 		return
 	}
-	f.mu.RLock()
-	s, closed := f.sessions[key], f.sessions == nil
-	f.mu.RUnlock()
-	if closed {
-		return
-	}
 
 	var first bool
-	if s == nil {
+	f.mu.RLock()
+	s := f.sessions[key]
+	if s != nil {
+		f.mu.RUnlock()
+	} else {
+		drop := f.sessions == nil || (len(f.sessions) >= f.sessionLimit() && f.unrepliedHead == nil)
+		f.mu.RUnlock()
+		if drop {
+			return
+		}
 		s, first = f.openSession(key, packet.RemoteAddr)
 		if s == nil {
 			return
@@ -205,21 +256,46 @@ func (f *forwarder) openSession(key netip.AddrPort, remote *net.UDPAddr) (*udpSe
 	if err != nil {
 		return nil, false
 	}
-	s := &udpSession{conn: conn, start: time.Now()}
+	s := &udpSession{key: key, conn: conn, start: time.Now()}
 	_ = conn.SetReadDeadline(s.start.Add(sessionTimeout))
 	if f.proxyProtocolVersion != "" {
 		s.ready = make(chan struct{})
 	}
 
+	var victim *udpSession
 	f.mu.Lock()
 	if winner := f.sessions[key]; winner != nil || f.sessions == nil {
 		f.mu.Unlock()
 		_ = conn.Close()
 		return winner, false
 	}
+	if len(f.sessions) >= f.sessionLimit() {
+		for f.unrepliedHead != nil {
+			candidate := f.unrepliedHead
+			f.removeUnreplied(candidate)
+			// readReplies marks the first reply before acquiring f.mu.
+			if candidate.replied.Load() {
+				continue
+			}
+			if f.sessions[candidate.key] == candidate {
+				victim = candidate
+				delete(f.sessions, candidate.key)
+				break
+			}
+		}
+		if victim == nil {
+			f.mu.Unlock()
+			_ = conn.Close()
+			return nil, false
+		}
+	}
 	f.sessions[key] = s
+	f.addUnreplied(s)
 	f.writers.Go(func() { f.readReplies(key, remote, s) })
 	f.mu.Unlock()
+	if victim != nil {
+		_ = victim.conn.Close()
+	}
 	return s, true
 }
 
@@ -232,6 +308,11 @@ func (f *forwarder) readReplies(key netip.AddrPort, remote *net.UDPAddr, s *udpS
 		n, err := s.conn.Read(buf)
 		if err != nil {
 			return
+		}
+		if !s.replied.Load() && s.replied.CompareAndSwap(false, true) {
+			f.mu.Lock()
+			f.removeUnreplied(s)
+			f.mu.Unlock()
 		}
 		s.refreshDeadline()
 		select {
@@ -246,6 +327,7 @@ func (f *forwarder) removeSession(key netip.AddrPort, s *udpSession) {
 	if f.sessions[key] == s {
 		delete(f.sessions, key)
 	}
+	f.removeUnreplied(s)
 	f.mu.Unlock()
 	_ = s.conn.Close()
 }
@@ -254,6 +336,11 @@ func (f *forwarder) close() {
 	f.mu.Lock()
 	sessions := f.sessions
 	f.sessions = nil
+	f.unrepliedHead, f.unrepliedTail = nil, nil
+	for _, s := range sessions {
+		s.unrepliedPrev, s.unrepliedNext = nil, nil
+		s.inUnreplied = false
+	}
 	f.mu.Unlock()
 	for _, s := range sessions {
 		_ = s.conn.Close()
