@@ -19,6 +19,7 @@ import (
 	"crypto/cipher"
 	"fmt"
 	"net"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"sync"
@@ -190,6 +191,18 @@ func (pxy *BaseProxy) InWorkConn(conn net.Conn, m *msg.StartWorkConn) {
 	pxy.HandleTCPWorkConnection(conn, m, pxy.encryptionBlock)
 }
 
+func resolveWorkConnTCPAddr(host string, port uint16, needAddr bool) (*net.TCPAddr, error) {
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+		if !needAddr {
+			return nil, nil
+		}
+		// Match ResolveTCPAddr's 16-byte IP representation even for plain IPv4.
+		ip := addr.As16()
+		return &net.TCPAddr{IP: ip[:], Port: int(port)}, nil
+	}
+	return net.ResolveTCPAddr("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+}
+
 // Common handler for tcp work connections.
 func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWorkConn, block cipher.Block) {
 	xl := pxy.xl
@@ -203,14 +216,15 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 		if m.DstAddr == "" {
 			m.DstAddr = "127.0.0.1"
 		}
+		needAddr := pxy.proxyPlugin != nil || baseCfg.Transport.ProxyProtocolVersion != ""
 		var err error
-		srcAddr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(m.SrcAddr, strconv.Itoa(int(m.SrcPort))))
+		srcAddr, err = resolveWorkConnTCPAddr(m.SrcAddr, m.SrcPort, needAddr)
 		if err != nil {
 			xl.Warnf("resolve source address [%s] error: %v", m.SrcAddr, err)
 			_ = workConn.Close()
 			return
 		}
-		dstAddr, err = net.ResolveTCPAddr("tcp", net.JoinHostPort(m.DstAddr, strconv.Itoa(int(m.DstPort))))
+		dstAddr, err = resolveWorkConnTCPAddr(m.DstAddr, m.DstPort, needAddr)
 		if err != nil {
 			xl.Warnf("resolve destination address [%s] error: %v", m.DstAddr, err)
 			_ = workConn.Close()
@@ -256,8 +270,10 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 		return
 	}
 
-	xl.Debugf("join connections, localConn(l[%s] r[%s]) workConn(l[%s] r[%s])", localConn.LocalAddr().String(),
-		localConn.RemoteAddr().String(), workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+	if xl.IsDebugEnabled() {
+		xl.Debugf("join connections, localConn(l[%s] r[%s]) workConn(l[%s] r[%s])", localConn.LocalAddr().String(),
+			localConn.RemoteAddr().String(), workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+	}
 
 	if connInfo.ProxyProtocolHeader != nil {
 		if _, err := connInfo.ProxyProtocolHeader.WriteTo(localConn); err != nil {

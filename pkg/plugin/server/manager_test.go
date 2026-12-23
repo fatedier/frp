@@ -65,17 +65,12 @@ func captureLogOutput(t *testing.T) *logCapture {
 	t.Helper()
 
 	logCaptureMu.Lock()
+	t.Cleanup(logCaptureMu.Unlock)
 	logOutput := &logCapture{}
-	oldLogger := frplog.Logger
-	frplog.Logger = goliblog.New(
+	t.Cleanup(frplog.SetLogger(goliblog.TraceLevel,
 		goliblog.WithOutput(logOutput),
-		goliblog.WithLevel(goliblog.TraceLevel),
 		goliblog.WithCaller(false),
-	)
-	t.Cleanup(func() {
-		frplog.Logger = oldLogger
-		logCaptureMu.Unlock()
-	})
+	))
 	return logOutput
 }
 
