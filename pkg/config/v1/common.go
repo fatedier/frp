@@ -16,6 +16,9 @@ package v1
 
 import (
 	"maps"
+	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"github.com/fatedier/frp/pkg/util/util"
 )
@@ -39,12 +42,24 @@ type QUICOptions struct {
 	KeepalivePeriod    int `json:"keepalivePeriod,omitempty"`
 	MaxIdleTimeout     int `json:"maxIdleTimeout,omitempty"`
 	MaxIncomingStreams int `json:"maxIncomingStreams,omitempty"`
+	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899) for QUIC
+	// connections. The default is false.
+	DisablePathMTUDiscovery bool `json:"disablePathMTUDiscovery,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {
 	c.KeepalivePeriod = util.EmptyOr(c.KeepalivePeriod, 10)
 	c.MaxIdleTimeout = util.EmptyOr(c.MaxIdleTimeout, 30)
 	c.MaxIncomingStreams = util.EmptyOr(c.MaxIncomingStreams, 100000)
+}
+
+func (c QUICOptions) ToQUICConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:          time.Duration(c.MaxIdleTimeout) * time.Second,
+		MaxIncomingStreams:      int64(c.MaxIncomingStreams),
+		KeepAlivePeriod:         time.Duration(c.KeepalivePeriod) * time.Second,
+		DisablePathMTUDiscovery: c.DisablePathMTUDiscovery,
+	}
 }
 
 type WebServerConfig struct {
