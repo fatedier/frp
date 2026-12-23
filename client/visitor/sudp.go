@@ -21,12 +21,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fatedier/golib/errors"
-
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/udp"
 	"github.com/fatedier/frp/pkg/util/xlog"
+)
+
+const (
+	sudpReadTimeout     = 60 * time.Second
+	sudpDeadlineRefresh = 10 * time.Second
+	sudpMinBackoff      = time.Second
+	sudpMaxBackoff      = 10 * time.Second
 )
 
 type SUDPVisitor struct {
@@ -55,6 +60,7 @@ func (sv *SUDPVisitor) Run() (err error) {
 		return fmt.Errorf("listen udp port %s error: %v", addr.String(), err)
 	}
 
+	// The worker and ForwardUserConn stop independently. Neither closes the packet channels.
 	sv.sendCh = make(chan *msg.UDPPacket, 1024)
 	sv.readCh = make(chan *msg.UDPPacket, 1024)
 
@@ -69,6 +75,7 @@ func (sv *SUDPVisitor) Run() (err error) {
 func (sv *SUDPVisitor) dispatcher() {
 	xl := xlog.FromContextSafe(sv.ctx)
 
+	backoff := sudpMinBackoff
 	for {
 		var firstPacket *msg.UDPPacket
 		select {
@@ -82,23 +89,38 @@ func (sv *SUDPVisitor) dispatcher() {
 			return
 		}
 
-		visitorConn, err := sv.getNewVisitorConn()
-		if err != nil {
-			xl.Warnf("newVisitorConn to frps error: %v, try to reconnect", err)
-			continue
-		}
-
-		sv.worker(visitorConn, firstPacket)
-
+		// A queued packet and shutdown can become ready together.
 		select {
 		case <-sv.checkCloseCh:
 			return
 		default:
 		}
+		visitorConn, err := sv.getNewVisitorConn()
+		if err != nil {
+			xl.Warnf("newVisitorConn to frps error: %v, try to reconnect", err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-sv.checkCloseCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(2*backoff, sudpMaxBackoff)
+			continue
+		}
+		backoff = sudpMinBackoff
+		sv.worker(visitorConn, firstPacket)
 	}
 }
 
 func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
+	// The visitor may have closed while the dial was in progress.
+	select {
+	case <-sv.checkCloseCh:
+		_ = workConn.Close()
+		return
+	default:
+	}
 	xl := xlog.FromContextSafe(sv.ctx)
 	xl.Debugf("starting sudp proxy worker")
 	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, sv.clientCfg.Transport.WireProtocol, udpPacketCodecFromHelper(sv.helper))
@@ -109,42 +131,42 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 	}
 	payloadConn := msg.NewConn(workConn, payloadRW)
 
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	closeCh := make(chan struct{})
+	done := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		close(done)
+		_ = payloadConn.Close()
+		_ = payloadConn.SetDeadline(time.Unix(1, 0))
+	})
 
 	// udp service -> frpc -> frps -> frpc visitor -> user
-	workConnReaderFn := func(payloadConn *msg.Conn) {
-		defer func() {
-			payloadConn.Close()
-			close(closeCh)
-			wg.Done()
-		}()
-
+	workConnReaderFn := func() {
+		defer stop()
+		var lastRefresh time.Time
 		for {
-			var (
-				rawMsg msg.Message
-				errRet error
-			)
-
-			// frpc will send heartbeat in workConn to frpc visitor for keeping alive
-			_ = payloadConn.SetReadDeadline(time.Now().Add(60 * time.Second))
-			if rawMsg, errRet = payloadConn.ReadMsg(); errRet != nil {
-				xl.Warnf("read from workconn for user udp conn error: %v", errRet)
+			if time.Since(lastRefresh) >= sudpDeadlineRefresh {
+				lastRefresh = time.Now()
+				_ = payloadConn.SetReadDeadline(lastRefresh.Add(sudpReadTimeout))
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+			rawMsg, err := payloadConn.ReadMsg()
+			if err != nil {
+				xl.Warnf("read from workconn for user udp conn error: %v", err)
 				return
 			}
 
-			_ = payloadConn.SetReadDeadline(time.Time{})
 			switch m := rawMsg.(type) {
 			case *msg.Ping:
 				xl.Debugf("frpc visitor get ping message from frpc")
 				continue
 			case *msg.UDPPacket:
-				if errRet := errors.PanicToError(func() {
-					sv.readCh <- m
+				select {
+				case sv.readCh <- m:
 					xl.Tracef("frpc visitor get udp packet from workConn, len: %d", len(m.Content))
-				}); errRet != nil {
-					xl.Infof("reader goroutine for udp work connection closed")
+				case <-done:
 					return
 				}
 			}
@@ -152,11 +174,8 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 	}
 
 	// udp service <- frpc <- frps <- frpc visitor <- user
-	workConnSenderFn := func(payloadConn *msg.Conn) {
-		defer func() {
-			payloadConn.Close()
-			wg.Done()
-		}()
+	workConnSenderFn := func() {
+		defer stop()
 
 		var errRet error
 		if firstPacket != nil {
@@ -180,15 +199,20 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 					return
 				}
 				xl.Tracef("send udp package to workConn, len: %d", len(udpMsg.Content))
-			case <-closeCh:
+			case <-done:
 				return
 			}
 		}
 	}
 
-	go workConnReaderFn(payloadConn)
-	go workConnSenderFn(payloadConn)
-
+	var wg sync.WaitGroup
+	wg.Go(workConnReaderFn)
+	wg.Go(workConnSenderFn)
+	select {
+	case <-sv.checkCloseCh:
+		stop()
+	case <-done:
+	}
 	wg.Wait()
 	xl.Infof("sudp worker is closed")
 }
@@ -220,6 +244,4 @@ func (sv *SUDPVisitor) Close() {
 	if sv.udpConn != nil {
 		sv.udpConn.Close()
 	}
-	close(sv.readCh)
-	close(sv.sendCh)
 }

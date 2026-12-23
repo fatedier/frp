@@ -18,9 +18,12 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -60,4 +63,80 @@ func TestUDPProxyInWorkConnGenerationChannels(t *testing.T) {
 	go inWorkConn(conn2)
 	close(start)
 	wg.Wait()
+}
+
+func TestUDPProxyForwarderClose(t *testing.T) {
+	for _, kind := range []string{"udp", "sudp"} {
+		t.Run(kind, func(t *testing.T) {
+			dst, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer dst.Close()
+			base := v1.ProxyBaseConfig{
+				Type:         kind,
+				ProxyBackend: v1.ProxyBackend{LocalIP: "127.0.0.1", LocalPort: dst.LocalAddr().(*net.UDPAddr).Port},
+			}
+			var cfg v1.ProxyConfigurer = &v1.UDPProxyConfig{ProxyBaseConfig: base}
+			if kind == "sudp" {
+				cfg = &v1.SUDPProxyConfig{ProxyBaseConfig: base}
+			}
+			pxy := NewProxy(t.Context(), cfg, &v1.ClientCommonConfig{UDPPacketSize: 1500}, nil, nil, nil, "")
+			require.NoError(t, pxy.Run())
+			defer pxy.Close()
+			client, server := net.Pipe()
+			defer server.Close()
+			deadline := time.Now().Add(3 * time.Second)
+			require.NoError(t, server.SetDeadline(deadline))
+			require.NoError(t, dst.SetDeadline(deadline))
+			pxy.InWorkConn(client, &msg.StartWorkConn{})
+			peer := msg.NewV1ReadWriter(server)
+			req := &msg.UDPPacket{
+				Content:    []byte("request"),
+				RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234},
+			}
+			require.NoError(t, peer.WriteMsg(req))
+			buf := make([]byte, 64)
+			n, src, err := dst.ReadFromUDP(buf)
+			require.NoError(t, err)
+			require.Equal(t, req.Content, buf[:n])
+			_, err = dst.WriteToUDP([]byte("reply"), src)
+			require.NoError(t, err)
+			var reply msg.UDPPacket
+			require.NoError(t, peer.ReadMsgInto(&reply))
+			require.Equal(t, "reply", string(reply.Content))
+			require.Equal(t, req.RemoteAddr.String(), reply.RemoteAddr.String())
+
+			// Race late replies against teardown while the work connection is not draining.
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for range 32 {
+					_, _ = dst.WriteToUDP([]byte("late"), src)
+				}
+			})
+			wg.Go(pxy.Close)
+			wg.Wait()
+			_, err = io.Copy(io.Discard, server)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestUDPProxyHeartbeatRotationClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &v1.UDPProxyConfig{}
+		cfg.Type = "udp"
+		pxy := NewProxy(t.Context(), cfg, &v1.ClientCommonConfig{UDPPacketSize: 1500}, nil, nil, nil, "")
+		defer pxy.Close()
+		for range 3 {
+			client, server := net.Pipe()
+			pxy.InWorkConn(client, &msg.StartWorkConn{})
+			synctest.Wait()
+			time.Sleep(30 * time.Second)
+			require.NoError(t, msg.NewV1ReadWriter(server).ReadMsgInto(&msg.Ping{}))
+			// Leave the next heartbeat blocked during rotation or shutdown.
+			time.Sleep(30 * time.Second)
+			synctest.Wait()
+		}
+		pxy.Close()
+		synctest.Wait()
+	})
 }
