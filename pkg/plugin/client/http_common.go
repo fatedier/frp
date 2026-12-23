@@ -18,6 +18,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	stdlog "log"
 	"net/http"
 	"net/http/httputil"
@@ -54,19 +55,26 @@ type httpBridgePlugin struct {
 	l           *Listener
 	s           *http.Server
 	httpsServer *httpsserver.Server
+	transport   *http.Transport
 
 	useSourceRemoteAddr bool
 }
 
-func newHTTPBridgePluginServer(handler http.Handler, useSourceRemoteAddr bool) *httpBridgePlugin {
+func newHTTPBridgePluginServer(
+	handler http.Handler,
+	transport *http.Transport,
+	useSourceRemoteAddr bool,
+) *httpBridgePlugin {
 	listener := NewProxyListener()
 	p := &httpBridgePlugin{
 		l:                   listener,
+		transport:           transport,
 		useSourceRemoteAddr: useSourceRemoteAddr,
 	}
 	p.s = &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: httpBridgeReadHeaderTimeout,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		_ = p.s.Serve(listener)
@@ -76,6 +84,7 @@ func newHTTPBridgePluginServer(handler http.Handler, useSourceRemoteAddr bool) *
 
 func newHTTPSBridgePluginServer(
 	handler http.Handler,
+	transport *http.Transport,
 	crtPath string,
 	keyPath string,
 	enableHTTP2 *bool,
@@ -90,6 +99,7 @@ func newHTTPSBridgePluginServer(
 		l:                   listener,
 		s:                   server.Server,
 		httpsServer:         server,
+		transport:           transport,
 		useSourceRemoteAddr: useSourceRemoteAddr,
 	}
 	go func() {
@@ -100,17 +110,25 @@ func newHTTPSBridgePluginServer(
 
 func newHTTPBridgeReverseProxy(
 	rewrite func(*httputil.ProxyRequest),
-	transport http.RoundTripper,
-) *httputil.ReverseProxy {
+	httpsBackend bool,
+) (*httputil.ReverseProxy, *http.Transport) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.MaxIdleConnsPerHost = 64
+	tr.IdleConnTimeout = 90 * time.Second
+	if httpsBackend {
+		// Preserve HTTP/1.1 for HTTPS backends, including protocol upgrades.
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+
 	rp := &httputil.ReverseProxy{
 		Rewrite:    rewrite,
+		Transport:  tr,
 		BufferPool: pool.NewBuffer(32 * 1024),
 		ErrorLog:   stdlog.New(log.NewWriteLogger(log.WarnLevel, 2), "", 0),
 	}
-	if transport != nil {
-		rp.Transport = transport
-	}
-	return rp
+	return rp, tr
 }
 
 func (p *httpBridgePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
@@ -126,6 +144,7 @@ func (p *httpBridgePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
 func (p *httpBridgePlugin) Close() error {
 	err := p.s.Close()
 	_ = p.l.Close()
+	p.transport.CloseIdleConnections()
 	return err
 }
 

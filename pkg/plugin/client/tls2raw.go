@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"time"
 
 	libio "github.com/fatedier/golib/io"
 
@@ -36,13 +37,15 @@ type TLS2RawPlugin struct {
 	opts *v1.TLS2RawPluginOptions
 
 	tlsConfig *tls.Config
+	dialer    net.Dialer
 }
 
 func NewTLS2RawPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin, error) {
 	opts := options.(*v1.TLS2RawPluginOptions)
 
 	p := &TLS2RawPlugin{
-		opts: opts,
+		opts:   opts,
+		dialer: net.Dialer{Timeout: 30 * time.Second},
 	}
 
 	tlsConfig, err := transport.NewServerTLSConfig(p.opts.CrtPath, p.opts.KeyPath, "")
@@ -58,12 +61,15 @@ func (p *TLS2RawPlugin) Handle(ctx context.Context, connInfo *ConnectionInfo) {
 
 	tlsConn := tls.Server(connInfo.Conn, p.tlsConfig)
 
-	if err := tlsConn.Handshake(); err != nil {
+	handshakeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := tlsConn.HandshakeContext(handshakeCtx)
+	cancel()
+	if err != nil {
 		xl.Warnf("tls handshake error: %v", err)
 		tlsConn.Close()
 		return
 	}
-	rawConn, err := net.Dial("tcp", p.opts.LocalAddr)
+	rawConn, err := p.dialer.DialContext(ctx, "tcp", p.opts.LocalAddr)
 	if err != nil {
 		xl.Warnf("dial to local addr error: %v", err)
 		tlsConn.Close()

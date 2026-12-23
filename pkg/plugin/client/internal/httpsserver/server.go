@@ -66,6 +66,7 @@ func New(handler http.Handler, crtPath, keyPath string, enableHTTP2 *bool) (*Ser
 	server.Server = &http.Server{
 		Handler:           withMisdirectedRequestCheck(handler),
 		ReadHeaderTimeout: 60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		TLSConfig:         tlsConfig,
 	}
 	if !lo.FromPtr(enableHTTP2) {
