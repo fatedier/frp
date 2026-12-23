@@ -80,7 +80,10 @@ func (c *Controller) Run() error {
 
 // handlePacket processes a single packet. The caller is responsible for managing the buffer.
 func (c *Controller) handlePacket(buf []byte) {
-	log.Tracef("vnet read from tun [%d]: %s", len(buf), base64.StdEncoding.EncodeToString(buf))
+	trace := log.IsLevelEnabled(log.TraceLevel)
+	if trace {
+		log.Tracef("vnet read from tun [%d]: %s", len(buf), base64.StdEncoding.EncodeToString(buf))
+	}
 
 	var src, dst net.IP
 	switch {
@@ -92,9 +95,11 @@ func (c *Controller) handlePacket(buf []byte) {
 		}
 		src = header.Src
 		dst = header.Dst
-		log.Tracef("%s >> %s %d/%-4d %-4x %d",
-			header.Src, header.Dst,
-			header.Len, header.TotalLen, header.ID, header.Flags)
+		if trace {
+			log.Tracef("%s >> %s %d/%-4d %-4x %d",
+				header.Src, header.Dst,
+				header.Len, header.TotalLen, header.ID, header.Flags)
+		}
 	case waterutil.IsIPv6(buf):
 		header, err := ipv6.ParseHeader(buf)
 		if err != nil {
@@ -103,11 +108,15 @@ func (c *Controller) handlePacket(buf []byte) {
 		}
 		src = header.Src
 		dst = header.Dst
-		log.Tracef("%s >> %s %d %d",
-			header.Src, header.Dst,
-			header.PayloadLen, header.TrafficClass)
+		if trace {
+			log.Tracef("%s >> %s %d %d",
+				header.Src, header.Dst,
+				header.PayloadLen, header.TrafficClass)
+		}
 	default:
-		log.Tracef("unknown packet, discarded(%d)", len(buf))
+		if trace {
+			log.Tracef("unknown packet, discarded(%d)", len(buf))
+		}
 		return
 	}
 
@@ -127,7 +136,9 @@ func (c *Controller) handlePacket(buf []byte) {
 		return
 	}
 
-	log.Tracef("no route found for packet from %s to %s", src, dst)
+	if trace {
+		log.Tracef("no route found for packet from %s to %s", src, dst)
+	}
 }
 
 func (c *Controller) Stop() error {
@@ -135,6 +146,19 @@ func (c *Controller) Stop() error {
 		return nil
 	}
 	return c.tun.Close()
+}
+
+// Match the length checks in x/net's ipv4.Header.Parse and ipv6.ParseHeader.
+// Malformed packets still go through the parser for the original error message.
+func validIPHeaderLength(data []byte) bool {
+	if len(data) < ipv4.HeaderLen {
+		return false
+	}
+	if waterutil.IsIPv4(data) {
+		headerLen := int(data[0]&0x0f) << 2
+		return headerLen >= ipv4.HeaderLen && len(data) >= headerLen
+	}
+	return waterutil.IsIPv6(data) && len(data) >= ipv6.HeaderLen
 }
 
 // Client connection read loop
@@ -157,7 +181,10 @@ func (c *Controller) readLoopClient(ctx context.Context, conn io.ReadWriteCloser
 			continue
 		}
 
+		trace := xl.IsTraceEnabled()
 		switch {
+		case !trace && validIPHeaderLength(data):
+			// Only trace logging needs the parsed header.
 		case waterutil.IsIPv4(data):
 			header, err := ipv4.ParseHeader(data)
 			if err != nil {
@@ -181,7 +208,9 @@ func (c *Controller) readLoopClient(ctx context.Context, conn io.ReadWriteCloser
 			continue
 		}
 
-		xl.Tracef("vnet write to tun (client) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
+		if trace {
+			xl.Tracef("vnet write to tun (client) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
+		}
 		_, err = c.tun.Write(data)
 		if err != nil {
 			xl.Warnf("client write tun error: %v", err)
@@ -231,7 +260,9 @@ func (c *Controller) readLoopServer(ctx context.Context, conn io.ReadWriteCloser
 			}
 		}
 
-		xl.Tracef("vnet write to tun (server) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
+		if xl.IsTraceEnabled() {
+			xl.Tracef("vnet write to tun (server) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
+		}
 		_, err = c.tun.Write(data)
 		if err != nil {
 			xl.Warnf("server write tun error: %v", err)

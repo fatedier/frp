@@ -153,12 +153,14 @@ func (pxy *SUDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 
 		var errRet error
 		for rawMsg := range sendCh {
-			switch m := rawMsg.(type) {
-			case *msg.UDPPacket:
-				xl.Tracef("frpc send udp package to frpc visitor, [udp local: %v, remote: %v], [tcp work conn local: %v, remote: %v]",
-					m.LocalAddr.String(), m.RemoteAddr.String(), payloadConn.LocalAddr().String(), payloadConn.RemoteAddr().String())
-			case *msg.Ping:
-				xl.Tracef("frpc send ping message to frpc visitor")
+			if xl.IsTraceEnabled() {
+				switch m := rawMsg.(type) {
+				case *msg.UDPPacket:
+					xl.Tracef("frpc send udp package to frpc visitor, [udp local: %v, remote: %v], [tcp work conn local: %v, remote: %v]",
+						m.LocalAddr.String(), m.RemoteAddr.String(), payloadConn.LocalAddr().String(), payloadConn.RemoteAddr().String())
+				case *msg.Ping:
+					xl.Tracef("frpc send ping message to frpc visitor")
+				}
 			}
 
 			if errRet = payloadConn.WriteMsg(rawMsg); errRet != nil {

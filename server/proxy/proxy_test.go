@@ -23,12 +23,15 @@ import (
 
 	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
+	goliblog "github.com/fatedier/golib/log"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	"github.com/fatedier/frp/pkg/util/log"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
 func TestProxyWorkConnEncryptionBlock(t *testing.T) {
@@ -94,6 +97,49 @@ func TestWorkConnStartWritesStartWorkConn(t *testing.T) {
 	result := <-resultCh
 	require.NoError(t, result.err)
 	require.Same(t, serverMsgConn, result.conn)
+}
+
+type countingAddr struct {
+	net.Addr
+	calls int
+}
+
+func (a *countingAddr) String() string {
+	a.calls++
+	return a.Addr.String()
+}
+
+func TestGetWorkConnFromPoolDebugAddress(t *testing.T) {
+	for _, level := range []goliblog.Level{log.InfoLevel, log.DebugLevel} {
+		t.Run(level.String(), func(t *testing.T) {
+			var logs, payload bytes.Buffer
+			t.Cleanup(log.SetLogger(level, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+			addr := &countingAddr{Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}}
+			conn := netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(&payload, &payload, nil), nil)
+			conn.SetRemoteAddr(addr)
+			rw := msg.NewV2ReadWriter(conn)
+			pxy := &BaseProxy{
+				name: "tcp",
+				ctx:  xlog.NewContext(t.Context(), xlog.New().AppendPrefix("run")),
+				getWorkConnFn: func() (*WorkConn, error) {
+					return NewWorkConn(msg.NewConn(conn, rw)), nil
+				},
+			}
+			workConn, err := pxy.GetWorkConnFromPool(nil, nil)
+			require.NoError(t, err)
+			defer workConn.Close()
+			var start msg.StartWorkConn
+			require.NoError(t, rw.ReadMsgInto(&start))
+			require.Equal(t, msg.StartWorkConn{ProxyName: "tcp"}, start)
+			if level == log.DebugLevel {
+				require.Equal(t, 1, addr.calls)
+				require.Contains(t, logs.String(), "[D] [run] get a new work connection: [127.0.0.1:1234]\n")
+			} else {
+				require.Zero(t, addr.calls)
+				require.Zero(t, logs.Len())
+			}
+		})
+	}
 }
 
 func TestGetWorkConnFromPoolStartWorkConnUnchangedForUDPWireV2(t *testing.T) {

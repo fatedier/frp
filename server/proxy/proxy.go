@@ -159,8 +159,9 @@ func (pxy *BaseProxy) GetWorkConnFromPool(src, dst net.Addr) (workConn net.Conn,
 			xl.Warnf("failed to get work connection: %v", err)
 			return
 		}
-		xl.Debugf("get a new work connection: [%s]", pxyWorkConn.conn.RemoteAddr().String())
-		xl.Spawn().AppendPrefix(pxy.GetName())
+		if xl.IsDebugEnabled() {
+			xl.Debugf("get a new work connection: [%s]", pxyWorkConn.conn.RemoteAddr().String())
+		}
 
 		var (
 			srcAddr    string
@@ -324,8 +325,10 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 	}
 	defer local.Close()
 
-	xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
-		workConn.RemoteAddr().String(), userConn.LocalAddr().String(), userConn.RemoteAddr().String())
+	if xl.IsDebugEnabled() {
+		xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
+			workConn.RemoteAddr().String(), userConn.LocalAddr().String(), userConn.RemoteAddr().String())
+	}
 
 	name := pxy.GetName()
 	proxyType := cfg.Type
