@@ -3,12 +3,14 @@ package vhost
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -168,8 +170,9 @@ func TestHTTPConnectHeaderWriteFailure(t *testing.T) {
 					return remoteConn, nil
 				},
 			}))
-			req := rp.injectRequestInfoToCtx(httptest.NewRequest(http.MethodConnect, "target.example.com:443", nil))
+			req := httptest.NewRequest(http.MethodConnect, "target.example.com:443", nil)
 			require.Equal(t, "target.example.com:443", req.Host)
+			originalURL := *req.URL
 			body := &connectTestBody{}
 			if originalBody {
 				req.Body = body
@@ -190,7 +193,7 @@ func TestHTTPConnectHeaderWriteFailure(t *testing.T) {
 				buffered:         bufio.NewReadWriter(bufio.NewReader(clientConn), bufio.NewWriter(clientConn)),
 			}
 
-			rp.connectHandler(rw, req)
+			rp.ServeHTTP(rw, req)
 
 			require.Equal(t, 1, rw.hijackCalls)
 			require.Zero(t, body.reads, "do not read the original Body after Hijack")
@@ -203,6 +206,7 @@ func TestHTTPConnectHeaderWriteFailure(t *testing.T) {
 			require.Zero(t, getBodyCalls)
 			require.Equal(t, requestBody, req.Body)
 			require.NotNil(t, req.GetBody)
+			require.Equal(t, originalURL, *req.URL)
 			require.Equal(t, originalHeader, req.Header)
 			require.Equal(t, originalTrailer, req.Trailer)
 		})
@@ -263,6 +267,136 @@ func (b *connectTestBody) Read([]byte) (int, error) {
 func (b *connectTestBody) Close() error {
 	b.closes++
 	return nil
+}
+
+func TestHTTPReverseProxyRequestAndIdleConnection(t *testing.T) {
+	(*HTTPReverseProxy)(nil).Close()
+	(&HTTPReverseProxy{}).Close()
+	rp := NewHTTPReverseProxy(HTTPReverseProxyOptions{}, NewRouters())
+	defer rp.Close()
+	require.Equal(t, 512, rp.transport.MaxIdleConns)
+	require.Equal(t, 64, rp.transport.MaxIdleConnsPerHost)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %s %s", req.Host, req.RequestURI, req.Header.Get("X-Test"))
+	}))
+	defer backend.Close()
+	conn, err := net.Dial("tcp", backend.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	remote := &connectTestConn{Conn: conn}
+	require.NoError(t, rp.Register(RouteConfig{
+		Domain:       "app.example.com",
+		Username:     "alice",
+		Password:     "secret",
+		RewriteHost:  "backend.example.com",
+		Headers:      map[string]string{"X-Test": "outbound"},
+		CreateConnFn: func(string) (net.Conn, error) { return remote, nil },
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/items?id=1", nil)
+	req.Host = "app.example.com:80"
+	req.SetBasicAuth("alice", "secret")
+	in := rp.injectRequestInfoToCtx(req)
+	require.NotSame(t, req, in)
+	require.Same(t, req.URL, in.URL)
+	in.Header.Set("X-Test", "inbound")
+	require.Equal(t, "inbound", req.Header.Get("X-Test"))
+	require.Nil(t, req.Context().Value(RouteInfoKey))
+	originalHeader, originalURL := req.Header.Clone(), *req.URL
+
+	rw := httptest.NewRecorder()
+	rp.ServeHTTP(rw, req)
+	require.Equal(t, http.StatusOK, rw.Code)
+	require.Equal(t, "backend.example.com /items?id=1 outbound", rw.Body.String())
+	require.Equal(t, originalHeader, req.Header)
+	require.Equal(t, originalURL, *req.URL)
+	require.Equal(t, "app.example.com:80", req.Host)
+	require.False(t, remote.closed.Load())
+	rp.Close()
+	require.True(t, remote.closed.Load())
+}
+
+func TestHTTPReverseProxyPoolKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain, location, user, endpoint string
+	}{
+		{"empty", "", "", "", ""},
+		{"direct", "App.Example.com.", "/api", "alice", ""},
+		{"endpoint", "*.example.com", "/api/v1", "user.name", "backend/1"},
+	} {
+		for _, registered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/registered=%t", tc.name, registered), func(t *testing.T) {
+				rp := NewHTTPReverseProxy(HTTPReverseProxyOptions{}, NewRouters())
+				rc := RouteConfig{Domain: tc.domain, Location: tc.location, RouteByHTTPUser: tc.user}
+				if tc.endpoint != "" {
+					rc.ChooseEndpointFn = func() (string, error) { return tc.endpoint, nil }
+				}
+				if registered {
+					require.NoError(t, rp.Register(rc))
+				} else {
+					require.NoError(t, rp.vhostRouter.Add(tc.domain, tc.location, tc.user, &rc))
+				}
+				req := httptest.NewRequest(http.MethodGet, tc.location+"/items", nil)
+				req.Host = strings.Replace(tc.domain, "*", "app", 1)
+				req.SetBasicAuth(tc.user, "secret")
+				in := rp.injectRequestInfoToCtx(req)
+				route := in.Context().Value(RouteConfigKey).(*RouteConfig)
+				require.NotNil(t, route)
+				prefix := tc.domain + "." + base64.StdEncoding.EncodeToString([]byte(tc.location)) +
+					"." + base64.StdEncoding.EncodeToString([]byte(tc.user)) + "."
+				if registered {
+					require.Equal(t, prefix, route.poolKeyPrefix)
+				}
+				out := in.Clone(in.Context())
+				rp.proxy.(*httputil.ReverseProxy).Rewrite(&httputil.ProxyRequest{In: in, Out: out})
+				require.Equal(t, prefix+base64.StdEncoding.EncodeToString([]byte(tc.endpoint)), out.URL.Host)
+				require.Equal(t, tc.endpoint, out.Context().Value(RouteInfoKey).(*RequestRouteInfo).Endpoint)
+				require.Empty(t, rc.poolKeyPrefix)
+			})
+		}
+	}
+}
+
+func TestHTTPReverseProxyDialContext(t *testing.T) {
+	info := &RequestRouteInfo{
+		Host: "APP.example.com.:80", URL: "/api", HTTPUser: "alice", Endpoint: "backend", RemoteAddr: "127.0.0.1:1234",
+	}
+	ctx := context.WithValue(t.Context(), RouteInfoKey, info)
+	rc := RouteConfig{
+		Domain: "app.example.com",
+		CreateConnByEndpointFn: func(endpoint, addr string) (net.Conn, error) {
+			require.Equal(t, info.Endpoint, endpoint)
+			require.Equal(t, info.RemoteAddr, addr)
+			return nil, io.ErrClosedPipe
+		},
+		CreateConnFn: func(addr string) (net.Conn, error) {
+			require.Equal(t, info.RemoteAddr, addr)
+			return nil, io.EOF
+		},
+	}
+
+	// Any router lookup would panic with a nil router.
+	rp := NewHTTPReverseProxy(HTTPReverseProxyOptions{}, nil)
+	dial := rp.transport.DialContext
+	_, err := dial(context.WithValue(ctx, RouteConfigKey, &rc), "tcp", "")
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	direct := &RouteConfig{CreateConnFn: rc.CreateConnFn}
+	_, err = dial(context.WithValue(ctx, RouteConfigKey, direct), "tcp", "")
+	require.ErrorIs(t, err, io.EOF)
+	_, err = dial(context.WithValue(ctx, RouteConfigKey, &RouteConfig{}), "tcp", "")
+	require.EqualError(t, err, "no route found: app.example.com /api alice")
+
+	rp = NewHTTPReverseProxy(HTTPReverseProxyOptions{}, NewRouters())
+	require.NoError(t, rp.Register(rc))
+	for _, fallback := range []context.Context{ctx, context.WithValue(ctx, RouteConfigKey, (*RouteConfig)(nil))} {
+		_, err = rp.transport.DialContext(fallback, "tcp", "")
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	}
+	_, err = rp.CreateConnection(info, false)
+	require.ErrorIs(t, err, io.EOF)
+	rp.UnRegister(rc)
+	_, err = rp.CreateConnection(info, true)
+	require.EqualError(t, err, "no route found: app.example.com /api alice")
 }
 
 func TestHTTPServerProtocols(t *testing.T) {

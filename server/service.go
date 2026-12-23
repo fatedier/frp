@@ -312,6 +312,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			Addr:              address,
 			Handler:           rp,
 			ReadHeaderTimeout: 60 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			Protocols:         protocols,
 		}
 		var l net.Listener
@@ -529,6 +530,9 @@ func (svr *Service) closeResources() {
 		svr.httpVhostServer.Close()
 		// Close even if Serve has not registered its listener yet.
 		svr.httpVhostListener.Close()
+	}
+	if svr.rc != nil && svr.rc.HTTPReverseProxy != nil {
+		svr.rc.HTTPReverseProxy.Close()
 	}
 	if svr.sshTunnelGateway != nil {
 		svr.sshTunnelGateway.Close()
