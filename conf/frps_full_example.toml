@@ -175,6 +175,8 @@ name = "user-manager"
 addr = "127.0.0.1:9000"
 path = "/handler"
 ops = ["Login"]
+# Timeout per request, including the response body. Omit or set to 0 for 30 seconds.
+timeoutSeconds = 30
 
 [[httpPlugins]]
 name = "port-manager"

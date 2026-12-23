@@ -21,14 +21,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
+
+const maxResponseBodySize = 4 << 20
 
 type httpPlugin struct {
 	options v1.HTTPPluginOptions
@@ -38,25 +42,30 @@ type httpPlugin struct {
 }
 
 func NewHTTPPluginOptions(options v1.HTTPPluginOptions) Plugin {
-	url := fmt.Sprintf("%s%s", options.Addr, options.Path)
-
-	var client *http.Client
-	if strings.HasPrefix(url, "https://") {
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: !options.TLSVerify},
-		}
-		client = &http.Client{Transport: tr}
-	} else {
-		client = &http.Client{}
+	endpoint := options.Addr + options.Path
+	if !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
+		endpoint = "http://" + endpoint
 	}
 
-	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
-		url = "http://" + url
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 100
+	tr.MaxIdleConns = max(tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	if strings.HasPrefix(endpoint, "https://") {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: !options.TLSVerify}
 	}
+
+	// Direct callers may skip config completion and validation.
+	if options.TimeoutSeconds < 0 || int64(options.TimeoutSeconds) > math.MaxInt64/int64(time.Second) {
+		options.TimeoutSeconds = 0
+	}
+	options.Complete()
 	return &httpPlugin{
 		options: options,
-		url:     url,
-		client:  client,
+		url:     endpoint,
+		client: &http.Client{
+			Transport: tr,
+			Timeout:   time.Duration(options.TimeoutSeconds) * time.Second,
+		},
 	}
 }
 
@@ -90,11 +99,10 @@ func (p *httpPlugin) do(ctx context.Context, r *Request, res *Response) error {
 	v := url.Values{}
 	v.Set("version", r.Version)
 	v.Set("op", r.Op)
-	req, err := http.NewRequest("POST", p.url+"?"+v.Encode(), bytes.NewReader(buf))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.url+"?"+v.Encode(), bytes.NewReader(buf))
 	if err != nil {
 		return err
 	}
-	req = req.WithContext(ctx)
 	req.Header.Set("X-Frp-Reqid", GetReqidFromContext(ctx))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
@@ -104,11 +112,15 @@ func (p *httpPlugin) do(ctx context.Context, r *Request, res *Response) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("do http request error code: %d", resp.StatusCode)
 	}
-	buf, err = io.ReadAll(resp.Body)
+	buf, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil {
 		return err
+	}
+	if len(buf) > maxResponseBodySize {
+		return fmt.Errorf("HTTP plugin response body exceeds %d bytes", maxResponseBodySize)
 	}
 	return json.Unmarshal(buf, res)
 }

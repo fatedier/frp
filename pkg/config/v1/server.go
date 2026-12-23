@@ -108,6 +108,9 @@ func (c *ServerConfig) Complete() error {
 	c.WebServer.Complete()
 	c.MetricsServer.Complete()
 	c.SSHTunnelGateway.Complete()
+	for i := range c.HTTPPlugins {
+		c.HTTPPlugins[i].Complete()
+	}
 
 	c.BindAddr = util.EmptyOr(c.BindAddr, "0.0.0.0")
 	c.BindPort = util.EmptyOr(c.BindPort, 7000)

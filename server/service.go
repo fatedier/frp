@@ -558,7 +558,7 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			Login:         *m,
 			ClientAddress: conn.RemoteAddr().String(),
 		}
-		retContent, err := svr.pluginManager.Login(content)
+		retContent, err := svr.pluginManager.Login(svr.ctx, content)
 		var ctl *Control
 		if err == nil {
 			m = &retContent.Login
@@ -891,7 +891,7 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 				// session is passed to handleConnection.
 				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
 			}
-		}(context.Background(), c)
+		}(c.Context(), c)
 	}
 }
 
@@ -928,8 +928,11 @@ func (svr *Service) RegisterControl(
 		return nil, fmt.Errorf("invalid run id: %w", err)
 	}
 
-	ctx := netpkg.NewContextFromConn(ctlConn)
-	xl := xlog.FromContextSafe(ctx)
+	ctx := svr.ctx
+	if ctx == nil {
+		ctx = netpkg.NewContextFromConn(ctlConn)
+	}
+	xl := netpkg.NewLogFromConn(ctlConn)
 	xl.AppendPrefix(loginMsg.RunID)
 	ctx = xlog.NewContext(ctx, xl)
 	xl.Infof("client login info: ip [%s] version [%s] hostname [%s] os [%s] arch [%s]",
@@ -1008,7 +1011,7 @@ func (svr *Service) RegisterWorkConn(
 		},
 		NewWorkConn: *newMsg,
 	}
-	retContent, err := svr.pluginManager.NewWorkConn(content)
+	retContent, err := svr.pluginManager.NewWorkConn(ctl.ctx, content)
 	if err == nil {
 		newMsg = &retContent.NewWorkConn
 		// Check auth.

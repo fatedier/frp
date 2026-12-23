@@ -84,6 +84,30 @@ func TestLoadServerConfig(t *testing.T) {
 	}
 }
 
+func TestLoadServerHTTPPluginTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		wantSeconds   int
+	}{
+		{"old.toml", "[[httpPlugins]]\nname = \"auth\"\nops = [\"Login\"]", 30},
+		{"old.json", `{"httpPlugins":[{"name":"auth","ops":["Login"]}]}`, 30},
+		{"old.ini", "[common]\n[plugin.auth]\nops = Login", 30},
+		{"custom.toml", "[[httpPlugins]]\nname = \"auth\"\nops = [\"Login\"]\ntimeoutSeconds = 7", 7},
+		{"zero.json", `{"httpPlugins":[{"name":"auth","ops":["Login"],"timeoutSeconds":0}]}`, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name)
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			cfg, legacy, err := LoadServerConfig(path, true)
+			require.NoError(t, err)
+			require.Equal(t, strings.HasSuffix(tc.name, ".ini"), legacy)
+			require.Equal(t, []v1.HTTPPluginOptions{{
+				Name: "auth", Ops: []string{"Login"}, TimeoutSeconds: tc.wantSeconds,
+			}}, cfg.HTTPPlugins)
+		})
+	}
+}
+
 // Test that loading in strict mode fails when the config is invalid.
 func TestLoadServerConfigStrictMode(t *testing.T) {
 	tests := []struct {

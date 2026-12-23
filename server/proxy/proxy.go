@@ -99,9 +99,10 @@ type BaseProxy struct {
 	wireProtocol    string
 	udpPacketCodec  string
 
-	mu  sync.RWMutex
-	xl  *xlog.Logger
-	ctx context.Context
+	mu              sync.RWMutex
+	xl              *xlog.Logger
+	ctx             context.Context
+	cancelUserConns context.CancelFunc
 }
 
 func (pxy *BaseProxy) GetName() string {
@@ -139,6 +140,9 @@ func (pxy *BaseProxy) GetConfigurer() v1.ProxyConfigurer {
 func (pxy *BaseProxy) Close() {
 	xl := xlog.FromContextSafe(pxy.ctx)
 	xl.Infof("proxy closing")
+	if pxy.cancelUserConns != nil {
+		pxy.cancelUserConns()
+	}
 	for _, l := range pxy.listeners {
 		l.Close()
 	}
@@ -233,6 +237,8 @@ func (pxy *BaseProxy) buildDomains(customDomains []string, subDomain string) []s
 // startCommonTCPListenersHandler start a goroutine handler for each listener.
 func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 	xl := xlog.FromContextSafe(pxy.ctx)
+	ctx, cancel := context.WithCancel(pxy.ctx)
+	pxy.cancelUserConns = cancel
 	for _, listener := range pxy.listeners {
 		go func(l net.Listener) {
 			var tempDelay time.Duration // how long to sleep on accept failure
@@ -260,7 +266,7 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 					return
 				}
 				xl.Infof("get a user connection [%s]", c.RemoteAddr().String())
-				go pxy.handleUserTCPConnection(c)
+				go pxy.handleUserTCPConnection(ctx, c)
 			}
 		}(listener)
 	}
@@ -284,7 +290,7 @@ func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
 }
 
 // HandleUserTCPConnection is used for incoming user TCP connections.
-func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
+func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.Conn) {
 	xl := xlog.FromContextSafe(pxy.Context())
 	defer userConn.Close()
 
@@ -297,7 +303,7 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 		ProxyType:  cfg.Type,
 		RemoteAddr: userConn.RemoteAddr().String(),
 	}
-	_, err := rc.PluginManager.NewUserConn(content)
+	_, err := rc.PluginManager.NewUserConn(ctx, content)
 	if err != nil {
 		xl.Warnf("the user conn [%s] was rejected, err:%v", content.RemoteAddr, err)
 		return

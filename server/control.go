@@ -439,7 +439,9 @@ type Control struct {
 	mu sync.RWMutex
 
 	xl            *xlog.Logger
+	serviceCtx    context.Context
 	ctx           context.Context
+	cancel        context.CancelFunc
 	doneCh        chan struct{}
 	serverMetrics metrics.ServerMetrics
 }
@@ -472,10 +474,11 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		runID:         sessionCtx.LoginMsg.RunID,
 		state:         controlStateCreated,
 		xl:            xlog.FromContextSafe(ctx),
-		ctx:           ctx,
+		serviceCtx:    ctx,
 		doneCh:        make(chan struct{}),
 		serverMetrics: metrics.Server,
 	}
+	ctl.ctx, ctl.cancel = context.WithCancel(ctx)
 	ctl.lastPing.Store(time.Now())
 
 	ctl.msgDispatcher = msg.NewDispatcher(sessionCtx.Conn)
@@ -586,6 +589,7 @@ func (ctl *Control) markReplaced() <-chan struct{} {
 
 func (ctl *Control) interruptReadAndClose() error {
 	ctl.interruptOnce.Do(func() {
+		ctl.cancel()
 		_ = ctl.sessionCtx.Conn.SetReadDeadline(time.Now())
 		if ctl.sessionCtx.Session != nil {
 			ctl.interruptErr = ctl.sessionCtx.Session.Close()
@@ -762,8 +766,9 @@ func (ctl *Control) closeProxy(pxy proxy.Proxy) {
 			ProxyName: pxy.GetName(),
 		},
 	}
+	// Disconnect and replacement must leave the notification alive until service shutdown.
 	go func() {
-		_ = ctl.sessionCtx.PluginManager.CloseProxy(notifyContent)
+		_ = ctl.sessionCtx.PluginManager.CloseProxy(ctl.serviceCtx, notifyContent)
 	}()
 }
 
@@ -830,7 +835,10 @@ func (ctl *Control) handleNewProxy(m msg.Message) {
 		NewProxy: *inMsg,
 	}
 	var remoteAddr string
-	retContent, err := ctl.sessionCtx.PluginManager.NewProxy(content)
+	retContent, err := ctl.sessionCtx.PluginManager.NewProxy(ctl.ctx, content)
+	if ctl.ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		inMsg = &retContent.NewProxy
 		remoteAddr, err = ctl.RegisterProxy(inMsg)
@@ -864,7 +872,10 @@ func (ctl *Control) handlePing(m msg.Message) {
 		User: ctl.loginUserInfo(),
 		Ping: *inMsg,
 	}
-	retContent, err := ctl.sessionCtx.PluginManager.Ping(content)
+	retContent, err := ctl.sessionCtx.PluginManager.Ping(ctl.ctx, content)
+	if ctl.ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		inMsg = &retContent.Ping
 		err = ctl.sessionCtx.AuthVerifier.VerifyPing(inMsg)

@@ -225,6 +225,7 @@ name = "user-manager"
 addr = "127.0.0.1:9000"
 path = "/handler"
 ops = ["Login"]
+timeoutSeconds = 30
 
 [[httpPlugins]]
 name = "port-manager"
@@ -236,7 +237,9 @@ ops = ["NewProxy"]
 - addr: the address where the external RPC service listens. Defaults to http. For https, specify the schema: `addr = "https://127.0.0.1:9001"`.
 - path: http request url path for the POST request.
 - ops: operations plugin needs to handle (e.g. "Login", "NewProxy", ...).
-- tlsVerify: When the schema is https, we verify by default. Set this value to false if you want to skip verification.
+- Set `tlsVerify` to `true` to verify the HTTPS server certificate. The default is `false`.
+- `timeoutSeconds` limits each request, including reading the response body. Omitting it or setting it to zero gives a 30-second timeout. Negative values are invalid.
+- Successful plugin responses must fit within 4 MiB, including any rewritten content.
 
 ### Metadata
 
