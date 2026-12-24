@@ -242,7 +242,6 @@ func (pw *Wrapper) checkWorker() {
 }
 
 func (pw *Wrapper) statusNormalCallback() {
-	xl := pw.xl
 	atomic.StoreUint32(&pw.health, 0)
 	_ = errors.PanicToError(func() {
 		select {
@@ -250,11 +249,9 @@ func (pw *Wrapper) statusNormalCallback() {
 		default:
 		}
 	})
-	xl.Infof("health check success")
 }
 
 func (pw *Wrapper) statusFailedCallback() {
-	xl := pw.xl
 	atomic.StoreUint32(&pw.health, 1)
 	_ = errors.PanicToError(func() {
 		select {
@@ -262,7 +259,6 @@ func (pw *Wrapper) statusFailedCallback() {
 		default:
 		}
 	})
-	xl.Infof("health check failed")
 }
 
 func (pw *Wrapper) InWorkConn(workConn net.Conn, m *msg.StartWorkConn) {

@@ -71,7 +71,10 @@ const (
 // established. It is a variable so tests can shorten it.
 var connWriteTimeout = 5 * time.Second
 
-var errControlReplaced = errors.New("control was replaced during login")
+var (
+	errControlReplaced = errors.New("control was replaced during login")
+	errCreateControl   = errors.New("unexpected error when creating new controller")
+)
 
 func init() {
 	crypto.DefaultSalt = "frp"
@@ -446,7 +449,7 @@ func (svr *Service) Run(ctx context.Context) {
 			log.Warnf("webServer /metrics is deprecated; configure metricsServer.port instead")
 		}
 		if svr.cfg.MetricsServer.Port == 0 {
-			log.Infof("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
+			log.Warnf("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
 		}
 		go func() {
 			log.Infof("dashboard listen on %s", svr.webServer.Address())
@@ -586,7 +589,10 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 		}
 
 		if err != nil {
-			xl.Warnf("register control error: %v", err)
+			// RegisterControl already logged the underlying creation error.
+			if !errors.Is(err, errCreateControl) {
+				xl.Warnf("register control error: %v", err)
+			}
 			if ctl != nil {
 				svr.ctlManager.Remove(ctl)
 			}
@@ -626,6 +632,7 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			acceptedConn.wireProtocol,
 			acceptedConn.clientHelloPresent,
 		); err != nil {
+			xl.Warnf("[%s] register work conn error: %v", m.RunID, err)
 			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
 				return acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
 					Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
@@ -978,7 +985,7 @@ func (svr *Service) RegisterControl(
 	if err != nil {
 		xl.Warnf("create new controller error: %v", err)
 		// don't return detailed errors to client
-		return nil, fmt.Errorf("unexpected error when creating new controller")
+		return nil, errCreateControl
 	}
 
 	if err := svr.ctlManager.Add(ctl); err != nil {
@@ -1007,10 +1014,8 @@ func (svr *Service) RegisterWorkConn(
 	if workClientHelloPresent {
 		return fmt.Errorf("ClientHello is not allowed on work connections")
 	}
-	xl := netpkg.NewLogFromConn(workConn)
 	ctl, exist := svr.ctlManager.GetByID(newMsg.RunID)
 	if !exist {
-		xl.Warnf("no client control found for run id [%s]", newMsg.RunID)
 		return fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
 	}
 	if workWireProtocol != ctl.sessionCtx.WireProtocol {
@@ -1033,7 +1038,6 @@ func (svr *Service) RegisterWorkConn(
 		err = ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(newMsg)
 	}
 	if err != nil {
-		xl.Warnf("invalid NewWorkConn with run id [%s]", newMsg.RunID)
 		return err
 	}
 	return svr.ctlManager.RegisterWorkConn(ctl, proxy.NewWorkConn(workConn))

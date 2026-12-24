@@ -17,6 +17,8 @@
 package proxy
 
 import (
+	"errors"
+	"io"
 	"net"
 	"reflect"
 	"strconv"
@@ -103,7 +105,9 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 	default:
 	}
 	xl := pxy.xl
-	xl.Infof("incoming a new work connection for %s proxy, %s", pxy.baseCfg.Type, conn.RemoteAddr().String())
+	if xl.IsDebugEnabled() {
+		xl.Debugf("incoming a new work connection for %s proxy, %s", pxy.baseCfg.Type, conn.RemoteAddr().String())
+	}
 	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionBlock)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
@@ -119,10 +123,21 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 	readCh := make(chan *msg.UDPPacket, 1024)
 	sendCh := make(chan msg.Message, 1024)
 	done := make(chan struct{})
+	isCloseError := func(err error) bool {
+		select {
+		case <-done:
+			return true
+		case <-closeCh:
+			return true
+		default:
+			return errors.Is(err, net.ErrClosed)
+		}
+	}
 	stop := sync.OnceFunc(func() {
 		close(done)
 		_ = workConn.Close()
 		_ = workConn.SetDeadline(time.Unix(1, 0))
+		xl.Debugf("udp work connection closed")
 	})
 	go func() {
 		select {
@@ -139,7 +154,9 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 		for {
 			var packet msg.UDPPacket
 			if err := payloadRW.ReadMsgInto(&packet); err != nil {
-				xl.Warnf("read from workConn for udp error: %v", err)
+				if !isCloseError(err) && !errors.Is(err, io.EOF) {
+					xl.Warnf("read from workConn for udp error: %v", err)
+				}
 				return
 			}
 			if xl.IsTraceEnabled() {
@@ -174,7 +191,9 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 				return
 			}
 			if err := payloadRW.WriteMsg(m); err != nil {
-				xl.Errorf("udp work write error: %v", err)
+				if !isCloseError(err) {
+					xl.Warnf("udp work write error: %v", err)
+				}
 				return
 			}
 		}

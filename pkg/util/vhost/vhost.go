@@ -204,7 +204,7 @@ func (v *Muxer) handle(c net.Conn) {
 
 	if v.successHook != nil {
 		if err := v.successHook(c, reqInfoMap); err != nil {
-			xl.Infof("success func failure on vhost connection: %v", err)
+			xl.Warnf("success func failure on vhost connection: %v", err)
 			_ = c.Close()
 			return
 		}

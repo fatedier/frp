@@ -17,6 +17,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -176,17 +177,14 @@ func (c *defaultConnectorImpl) tlsConfig() (*tls.Config, error) {
 }
 
 func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
-	xl := xlog.FromContextSafe(c.ctx)
 	tlsConfig, err := c.tlsConfig()
 	if err != nil {
-		xl.Warnf("fail to build tls configuration, err: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("build tls configuration: %w", err)
 	}
 
 	proxyType, addr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
 	if err != nil {
-		xl.Errorf("fail to parse proxy url")
-		return nil, err
+		return nil, fmt.Errorf("parse proxy url: %w", err)
 	}
 	dialOptions := []libnet.DialOption{}
 	protocol := c.cfg.Transport.Protocol
@@ -332,8 +330,7 @@ func (c *quicConnector) dial(dialCtx context.Context) (*quic.Conn, *quic.Transpo
 	}
 	tlsConfig, err := c.tlsConfig()
 	if err != nil {
-		xlog.FromContextSafe(c.ctx).Warnf("fail to build tls configuration, err: %v", err)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("build tls configuration: %w", err)
 	}
 	tlsConfig.NextProtos = []string{"frp"}
 
