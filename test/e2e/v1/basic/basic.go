@@ -13,6 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/mock/server/httpserver"
 	"github.com/fatedier/frp/test/e2e/mock/server/streamserver"
+	"github.com/fatedier/frp/test/e2e/mock/server/stunserver"
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
@@ -292,27 +293,25 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 			proxyType := t
 			ginkgo.It(fmt.Sprintf("Expose echo server with %s", strings.ToUpper(proxyType)), func() {
 				serverConf := consts.DefaultServerConfig
-				var clientServerConf strings.Builder
-				clientServerConf.WriteString(consts.DefaultClientConfig + "\nuser = \"user1\"")
-				var clientVisitorConf strings.Builder
-				clientVisitorConf.WriteString(consts.DefaultClientConfig + "\nuser = \"user1\"")
-				var clientUser2VisitorConf strings.Builder
-				clientUser2VisitorConf.WriteString(consts.DefaultClientConfig + "\nuser = \"user2\"")
-
-				localPortName := ""
+				clientConf := consts.DefaultClientConfig
+				localPortName := framework.TCPEchoServerPort
 				protocol := "tcp"
+				timeout := time.Second
 				switch proxyType {
-				case "stcp":
-					localPortName = framework.TCPEchoServerPort
-					protocol = "tcp"
 				case "sudp":
 					localPortName = framework.UDPEchoServerPort
 					protocol = "udp"
 				case "xtcp":
-					localPortName = framework.TCPEchoServerPort
-					protocol = "tcp"
-					ginkgo.Skip("stun server is not stable")
+					stun := stunserver.New(stunserver.EasyNAT)
+					f.RunServer("", stun)
+					clientConf += fmt.Sprintf("\nnatHoleStunServer = %q\n", stun.Addr())
+					timeout = 10 * time.Second
 				}
+
+				var clientServerConf, clientVisitorConf, clientUser2VisitorConf strings.Builder
+				clientServerConf.WriteString(clientConf + "\nuser = \"user1\"")
+				clientVisitorConf.WriteString(clientConf + "\nuser = \"user1\"")
+				clientUser2VisitorConf.WriteString(clientConf + "\nuser = \"user2\"")
 
 				correctSK := "abc"
 				wrongSK := "123"
@@ -346,28 +345,23 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 					visitorExtraConfig string
 					expectError        bool
 					deployUser2Client  bool
-					// skipXTCP is used to skip xtcp test case
-					skipXTCP bool
 				}{
 					{
 						proxyName:    "normal",
 						bindPortName: port.GenName("Normal"),
 						visitorSK:    correctSK,
-						skipXTCP:     true,
 					},
 					{
 						proxyName:         "with-encryption",
 						bindPortName:      port.GenName("WithEncryption"),
 						visitorSK:         correctSK,
 						commonExtraConfig: "transport.useEncryption = true",
-						skipXTCP:          true,
 					},
 					{
 						proxyName:         "with-compression",
 						bindPortName:      port.GenName("WithCompression"),
 						visitorSK:         correctSK,
 						commonExtraConfig: "transport.useCompression = true",
-						skipXTCP:          true,
 					},
 					{
 						proxyName:    "with-encryption-and-compression",
@@ -377,7 +371,6 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 						transport.useEncryption = true
 						transport.useCompression = true
 						`,
-						skipXTCP: true,
 					},
 					{
 						proxyName:    "with-error-sk",
@@ -413,12 +406,12 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 
 				// build all client config
 				for _, test := range tests {
-					clientServerConf.WriteString(getProxyServerConf(test.proxyName, test.commonExtraConfig+"\n"+test.proxyExtraConfig) + "\n")
-				}
-				for _, test := range tests {
-					config := getProxyVisitorConf(
-						test.proxyName, test.bindPortName, test.visitorSK, test.commonExtraConfig+"\n"+test.visitorExtraConfig,
-					) + "\n"
+					common := test.commonExtraConfig + "\n"
+					if proxyType == "xtcp" {
+						common += "natTraversal.disableAssistedAddrs = true\n"
+					}
+					clientServerConf.WriteString(getProxyServerConf(test.proxyName, common+test.proxyExtraConfig) + "\n")
+					config := getProxyVisitorConf(test.proxyName, test.bindPortName, test.visitorSK, common+test.visitorExtraConfig) + "\n"
 					if test.deployUser2Client {
 						clientUser2VisitorConf.WriteString(config)
 					} else {
@@ -429,13 +422,6 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 				f.RunProcesses(serverConf, []string{clientServerConf.String(), clientVisitorConf.String(), clientUser2VisitorConf.String()})
 
 				for _, test := range tests {
-					timeout := time.Second
-					if t == "xtcp" {
-						if test.skipXTCP {
-							continue
-						}
-						timeout = 10 * time.Second
-					}
 					framework.NewRequestExpect(f).
 						RequestModify(func(r *request.Request) {
 							r.Timeout(timeout)
