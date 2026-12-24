@@ -106,9 +106,11 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 					if endpoint != "" {
 						poolKey += base64.StdEncoding.EncodeToString([]byte(endpoint))
 					}
-					originalHost, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
-					log.Tracef("choose endpoint name [%s] for http request host [%s] path [%s] httpuser [%s]",
-						endpoint, originalHost, reqRouteInfo.URL, reqRouteInfo.HTTPUser)
+					if log.IsLevelEnabled(log.TraceLevel) {
+						originalHost, _ := httppkg.CanonicalHost(reqRouteInfo.Host)
+						log.Tracef("choose endpoint name [%s] for http request host [%s] path [%s] httpuser [%s]",
+							endpoint, originalHost, reqRouteInfo.URL, reqRouteInfo.HTTPUser)
+					}
 				}
 				req.URL.Host = poolKey
 

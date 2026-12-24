@@ -417,11 +417,13 @@ func sendSidMessage(
 	sid string, transactionID string, addr string, key []byte, ttl int,
 ) error {
 	xl := xlog.FromContextSafe(ctx)
-	ttlStr := ""
-	if ttl > 0 {
-		ttlStr = fmt.Sprintf(" with ttl %d", ttl)
+	if xl.IsTraceEnabled() {
+		ttlStr := ""
+		if ttl > 0 {
+			ttlStr = fmt.Sprintf(" with ttl %d", ttl)
+		}
+		xl.Tracef("send sid message from %s to %s%s", conn.LocalAddr(), addr, ttlStr)
 	}
-	xl.Tracef("send sid message from %s to %s%s", conn.LocalAddr(), addr, ttlStr)
 	raddr, err := net.ResolveUDPAddr("udp4", addr)
 	if err != nil {
 		return err

@@ -105,7 +105,9 @@ func (m *serverMetrics) clearUselessInfo(continuousOfflineDuration time.Duration
 		if m.shouldClearProxyStats(data, continuousOfflineDuration) {
 			delete(m.info.ProxyStatistics, name)
 			count++
-			log.Tracef("clear proxy [%s]'s statistics data, lastCloseTime: [%s]", name, data.LastCloseTime.String())
+			if log.IsLevelEnabled(log.TraceLevel) {
+				log.Tracef("clear proxy [%s]'s statistics data, lastCloseTime: [%s]", name, data.LastCloseTime.String())
+			}
 		}
 	}
 	remaining := len(m.info.ProxyStatistics)

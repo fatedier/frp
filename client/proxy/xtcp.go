@@ -215,7 +215,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 		},
 	)
 	if err != nil {
-		xl.Warnf("dial quic error: %v", err)
+		xl.Warnf("listen quic error: %v", err)
 		return err
 	}
 	// only accept one connection from raddr

@@ -259,7 +259,6 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 	workConnReaderFn := func() {
 		var lastRefresh time.Time
 		for {
-			xl.Tracef("loop waiting message from udp workConn")
 			if time.Since(lastRefresh) >= udpDeadlineRefresh {
 				lastRefresh = time.Now()
 				_ = payloadConn.SetReadDeadline(lastRefresh.Add(udpReadTimeout))
@@ -278,10 +277,14 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 			}
 			switch m := rawMsg.(type) {
 			case *msg.Ping:
-				xl.Tracef("udp work conn get ping message")
+				if xl.IsTraceEnabled() {
+					xl.Tracef("udp work conn get ping message")
+				}
 				continue
 			case *msg.UDPPacket:
-				xl.Tracef("get udp message from workConn, len: %d", len(m.Content))
+				if xl.IsTraceEnabled() {
+					xl.Tracef("get udp message from workConn, len: %d", len(m.Content))
+				}
 				select {
 				case pxy.readCh <- m:
 					addPending(&pendingOut, int64(len(m.Content)), flushOut)
@@ -306,7 +309,9 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 					}
 					return
 				}
-				xl.Tracef("send message to udp workConn, len: %d", len(udpMsg.Content))
+				if xl.IsTraceEnabled() {
+					xl.Tracef("send message to udp workConn, len: %d", len(udpMsg.Content))
+				}
 				addPending(&pendingIn, int64(len(udpMsg.Content)), flushIn)
 			case <-current.done:
 				return

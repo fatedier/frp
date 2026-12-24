@@ -160,7 +160,7 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 				return
 			}
 			if xl.IsTraceEnabled() {
-				xl.Tracef("get udp package from workConn, len: %d", len(packet.Content))
+				xl.Tracef("get udp packet from workConn, len: %d", len(packet.Content))
 			}
 			select {
 			case readCh <- &packet:
@@ -181,7 +181,7 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 			case m = <-sendCh:
 				if xl.IsTraceEnabled() {
 					if packet, ok := m.(*msg.UDPPacket); ok {
-						xl.Tracef("send udp package to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
+						xl.Tracef("send udp packet to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
 					}
 				}
 			case <-ticker.C:
