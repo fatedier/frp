@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -302,6 +303,250 @@ func TestControlManagerPreservesClientIDConflict(t *testing.T) {
 	require.Equal(t, "run-one", info.RunID)
 }
 
+type blockingRemoteAddrConn struct {
+	net.Conn
+	entered chan<- struct{}
+	resume  <-chan struct{}
+}
+
+func (c *blockingRemoteAddrConn) RemoteAddr() net.Addr {
+	c.entered <- struct{}{}
+	<-c.resume
+	return c.Conn.RemoteAddr()
+}
+
+type activationResult struct {
+	ctl    *Control
+	active bool
+	err    error
+}
+
+// Pause each Activate inside RemoteAddr before it updates the registry.
+func blockActivations(t *testing.T, manager *ControlManager, ctls ...*Control) (func(), <-chan activationResult) {
+	t.Helper()
+	entered := make(chan struct{}, len(ctls))
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(release)
+	results := make(chan activationResult, len(ctls))
+	for _, ctl := range ctls {
+		ctl.sessionCtx.Conn.Conn = &blockingRemoteAddrConn{Conn: ctl.sessionCtx.Conn.Conn, entered: entered, resume: resume}
+		go func() {
+			active, err := manager.Activate(ctl)
+			results <- activationResult{ctl, active, err}
+		}()
+	}
+	for range ctls {
+		waitForSignal(t, entered, "Activate to reach RemoteAddr")
+	}
+	return release, results
+}
+
+func TestControlManagerConcurrentActivateClientIDConflict(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	controls := make([]*Control, 32)
+	for i := range controls {
+		ctl, _ := newLifecycleTestControl(t, fmt.Sprintf("run-%d", i), "shared", metrics)
+		ctl.sessionCtx.LoginMsg.User = "user"
+		require.NoError(t, manager.Add(ctl))
+		controls[i] = ctl
+	}
+	release, results := blockActivations(t, manager, controls...)
+	release()
+
+	var winner *Control
+	for range controls {
+		result := waitForResult(t, results, "competing activation")
+		require.True(t, result.active)
+		if result.err != nil {
+			require.EqualError(t, result.err, "client_id [shared] for user [user] is already online")
+			continue
+		}
+		require.Nil(t, winner, "multiple controls registered the same client")
+		winner = result.ctl
+	}
+	require.NotNil(t, winner)
+	info, ok := clientRegistry.GetByKey("user.shared")
+	require.True(t, ok)
+	require.True(t, info.Online)
+	require.Equal(t, winner.RunID(), info.RunID)
+	require.Equal(t, uint64(winner.ID()), info.ControlID)
+	for _, ctl := range controls {
+		if ctl != winner {
+			require.True(t, manager.Remove(ctl))
+		}
+	}
+	require.Equal(t, []registry.ClientInfo{info}, clientRegistry.List())
+	require.True(t, manager.Remove(winner))
+	info, ok = clientRegistry.GetByKey("user.shared")
+	require.True(t, ok)
+	require.False(t, info.Online)
+}
+
+func TestControlManagerActivateAllowsOtherRunAndBlocksClose(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	running, _ := newLifecycleTestControl(t, "running", "other", metrics)
+	mustAddAndActivate(t, manager, running)
+	require.True(t, running.Start())
+	pending, _ := newLifecycleTestControl(t, "pending", "client", metrics)
+	require.NoError(t, manager.Add(pending))
+	release, activated := blockActivations(t, manager, pending)
+
+	if manager.mu.TryLock() {
+		manager.mu.Unlock()
+		t.Fatal("Activate did not hold the manager lock during RemoteAddr")
+	}
+	found := make(chan bool, 1)
+	go func() {
+		ctl, ok := manager.GetByID(running.RunID())
+		found <- ok && ctl == running
+	}()
+	conn := newCountingCloseConn()
+	work := proxy.NewWorkConn(msg.NewConn(conn, msg.NewV1ReadWriter(conn)))
+	registered := make(chan error, 1)
+	go func() { registered <- manager.RegisterWorkConn(running, work) }()
+	require.True(t, waitForResult(t, found, "GetByID for another run"))
+	require.NoError(t, waitForResult(t, registered, "RegisterWorkConn for another run"))
+	require.Len(t, running.workConnCh, 1)
+
+	// Close is the only writer. A queued writer prevents new readers.
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	require.Eventually(t, func() bool {
+		if !manager.mu.TryRLock() {
+			return true
+		}
+		manager.mu.RUnlock()
+		return false
+	}, 3*time.Second, time.Millisecond, "Close did not queue for the manager lock")
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned while Activate was blocked: %v", err)
+	default:
+	}
+	release()
+	result := waitForResult(t, activated, "activation")
+	require.NoError(t, result.err)
+	require.True(t, result.active)
+	require.NoError(t, waitForResult(t, closed, "manager shutdown"))
+	waitForSignal(t, running.doneCh, "running control shutdown")
+	require.Equal(t, int64(1), conn.closeCount.Load())
+	require.Nil(t, currentControlForTest(manager, pending.RunID()))
+	late, _ := newLifecycleTestControl(t, "late", "late", metrics)
+	require.ErrorContains(t, manager.Add(late), "closed")
+	active, err := manager.Activate(pending)
+	require.NoError(t, err)
+	require.False(t, active)
+	info, ok := clientRegistry.GetByKey("client")
+	require.True(t, ok)
+	require.False(t, info.Online)
+	require.Empty(t, info.RunID)
+	require.Zero(t, info.ControlID)
+}
+
+func TestControlManagerConcurrentLifecycle(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	current := make([]*Control, 8)
+	for i := range current {
+		runID := fmt.Sprintf("run-%d", i)
+		ctl, _ := newLifecycleTestControl(t, runID, runID, metrics)
+		require.NoError(t, manager.Add(ctl))
+		current[i] = ctl
+	}
+
+	// Keep replacing live entries before racing shutdown in the final round.
+	const rounds = 12
+	for round := range rounds {
+		closing := round == rounds-1
+		next := make([]*Control, len(current))
+		for i, old := range current {
+			// Race registration on pending controls and routing on running ones.
+			if (round+i)%2 == 0 {
+				active, err := manager.Activate(old)
+				require.NoError(t, err)
+				require.True(t, active)
+				require.True(t, old.Start())
+			}
+			next[i], _ = newLifecycleTestControl(t, old.RunID(), old.RunID(), metrics)
+		}
+
+		start := make(chan struct{})
+		release := sync.OnceFunc(func() { close(start) })
+		t.Cleanup(release)
+		var wg sync.WaitGroup
+		launch := func(f func()) {
+			wg.Go(func() {
+				<-start
+				f()
+			})
+		}
+		for i, old := range current {
+			launch(func() {
+				if err := manager.Add(next[i]); err != nil {
+					if !closing || err.Error() != "control manager is closed" {
+						t.Errorf("Add: %v", err)
+					}
+					return
+				}
+				next[i].WaitForHandoff()
+			})
+			launch(func() {
+				if manager.Remove(old) {
+					_ = old.Close()
+				}
+			})
+			for range 4 {
+				launch(func() {
+					if _, err := manager.Activate(old); err != nil {
+						t.Errorf("Activate: %v", err)
+					}
+				})
+				launch(func() {
+					ctl, ok := manager.GetByID(old.RunID())
+					if ok && ctl != old {
+						t.Error("GetByID returned a pending replacement")
+					}
+					conn := newCountingCloseConn()
+					work := proxy.NewWorkConn(msg.NewConn(conn, msg.NewV1ReadWriter(conn)))
+					if err := manager.RegisterWorkConn(old, work); err != nil {
+						_ = work.Close()
+					}
+				})
+			}
+		}
+		if closing {
+			launch(func() { _ = manager.Close() })
+		}
+		release()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		waitForSignal(t, done, "concurrent control operations")
+		for _, old := range current {
+			waitForSignal(t, old.doneCh, "previous control to finish")
+		}
+		current = next
+	}
+	for _, ctl := range current {
+		require.Nil(t, currentControlForTest(manager, ctl.RunID()))
+	}
+	records := clientRegistry.List()
+	require.Len(t, records, len(current))
+	for _, info := range records {
+		require.False(t, info.Online)
+		require.Empty(t, info.RunID)
+		require.Zero(t, info.ControlID)
+	}
+}
+
 func TestControlManagerFailedLoginWriteReleasesRunWithoutStarting(t *testing.T) {
 	clientRegistry := registry.NewClientRegistry()
 	manager := NewControlManager(clientRegistry)
@@ -342,6 +587,8 @@ func TestControlManagerCloseWaitsForInFlightLoginRun(t *testing.T) {
 
 	writeEntered := make(chan struct{})
 	resumeWrite := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeWrite) })
+	t.Cleanup(resume)
 	loginDone := make(chan struct {
 		committed bool
 		err       error
@@ -368,7 +615,7 @@ func TestControlManagerCloseWaitsForInFlightLoginRun(t *testing.T) {
 	default:
 	}
 
-	close(resumeWrite)
+	resume()
 	result := <-loginDone
 	require.NoError(t, result.err)
 	require.True(t, result.committed)

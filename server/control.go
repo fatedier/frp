@@ -54,7 +54,7 @@ type controlEntry struct {
 	ctl *Control
 	id  ControlID
 	// runMu serializes lifecycle and routing decisions for one run ID.
-	// Replacements inherit it; removing the entry releases the manager's reference.
+	// Replacements inherit it and the registry fields it protects.
 	runMu *sync.Mutex
 
 	registryOnline    bool
@@ -173,15 +173,16 @@ func (cm *ControlManager) Add(ctl *Control) error {
 }
 
 // Activate registers ctl as online only if it is still the pending current
-// generation.
+// generation. The read lock keeps Close from setting cm.closed between the
+// check and registration without blocking lookups for other runs.
 func (cm *ControlManager) Activate(ctl *Control) (bool, error) {
 	entry, ok := cm.lockCurrentRun(ctl.runID, false)
 	if !ok {
 		return false, nil
 	}
 	defer entry.runMu.Unlock()
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 
 	if cm.closed || cm.ctlsByRunID[ctl.runID] != entry || entry.ctl != ctl || entry.id != ctl.controlID {
 		return false, nil
