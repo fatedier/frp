@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fatedier/golib/pool"
@@ -188,99 +189,155 @@ func ExchangeInfo(
 	return natHoleRespMsg, nil
 }
 
-// MakeHole is used to make a NAT hole between client and visitor.
-func MakeHole(ctx context.Context, listenConn *net.UDPConn, m *msg.NatHoleResp, key []byte) (*net.UDPConn, *net.UDPAddr, error) {
-	xl := xlog.FromContextSafe(ctx)
-	transactionID := NewTransactionID()
-	sendToRangePortsFunc := func(conn *net.UDPConn, addr string) error {
-		return sendSidMessage(ctx, conn, m.Sid, transactionID, addr, key, m.DetectBehavior.TTL)
-	}
+var listenRandomUDP = func() (*net.UDPConn, error) {
+	return net.ListenUDP("udp4", nil)
+}
 
+// MakeHole is used to make a NAT hole between client and visitor.
+// On failure the caller retains listenConn. On success only the winning socket stays open.
+func MakeHole(
+	ctx context.Context, listenConn *net.UDPConn, m *msg.NatHoleResp, key []byte,
+) (winner *net.UDPConn, remote *net.UDPAddr, err error) {
+	xl := xlog.FromContextSafe(ctx)
 	listenConns := []*net.UDPConn{listenConn}
+	workCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		// Interrupt pending probe and reply writes before joining the workers.
+		for _, conn := range listenConns {
+			_ = conn.SetWriteDeadline(time.Now())
+		}
+		wg.Wait()
+
+		retained := winner
+		if retained == nil {
+			retained = listenConn
+		}
+		_ = retained.SetReadDeadline(time.Time{})
+		_ = retained.SetWriteDeadline(time.Time{})
+		for _, conn := range listenConns {
+			if conn != retained {
+				_ = conn.Close()
+			}
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	behavior := m.DetectBehavior
 	var detectAddrs []string
-	if m.DetectBehavior.Role == DetectRoleSender {
-		// sender
-		if m.DetectBehavior.SendDelayMs > 0 {
-			time.Sleep(time.Duration(m.DetectBehavior.SendDelayMs) * time.Millisecond)
+	if behavior.Role == DetectRoleSender {
+		if behavior.SendDelayMs > 0 && !sleepWithContext(ctx, time.Duration(behavior.SendDelayMs)*time.Millisecond) {
+			return nil, nil, ctx.Err()
 		}
 		detectAddrs = m.AssistedAddrs
 		detectAddrs = append(detectAddrs, m.CandidateAddrs...)
 	} else {
-		// receiver
-		if len(m.DetectBehavior.CandidatePorts) == 0 {
+		if len(behavior.CandidatePorts) == 0 {
 			detectAddrs = m.CandidateAddrs
 		}
-
-		if m.DetectBehavior.ListenRandomPorts > 0 {
-			for i := 0; i < m.DetectBehavior.ListenRandomPorts; i++ {
-				tmpConn, err := net.ListenUDP("udp4", nil)
-				if err != nil {
-					xl.Warnf("listen random udp addr error: %v", err)
-					continue
-				}
-				listenConns = append(listenConns, tmpConn)
+		for range behavior.ListenRandomPorts {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
 			}
+			tmpConn, err := listenRandomUDP()
+			if err != nil {
+				xl.Warnf("listen random udp addr error: %v", err)
+				continue
+			}
+			listenConns = append(listenConns, tmpConn)
 		}
 	}
 
+	transactionID := NewTransactionID()
+	send := func(conn *net.UDPConn, addr string) {
+		if err := sendSidMessage(ctx, conn, m.Sid, transactionID, addr, key, behavior.TTL); err != nil {
+			xl.Tracef("send sid message from %s to %s error: %v", conn.LocalAddr(), addr, err)
+		}
+	}
 	detectAddrs = slices.Compact(detectAddrs)
-	for _, detectAddr := range detectAddrs {
+	ips := slices.Compact(parseIPs(m.CandidateAddrs))
+	hasRangeTargets := len(ips) > 0 && slices.ContainsFunc(behavior.CandidatePorts, func(p msg.PortsRange) bool {
+		return p.From <= p.To
+	})
+	if len(detectAddrs) > 0 || hasRangeTargets {
 		for _, conn := range listenConns {
-			if err := sendSidMessage(ctx, conn, m.Sid, transactionID, detectAddr, key, m.DetectBehavior.TTL); err != nil {
-				xl.Tracef("send sid message from %s to %s error: %v", conn.LocalAddr(), detectAddr, err)
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
 			}
-		}
-	}
-	if len(m.DetectBehavior.CandidatePorts) > 0 {
-		for _, conn := range listenConns {
-			sendSidMessageToRangePorts(ctx, conn, m.CandidateAddrs, m.DetectBehavior.CandidatePorts, sendToRangePortsFunc)
-		}
-	}
-	if m.DetectBehavior.SendRandomPorts > 0 {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		for i := range listenConns {
-			go sendSidMessageToRandomPorts(ctx, listenConns[i], m.CandidateAddrs, m.DetectBehavior.SendRandomPorts, sendToRangePortsFunc)
+			withConnTTL(ctx, conn, behavior.TTL, func() {
+				for _, addr := range detectAddrs {
+					if ctx.Err() != nil {
+						return
+					}
+					send(conn, addr)
+				}
+				if hasRangeTargets {
+					sendSidMessageToRangePorts(ctx, ips, behavior.CandidatePorts, func(addr string) {
+						send(conn, addr)
+					})
+				}
+			})
 		}
 	}
 
 	timeout := 5 * time.Second
-	if m.DetectBehavior.ReadTimeoutMs > 0 {
-		timeout = time.Duration(m.DetectBehavior.ReadTimeoutMs) * time.Millisecond
-	}
-
-	if len(listenConns) == 1 {
-		raddr, err := waitDetectMessage(ctx, listenConns[0], m.Sid, key, timeout, m.DetectBehavior.Role)
-		if err != nil {
-			return nil, nil, fmt.Errorf("wait detect message error: %v", err)
-		}
-		return listenConns[0], raddr, nil
+	if behavior.ReadTimeoutMs > 0 {
+		timeout = time.Duration(behavior.ReadTimeoutMs) * time.Millisecond
 	}
 
 	type result struct {
 		lConn *net.UDPConn
 		raddr *net.UDPAddr
 	}
-	resultCh := make(chan result)
+	resultCh := make(chan result, 1)
 	for _, conn := range listenConns {
-		go func(lConn *net.UDPConn) {
-			addr, err := waitDetectMessage(ctx, lConn, m.Sid, key, timeout, m.DetectBehavior.Role)
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		var writeMu *sync.Mutex
+		if behavior.SendRandomPorts > 0 && len(ips) > 0 {
+			// A receiver must not reply while a random probe has lowered the socket TTL.
+			if behavior.Role != DetectRoleSender && behavior.TTL > 0 {
+				writeMu = new(sync.Mutex)
+			}
+			wg.Go(func() {
+				sendSidMessageToRandomPorts(workCtx, ips, behavior.SendRandomPorts, func(addr string) {
+					if writeMu != nil {
+						writeMu.Lock()
+						defer writeMu.Unlock()
+					}
+					withConnTTL(workCtx, conn, behavior.TTL, func() { send(conn, addr) })
+				})
+			})
+		}
+		if len(listenConns) == 1 {
+			raddr, err := waitDetectMessage(workCtx, conn, m.Sid, key, timeout, behavior.Role, writeMu)
 			if err != nil {
-				lConn.Close()
+				return nil, nil, fmt.Errorf("wait detect message error: %w", err)
+			}
+			return conn, raddr, nil
+		}
+		wg.Go(func() {
+			addr, err := waitDetectMessage(workCtx, conn, m.Sid, key, timeout, behavior.Role, writeMu)
+			if err != nil {
 				return
 			}
 			select {
-			case resultCh <- result{lConn: lConn, raddr: addr}:
+			case resultCh <- result{lConn: conn, raddr: addr}:
 			default:
-				lConn.Close()
 			}
-		}(conn)
+		})
 	}
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case result := <-resultCh:
 		return result.lConn, result.raddr, nil
-	case <-time.After(timeout):
+	case <-timer.C:
 		return nil, nil, fmt.Errorf("wait detect message timeout")
 	case <-ctx.Done():
 		return nil, nil, fmt.Errorf("wait detect message canceled")
@@ -289,26 +346,42 @@ func MakeHole(ctx context.Context, listenConn *net.UDPConn, m *msg.NatHoleResp, 
 
 func waitDetectMessage(
 	ctx context.Context, conn *net.UDPConn, sid string, key []byte,
-	timeout time.Duration, role string,
+	timeout time.Duration, role string, writeMu *sync.Mutex,
 ) (*net.UDPAddr, error) {
-	xl := xlog.FromContextSafe(ctx)
-	for {
-		buf := pool.GetBuf(1024)
-		_ = conn.SetReadDeadline(time.Now().Add(timeout))
-		n, raddr, err := conn.ReadFromUDP(buf)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetReadDeadline(deadline)
+	afterFuncDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterFuncDone)
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-afterFuncDone
+		}
 		_ = conn.SetReadDeadline(time.Time{})
+	}()
+
+	xl := xlog.FromContextSafe(ctx)
+	buf := pool.GetBuf(1024)
+	defer pool.PutBuf(buf)
+	for {
+		n, raddr, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			pool.PutBuf(buf)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		xl.Debugf("get udp message local %s, from %s", conn.LocalAddr(), raddr)
 		var m msg.NatHoleSid
 		if err := DecodeMessageInto(buf[:n], key, &m); err != nil {
-			pool.PutBuf(buf)
 			xl.Warnf("decode sid message error: %v", err)
 			continue
 		}
-		pool.PutBuf(buf)
 
 		if m.Sid != sid {
 			xl.Warnf("get sid message with wrong sid: %s, expect: %s", m.Sid, sid)
@@ -327,7 +400,13 @@ func waitDetectMessage(
 				xl.Warnf("encode sid message error: %v", err)
 				continue
 			}
-			_, _ = conn.WriteToUDP(buf2, raddr)
+			if writeMu != nil {
+				writeMu.Lock()
+				_, _ = conn.WriteToUDP(buf2, raddr)
+				writeMu.Unlock()
+			} else {
+				_, _ = conn.WriteToUDP(buf2, raddr)
+			}
 		}
 		return raddr, nil
 	}
@@ -360,17 +439,21 @@ func sendSidMessage(
 	if err != nil {
 		return err
 	}
+	_, err = conn.WriteToUDP(buf, raddr)
+	return err
+}
+
+func withConnTTL(ctx context.Context, conn *net.UDPConn, ttl int, send func()) {
 	if ttl > 0 {
+		xl := xlog.FromContextSafe(ctx)
 		uConn := ipv4.NewConn(conn)
 		original, err := uConn.TTL()
 		if err != nil {
 			xl.Tracef("get ttl error %v", err)
-			return err
+			return
 		}
 		xl.Tracef("original ttl %d", original)
-
-		err = uConn.SetTTL(ttl)
-		if err != nil {
+		if err := uConn.SetTTL(ttl); err != nil {
 			xl.Tracef("set ttl error %v", err)
 		} else {
 			defer func() {
@@ -378,66 +461,65 @@ func sendSidMessage(
 			}()
 		}
 	}
-
-	if _, err := conn.WriteToUDP(buf, raddr); err != nil {
-		return err
-	}
-	return nil
+	send()
 }
 
-func sendSidMessageToRangePorts(
-	ctx context.Context, conn *net.UDPConn, addrs []string, ports []msg.PortsRange,
-	sendFunc func(*net.UDPConn, string) error,
-) {
-	xl := xlog.FromContextSafe(ctx)
-	for _, ip := range slices.Compact(parseIPs(addrs)) {
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func sendSidMessageToRangePorts(ctx context.Context, ips []string, ports []msg.PortsRange, send func(string)) {
+	for _, ip := range ips {
 		for _, portsRange := range ports {
 			for i := portsRange.From; i <= portsRange.To; i++ {
-				detectAddr := net.JoinHostPort(ip, strconv.Itoa(i))
-				if err := sendFunc(conn, detectAddr); err != nil {
-					xl.Tracef("send sid message from %s to %s error: %v", conn.LocalAddr(), detectAddr, err)
+				if ctx.Err() != nil {
+					return
 				}
-				time.Sleep(2 * time.Millisecond)
+				send(net.JoinHostPort(ip, strconv.Itoa(i)))
+				if !sleepWithContext(ctx, 2*time.Millisecond) {
+					return
+				}
 			}
 		}
 	}
 }
 
-func sendSidMessageToRandomPorts(
-	ctx context.Context, conn *net.UDPConn, addrs []string, count int,
-	sendFunc func(*net.UDPConn, string) error,
-) {
-	xl := xlog.FromContextSafe(ctx)
-	used := sets.New[int]()
-	getUnusedPort := func() int {
-		for range 10 {
-			port := rand.IntN(65535-1024) + 1024
-			if !used.Has(port) {
-				used.Insert(port)
-				return port
-			}
+var nextRandomPort = func(used sets.Set[int]) int {
+	for range 10 {
+		port := rand.IntN(65535-1024) + 1024
+		if !used.Has(port) {
+			used.Insert(port)
+			return port
 		}
-		return 0
 	}
+	return 0
+}
 
+func sendSidMessageToRandomPorts(ctx context.Context, ips []string, count int, send func(string)) {
+	used := sets.New[int]()
 	for range count {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-
-		port := getUnusedPort()
+		port := nextRandomPort(used)
 		if port == 0 {
 			continue
 		}
-
-		for _, ip := range slices.Compact(parseIPs(addrs)) {
-			detectAddr := net.JoinHostPort(ip, strconv.Itoa(port))
-			if err := sendFunc(conn, detectAddr); err != nil {
-				xl.Tracef("send sid message from %s to %s error: %v", conn.LocalAddr(), detectAddr, err)
+		for _, ip := range ips {
+			if ctx.Err() != nil {
+				return
 			}
-			time.Sleep(time.Millisecond * 15)
+			send(net.JoinHostPort(ip, strconv.Itoa(port)))
+			if !sleepWithContext(ctx, 15*time.Millisecond) {
+				return
+			}
 		}
 	}
 }
