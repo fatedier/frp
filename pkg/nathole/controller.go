@@ -25,7 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fatedier/golib/errors"
 	"github.com/samber/lo"
 	"golang.org/x/sync/errgroup"
 
@@ -48,6 +47,8 @@ type ClientCfg struct {
 	sk         string
 	allowUsers []string
 	sidCh      chan string
+	// closeCh is closed when the proxy is removed and stops receiving from sidCh.
+	closeCh chan struct{}
 }
 
 // checkVisitorAllowed returns the rejection shared by the PreCheck and session
@@ -138,6 +139,7 @@ func (c *Controller) ListenClient(name string, sk string, allowUsers []string) (
 		sk:         sk,
 		allowUsers: allowUsers,
 		sidCh:      make(chan string),
+		closeCh:    make(chan struct{}),
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,7 +153,10 @@ func (c *Controller) ListenClient(name string, sk string, allowUsers []string) (
 func (c *Controller) CloseClient(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.clientCfgs, name)
+	if cfg, ok := c.clientCfgs[name]; ok {
+		close(cfg.closeCh)
+		delete(c.clientCfgs, name)
+	}
 }
 
 func (c *Controller) GenSid() string {
@@ -218,9 +223,12 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 		delete(c.sessions, sid)
 	}()
 
-	if err := errors.PanicToError(func() {
-		clientCfg.sidCh <- sid
-	}); err != nil {
+	select {
+	case clientCfg.sidCh <- sid:
+	case <-clientCfg.closeCh:
+		err := fmt.Errorf("xtcp server for [%s] is closed", m.ProxyName)
+		log.Debugf("sid [%s] handle visitorMsg error: %v", sid, err)
+		_ = transporter.Send(c.GenNatHoleResponse(m.TransactionID, nil, err.Error()))
 		return
 	}
 
