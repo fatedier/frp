@@ -84,6 +84,18 @@ func TestLoadServerConfig(t *testing.T) {
 	}
 }
 
+func TestLoadQUICDisablePathMTUDiscovery(t *testing.T) {
+	clientCfg := v1.ClientConfig{}
+	err := LoadConfigure([]byte("serverAddr = \"127.0.0.1\"\nserverPort = 7000\ntransport.quic.disablePathMTUDiscovery = true\n"), &clientCfg, true)
+	require.NoError(t, err)
+	require.True(t, clientCfg.Transport.QUIC.DisablePathMTUDiscovery)
+
+	serverCfg := v1.ServerConfig{}
+	err = LoadConfigure([]byte("bindPort = 7000\ntransport.quic.disablePathMTUDiscovery = true\n"), &serverCfg, true)
+	require.NoError(t, err)
+	require.True(t, serverCfg.Transport.QUIC.DisablePathMTUDiscovery)
+}
+
 func TestLoadServerHTTPPluginTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name, content string

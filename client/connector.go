@@ -345,11 +345,7 @@ func (c *quicConnector) dial(dialCtx context.Context) (*quic.Conn, *quic.Transpo
 		return nil, nil, err
 	}
 	tr := &quic.Transport{Conn: udpConn}
-	quicCfg := &quic.Config{
-		MaxIdleTimeout:     time.Duration(c.cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-		MaxIncomingStreams: int64(c.cfg.Transport.QUIC.MaxIncomingStreams),
-		KeepAlivePeriod:    time.Duration(c.cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-	}
+	quicCfg := c.cfg.Transport.QUIC.ToQUICConfig()
 	conn, err := tr.Dial(dialCtx, udpAddr, tlsConfig, quicCfg)
 	if err != nil {
 		closeQUIC(nil, tr)

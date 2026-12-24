@@ -135,6 +135,7 @@ transport.connectServerLocalIP = "0.0.0.0"
 # transport.quic.keepalivePeriod = 10
 # transport.quic.maxIdleTimeout = 30
 # transport.quic.maxIncomingStreams = 100000
+# transport.quic.disablePathMTUDiscovery = false
 
 # If tls.enable is true, frpc will connect frps by tls.
 # Since v0.50.0, the default value has been changed to true, and tls is enabled by default.
