@@ -24,6 +24,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -33,6 +34,15 @@ import (
 	"github.com/fatedier/frp/pkg/config/v1/validation"
 	"github.com/fatedier/frp/pkg/msg"
 )
+
+var oidcRequestTimeout = 10 * time.Second
+
+func newDefaultOIDCHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+		Timeout:   oidcRequestTimeout,
+	}
+}
 
 // createOIDCHTTPClient creates an HTTP client with custom TLS and proxy configuration for OIDC token requests
 func createOIDCHTTPClient(trustedCAFile string, insecureSkipVerify bool, proxyURL string) (*http.Client, error) {
@@ -73,7 +83,7 @@ func createOIDCHTTPClient(trustedCAFile string, insecureSkipVerify bool, proxyUR
 		transport.Proxy = nil
 	}
 
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: transport, Timeout: oidcRequestTimeout}, nil
 }
 
 // nonCachingTokenSource wraps a clientcredentials.Config to fetch a fresh
@@ -151,17 +161,18 @@ func NewOidcAuthSetter(additionalAuthScopes []v1.AuthScope, cfg v1.AuthOIDCClien
 		EndpointParams: eps,
 	}
 
-	// Build the context that TokenSource will use for all future HTTP requests.
-	// context.Background() is appropriate here because the token source is
-	// long-lived and outlives any single request.
-	ctx := context.Background()
+	var httpClient *http.Client
 	if cfg.TrustedCaFile != "" || cfg.InsecureSkipVerify || cfg.ProxyURL != "" {
-		httpClient, err := createOIDCHTTPClient(cfg.TrustedCaFile, cfg.InsecureSkipVerify, cfg.ProxyURL)
+		var err error
+		httpClient, err = createOIDCHTTPClient(cfg.TrustedCaFile, cfg.InsecureSkipVerify, cfg.ProxyURL)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create OIDC HTTP client: %w", err)
 		}
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	} else {
+		httpClient = newDefaultOIDCHTTPClient()
 	}
+	// TokenSource reuses this context for every refresh. The client limits each request.
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
 
 	// Create a persistent TokenSource that caches the token and refreshes
 	// it before expiry. This avoids making a new HTTP request to the OIDC
@@ -230,7 +241,9 @@ func NewOidcTokenSourceAuthSetter(additionalAuthScopes []v1.AuthScope, valueSour
 }
 
 func (auth *OidcTokenSourceAuthProvider) generateAccessToken() (accessToken string, err error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+	defer cancel()
+
 	accessToken, err = auth.valueSource.Resolve(ctx)
 	if err != nil {
 		return "", fmt.Errorf("couldn't acquire OIDC token for login: %v", err)
@@ -274,7 +287,13 @@ type OidcAuthConsumer struct {
 }
 
 func NewTokenVerifier(cfg v1.AuthOIDCServerConfig) TokenVerifier {
-	provider, err := oidc.NewProvider(context.Background(), cfg.Issuer)
+	// The provider also uses this client for background JWKS fetches after discovery.
+	httpClient := newDefaultOIDCHTTPClient()
+	ctx := oidc.ClientContext(context.Background(), httpClient)
+	ctx, cancel := context.WithTimeout(ctx, oidcRequestTimeout)
+	defer cancel()
+
+	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
 	if err != nil {
 		panic(err)
 	}
@@ -296,7 +315,10 @@ func NewOidcAuthVerifier(additionalAuthScopes []v1.AuthScope, verifier TokenVeri
 }
 
 func (auth *OidcAuthConsumer) VerifyLogin(loginMsg *msg.Login) (err error) {
-	token, err := auth.verifier.Verify(context.Background(), loginMsg.PrivilegeKey)
+	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+	defer cancel()
+
+	token, err := auth.verifier.Verify(ctx, loginMsg.PrivilegeKey)
 	if err != nil {
 		return fmt.Errorf("invalid OIDC token in login: %v", err)
 	}
@@ -307,7 +329,10 @@ func (auth *OidcAuthConsumer) VerifyLogin(loginMsg *msg.Login) (err error) {
 }
 
 func (auth *OidcAuthConsumer) verifyPostLoginToken(privilegeKey string) (err error) {
-	token, err := auth.verifier.Verify(context.Background(), privilegeKey)
+	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+	defer cancel()
+
+	token, err := auth.verifier.Verify(ctx, privilegeKey)
 	if err != nil {
 		return fmt.Errorf("invalid OIDC token in ping: %v", err)
 	}

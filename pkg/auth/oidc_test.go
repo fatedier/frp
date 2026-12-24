@@ -2,9 +2,13 @@ package auth_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,12 +21,113 @@ import (
 	"github.com/fatedier/frp/pkg/msg"
 )
 
-type mockTokenVerifier struct{}
+type mockTokenVerifier struct {
+	contexts []context.Context
+}
 
 func (m *mockTokenVerifier) Verify(ctx context.Context, subject string) (*oidc.IDToken, error) {
+	m.contexts = append(m.contexts, ctx)
 	return &oidc.IDToken{
 		Subject: subject,
 	}, nil
+}
+
+func TestOidcAuthConsumerVerifyDeadlines(t *testing.T) {
+	r := require.New(t)
+	verifier := &mockTokenVerifier{}
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, verifier)
+	r.NoError(consumer.VerifyLogin(&msg.Login{PrivilegeKey: "subject"}))
+	r.NoError(consumer.VerifyPing(&msg.Ping{PrivilegeKey: "subject"}))
+	r.NoError(consumer.VerifyNewWorkConn(&msg.NewWorkConn{PrivilegeKey: "subject"}))
+
+	r.Len(verifier.contexts, 3)
+	for _, ctx := range verifier.contexts {
+		_, ok := ctx.Deadline()
+		r.True(ok)
+		r.ErrorIs(ctx.Err(), context.Canceled)
+	}
+}
+
+func stallOIDCRequest(t *testing.T, req *http.Request) {
+	// Drain POST bodies so the server can detect the client disconnecting.
+	_, _ = io.Copy(io.Discard, req.Body)
+	select {
+	case <-req.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Errorf("request to %s was not canceled", req.URL.Path)
+	}
+}
+
+func TestNewTokenVerifierDiscoveryTimeout(t *testing.T) {
+	auth.SetOIDCRequestTimeoutForTest(t, 150*time.Millisecond)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		stallOIDCRequest(t, req)
+	}))
+	defer server.Close()
+
+	// NewTokenVerifier panics on discovery errors.
+	defer func() {
+		err, _ := recover().(error)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}()
+	auth.NewTokenVerifier(v1.AuthOIDCServerConfig{Issuer: server.URL})
+}
+
+func TestTokenVerifierRecoversAfterJWKSTimeout(t *testing.T) {
+	r := require.New(t)
+	auth.SetOIDCRequestTimeoutForTest(t, 500*time.Millisecond)
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	r.NoError(err)
+	encode := base64.RawURLEncoding.EncodeToString
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, req *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                server.URL,
+			"jwks_uri":                              server.URL + "/keys",
+			"id_token_signing_alg_values_supported": []string{"EdDSA"},
+		})
+	})
+	var requests atomic.Int32
+	firstCanceled := make(chan struct{})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, req *http.Request) {
+		if requests.Add(1) == 1 {
+			stallOIDCRequest(t, req)
+			close(firstCanceled)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]string{{"kty": "OKP", "crv": "Ed25519", "x": encode(publicKey)}},
+		})
+	})
+
+	claims, err := json.Marshal(map[string]any{
+		"iss": server.URL, "sub": "test-subject", "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	r.NoError(err)
+	payload := encode([]byte(`{"alg":"EdDSA"}`)) + "." + encode(claims)
+	token := payload + "." + encode(ed25519.Sign(privateKey, []byte(payload)))
+	verifier := auth.NewTokenVerifier(v1.AuthOIDCServerConfig{Issuer: server.URL})
+
+	// Verify stops waiting before the shared background JWKS request times out.
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err = verifier.Verify(ctx, token)
+	r.ErrorContains(err, context.DeadlineExceeded.Error())
+	r.ErrorIs(ctx.Err(), context.DeadlineExceeded)
+	select {
+	case <-firstCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background JWKS request did not time out")
+	}
+
+	// The server may observe cancellation just before go-oidc clears its in-flight request.
+	r.Eventually(func() bool {
+		verified, err := verifier.Verify(t.Context(), token)
+		return err == nil && verified.Subject == "test-subject"
+	}, 2*time.Second, 10*time.Millisecond)
+	r.Equal(int32(2), requests.Load())
 }
 
 func TestPingWithEmptySubjectFromLoginFails(t *testing.T) {
@@ -77,6 +182,66 @@ func writeTestTokenResponse(w http.ResponseWriter, token string, expiresIn int) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+func TestOidcAuthProviderRecoversAfterTokenTimeout(t *testing.T) {
+	r := require.New(t)
+	auth.SetOIDCRequestTimeoutForTest(t, 150*time.Millisecond)
+	var recovered atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !recovered.Load() {
+			stallOIDCRequest(t, req)
+			return
+		}
+		writeTestTokenResponse(w, "recovered-token", 0)
+	}))
+	defer server.Close()
+
+	provider, err := auth.NewOidcAuthSetter([]v1.AuthScope{v1.AuthScopeHeartBeats}, v1.AuthOIDCClientConfig{
+		ClientID:         "test-client",
+		ClientSecret:     "test-secret",
+		TokenEndpointURL: server.URL,
+	})
+	r.NoError(err)
+	login := &msg.Login{}
+	r.ErrorContains(provider.SetLogin(login), context.DeadlineExceeded.Error())
+
+	recovered.Store(true)
+	r.NoError(provider.SetLogin(login))
+	r.Equal("recovered-token", login.PrivilegeKey)
+	// A response without an expiry also exercises the fallback context on refresh.
+	ping := &msg.Ping{}
+	r.NoError(provider.SetPing(ping))
+	r.Equal("recovered-token", ping.PrivilegeKey)
+}
+
+func TestOidcTokenSourceAuthProviderExecTimeout(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("requires sleep")
+	}
+	const timeout = 150 * time.Millisecond
+	auth.SetOIDCRequestTimeoutForTest(t, timeout)
+	provider := auth.NewOidcTokenSourceAuthSetter(nil, &v1.ValueSource{
+		Type: "exec",
+		Exec: &v1.ExecSource{Command: sleep, Args: []string{"5"}},
+	})
+	start := time.Now()
+	err = provider.SetLogin(&msg.Login{})
+	require.ErrorContains(t, err, "failed to execute command")
+	require.GreaterOrEqual(t, time.Since(start), timeout)
+	require.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestOidcTokenSourceAuthProviderSkipsUnconfiguredScopes(t *testing.T) {
+	// This source would fail validation if either method tried to resolve it.
+	provider := auth.NewOidcTokenSourceAuthSetter(nil, &v1.ValueSource{})
+	ping := &msg.Ping{PrivilegeKey: "unchanged"}
+	conn := &msg.NewWorkConn{PrivilegeKey: "unchanged"}
+	require.NoError(t, provider.SetPing(ping))
+	require.NoError(t, provider.SetNewWorkConn(conn))
+	require.Equal(t, "unchanged", ping.PrivilegeKey)
+	require.Equal(t, "unchanged", conn.PrivilegeKey)
 }
 
 func TestOidcAuthProviderFallsBackWhenNoExpiry(t *testing.T) {

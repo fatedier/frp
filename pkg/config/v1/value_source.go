@@ -21,7 +21,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+var execSourceWaitDelay = 2 * time.Second
 
 // ValueSource provides a way to dynamically resolve configuration values
 // from various sources like files, environment variables, or external services.
@@ -141,6 +144,8 @@ func (e *ExecSource) Resolve(ctx context.Context) (string, error) {
 	}
 
 	cmd := exec.CommandContext(ctx, e.Command, e.Args...)
+	// Descendants may keep stdout or stderr open after the command exits.
+	cmd.WaitDelay = execSourceWaitDelay
 	if len(e.Env) != 0 {
 		cmd.Env = os.Environ()
 		for _, env := range e.Env {
