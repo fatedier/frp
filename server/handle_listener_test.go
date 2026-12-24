@@ -1,9 +1,11 @@
 package server
 
 import (
+	"crypto/tls"
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -62,6 +64,48 @@ func TestHandleListenerSilentConnDoesNotBlockAccept(t *testing.T) {
 
 	close(ln.done)
 	<-handlerDone
+}
+
+func TestHandleListenerRejectsBadTLSBeforeMux(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		head    byte
+		invalid bool
+		mux     bool
+	}{
+		{"invalid custom", 0x17, true, true},
+		{"invalid standard", 0x16, true, true},
+		{"stalled custom", 0x17, false, true},
+		{"stalled standard", 0x16, false, true},
+		{"stalled without mux", 0x16, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svr := &Service{cfg: &v1.ServerConfig{}, tlsConfig: &tls.Config{}}
+				svr.cfg.Transport.TCPMux = &tc.mux
+				// Leave the keepalive interval at zero. yamux would reject it and
+				// close the pipe as soon as the first byte arrived if called early.
+				ln := startPreLoginTestListener(t, svr)
+				server, peer := net.Pipe()
+				defer peer.Close()
+				ln.conns <- server
+				start := time.Now()
+				time.Sleep(time.Second)
+				_, err := peer.Write([]byte{tc.head})
+				require.NoError(t, err)
+				want := connReadTimeout
+				if tc.invalid {
+					synctest.Wait()
+					_, err = peer.Write([]byte("bogus"))
+					require.NoError(t, err)
+					want = time.Second
+				}
+				_, err = peer.Read(make([]byte, 1))
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, want, time.Since(start))
+			})
+		})
+	}
 }
 
 func TestHandleListenerConcurrentLoginStreams(t *testing.T) {
