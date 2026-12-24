@@ -17,8 +17,15 @@ package v1
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestValueSource_Validate(t *testing.T) {
@@ -179,6 +186,67 @@ func TestFileSource_Resolve(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecSourceResolveContextTimeout(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("requires sleep")
+	}
+	source := ExecSource{Command: sleep, Args: []string{"5"}}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = source.Resolve(ctx)
+	require.Error(t, err)
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestExecSourceResolveWaitDelay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unix shell semantics")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("requires sh")
+	}
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("requires sleep")
+	}
+	original := execSourceWaitDelay
+	require.Equal(t, 2*time.Second, original)
+	execSourceWaitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { execSourceWaitDelay = original })
+
+	// CommandContext kills the shell, leaving sleep holding the output pipes.
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	source := ExecSource{
+		Command: "sh",
+		Args:    []string{"-c", `sleep 5 & echo $! > "$1"; wait`, "sh", pidFile},
+	}
+	const timeout = 250 * time.Millisecond
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	_, resolveErr := source.Resolve(ctx)
+	elapsed := time.Since(start)
+
+	// The child should still be alive when Resolve returns. Stop it before asserting.
+	data, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	require.NoError(t, err)
+	require.Positive(t, pid)
+	child, err := os.FindProcess(pid)
+	require.NoError(t, err)
+	defer child.Release()
+	require.NoError(t, child.Kill())
+
+	require.Error(t, resolveErr)
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.GreaterOrEqual(t, elapsed, timeout+execSourceWaitDelay)
+	require.Less(t, elapsed, 2*time.Second)
 }
 
 func TestValueSource_Resolve(t *testing.T) {
