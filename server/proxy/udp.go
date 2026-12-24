@@ -15,7 +15,9 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
 	"strconv"
@@ -245,6 +247,15 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 		flushOut()
 	}
 
+	isCloseError := func(err error) bool {
+		select {
+		case <-current.done:
+			return true
+		default:
+			return errors.Is(err, net.ErrClosed)
+		}
+	}
+
 	workConnReaderFn := func() {
 		var lastRefresh time.Time
 		for {
@@ -260,7 +271,9 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 			}
 			rawMsg, err := payloadConn.ReadMsg()
 			if err != nil {
-				xl.Warnf("read from workConn for udp error: %v", err)
+				if !isCloseError(err) && !errors.Is(err, io.EOF) {
+					xl.Warnf("read from workConn for udp error: %v", err)
+				}
 				return
 			}
 			switch m := rawMsg.(type) {
@@ -285,17 +298,17 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 			select {
 			case udpMsg, ok := <-pxy.sendCh:
 				if !ok {
-					xl.Infof("sender goroutine for udp work connection closed")
 					return
 				}
-				if errRet := payloadConn.WriteMsg(udpMsg); errRet != nil {
-					xl.Infof("sender goroutine for udp work connection closed: %v", errRet)
+				if err := payloadConn.WriteMsg(udpMsg); err != nil {
+					if !isCloseError(err) {
+						xl.Warnf("write to workConn for udp error: %v", err)
+					}
 					return
 				}
 				xl.Tracef("send message to udp workConn, len: %d", len(udpMsg.Content))
 				addPending(&pendingIn, int64(len(udpMsg.Content)), flushIn)
 			case <-current.done:
-				xl.Infof("sender goroutine for udp work connection closed")
 				return
 			}
 		}
@@ -308,6 +321,7 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 	current.stop()
 	sender.Wait()
 	stopFlush()
+	xl.Debugf("udp work connection closed")
 }
 
 func (pxy *UDPProxy) Close() {

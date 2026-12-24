@@ -154,7 +154,11 @@ func (monitor *Monitor) handleCheckResult(err error) {
 		return
 	}
 
-	xl.Warnf("do one health check failed: %v", err)
+	if monitor.statusOK || monitor.failedTimes == 0 {
+		xl.Warnf("do one health check failed: %v", err)
+	} else {
+		xl.Debugf("do one health check failed: %v", err)
+	}
 	monitor.failedTimes++
 	if monitor.statusOK && int(monitor.failedTimes) >= monitor.maxFailedTimes && monitor.statusFailedFn != nil {
 		xl.Warnf("health check status change to failed")

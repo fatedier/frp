@@ -266,7 +266,7 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 		libnet.WithTimeout(10*time.Second),
 	)
 	if err != nil {
-		xl.Errorf("connect to local service [%s:%d] error: %v", baseCfg.LocalIP, baseCfg.LocalPort, err)
+		xl.Warnf("connect to local service [%s:%d] error: %v", baseCfg.LocalIP, baseCfg.LocalPort, err)
 		return
 	}
 
@@ -278,7 +278,7 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 	if connInfo.ProxyProtocolHeader != nil {
 		if _, err := connInfo.ProxyProtocolHeader.WriteTo(localConn); err != nil {
 			localConn.Close()
-			xl.Errorf("write proxy protocol header to local conn error: %v", err)
+			xl.Warnf("write proxy protocol header to local conn error: %v", err)
 			return
 		}
 	}

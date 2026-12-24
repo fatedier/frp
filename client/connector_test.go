@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -67,6 +68,33 @@ func TestNewConnector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectorConfigErrors(t *testing.T) {
+	for _, protocol := range []string{"tcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			cfg := &v1.ClientCommonConfig{ServerAddr: "127.0.0.1"}
+			cfg.Transport.Protocol = protocol
+			cfg.Transport.TCPMux = new(true)
+			cfg.Transport.TLS.Enable = new(true)
+			cfg.Transport.TLS.TrustedCaFile = filepath.Join(t.TempDir(), "missing.crt")
+			c := NewConnector(t.Context(), cfg)
+			defer c.Close()
+			err := c.Open()
+			require.ErrorContains(t, err, "build tls configuration")
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+	t.Run("proxy url", func(t *testing.T) {
+		cfg := &v1.ClientCommonConfig{}
+		cfg.Transport.ProxyURL = "http://%zz"
+		c := NewConnector(t.Context(), cfg)
+		defer c.Close()
+		_, err := c.Connect()
+		require.ErrorContains(t, err, "parse proxy url")
+		var parseErr *url.Error
+		require.ErrorAs(t, err, &parseErr)
+	})
 }
 
 func TestDefaultConnectorTLSConfigCache(t *testing.T) {

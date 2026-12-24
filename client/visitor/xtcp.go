@@ -180,7 +180,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 	}
 	tunnelConn, err := sv.openTunnel(ctx)
 	if err != nil {
-		xl.Errorf("open tunnel error: %v", err)
+		xl.Warnf("open tunnel error: %v", err)
 		tunnelErr = err
 
 		// no fallback, just return
@@ -190,7 +190,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 
 		xl.Debugf("try to transfer connection to visitor: %s", sv.cfg.FallbackTo)
 		if err := sv.helper.TransferConn(sv.cfg.FallbackTo, userConn); err != nil {
-			xl.Errorf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
+			xl.Warnf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
 			return
 		}
 		isConnTransferred = true
@@ -199,7 +199,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 
 	muxConn, err := sv.wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
-		xl.Errorf("%v", err)
+		xl.Warnf("%v", err)
 		tunnelConn.Close()
 		tunnelErr = err
 		return
@@ -289,7 +289,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
+	xl.Debugf("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
 		prepareResult.NatType, prepareResult.Behavior, prepareResult.Addrs, prepareResult.AssistedAddrs)
 
 	listenConn := prepareResult.ListenConn
@@ -315,7 +315,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
+	xl.Debugf("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
 		natHoleRespMsg.Sid, natHoleRespMsg.Protocol, natHoleRespMsg.CandidateAddrs,
 		natHoleRespMsg.AssistedAddrs, natHoleRespMsg.DetectBehavior)
 

@@ -292,7 +292,7 @@ func (svr *Service) Run(ctx context.Context) error {
 			log.Warnf("webServer pprof endpoints are deprecated; use metricsServer.pprofEnable instead")
 		}
 		if svr.common.MetricsServer.Port == 0 {
-			log.Infof("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
+			log.Warnf("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
 		}
 		webServer := svr.webServer
 		go func() {
@@ -373,7 +373,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 	xl := xlog.FromContextSafe(svr.ctx)
 
 	loginFunc := func() (bool, error) {
-		xl.Infof("try to connect to server...")
+		xl.Debugf("try to connect to server...")
 		dialer := &controlSessionDialer{
 			ctx:              svr.ctx,
 			common:           svr.common,
