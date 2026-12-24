@@ -16,6 +16,7 @@ package vhost
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -110,7 +111,7 @@ func TestListenerCloseIsIdempotent(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Accept(); err == nil {
-		t.Fatal("Accept after Close should return an error")
+	if _, err := l.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after Close returned %v, want net.ErrClosed", err)
 	}
 }

@@ -190,7 +190,7 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 	for {
 		muxConn, err := session.Accept()
 		if err != nil {
-			xl.Errorf("accept connection error: %v", err)
+			xl.Debugf("accept connection error: %v", err)
 			return
 		}
 		go pxy.handleStream(muxConn, startWorkConnMsg)

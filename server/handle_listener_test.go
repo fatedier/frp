@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/msg"
 )
 
 type connQueueListener struct {
@@ -61,4 +62,38 @@ func TestHandleListenerSilentConnDoesNotBlockAccept(t *testing.T) {
 
 	close(ln.done)
 	<-handlerDone
+}
+
+func TestHandleListenerConcurrentLoginStreams(t *testing.T) {
+	svr := newPreLoginTestService(t)
+	session := openPreLoginTestSession(t, startPreLoginTestListener(t, svr))
+	openStream := func() net.Conn {
+		stream, err := session.Open()
+		require.NoError(t, err)
+		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+
+	control := openStream()
+	writePreLoginTestLogin(t, control, "control")
+	resp := readPreLoginTestLoginResp(t, control)
+	require.Empty(t, resp.Error)
+	ctl, ok := svr.ctlManager.GetByID(resp.RunID)
+	require.True(t, ok)
+
+	// RegisterControl appends each run ID before checking authentication.
+	// Rejected logins must leave the control stream's prefixes untouched.
+	streams := []net.Conn{openStream(), openStream()}
+	writes := make(chan error, len(streams))
+	for i, id := range []string{"first", "second"} {
+		go func() { writes <- msg.WriteMsg(streams[i], &msg.Login{RunID: id}) }()
+	}
+	for _, stream := range streams {
+		require.NoError(t, waitForResult(t, writes, "login write"))
+		require.NotEmpty(t, readPreLoginTestLoginResp(t, stream).Error)
+	}
+	prefixes := ctl.xl.Spawn().ResetPrefixes()
+	require.Len(t, prefixes, 1)
+	require.Equal(t, resp.RunID, prefixes[0].Value)
 }

@@ -40,7 +40,7 @@ func NewInternalListener() *InternalListener {
 func (l *InternalListener) Accept() (net.Conn, error) {
 	conn, ok := <-l.acceptCh
 	if !ok {
-		return nil, fmt.Errorf("listener closed")
+		return nil, net.ErrClosed
 	}
 	return conn, nil
 }
