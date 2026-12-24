@@ -232,14 +232,16 @@ func (sv *XTCPVisitor) openTunnel(ctx context.Context) (conn net.Conn, err error
 
 func (sv *XTCPVisitor) getTunnelConn(ctx context.Context) (net.Conn, error) {
 	conn, err := sv.session.OpenConn(ctx)
-	if err == nil {
-		return conn, nil
+	if err == nil || sv.ctx.Err() != nil {
+		return conn, err
 	}
-	sv.session.Close()
 
-	select {
-	case sv.startTunnelCh <- struct{}{}:
-	default:
+	_, reset := err.(*tunnelResetError)
+	if reset || (errors.Is(err, ErrNoTunnelSession) && ctx.Err() == nil) {
+		select {
+		case sv.startTunnelCh <- struct{}{}:
+		default:
+		}
 	}
 	return nil, err
 }
@@ -311,23 +313,99 @@ func (sv *XTCPVisitor) makeNatHole() {
 	listenConn = newListenConn
 	xl.Infof("establishing nat hole connection successful, sid [%s], remoteAddr [%s]", natHoleRespMsg.Sid, raddr)
 
-	if err := sv.session.Init(listenConn, raddr); err != nil {
-		listenConn.Close()
+	if err := sv.session.Init(sv.ctx, listenConn, raddr); err != nil {
 		xl.Warnf("init tunnel session error: %v", err)
 		return
 	}
 }
 
 type TunnelSession interface {
-	Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error
+	// Init takes ownership of listenConn even on failure.
+	Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error
 	OpenConn(context.Context) (net.Conn, error)
 	Close()
 }
 
+// A handle owns one multiplexed connection and its UDP socket.
+type tunnelHandle interface {
+	open(context.Context) (net.Conn, error)
+	isClosed() bool
+	close()
+}
+
+type tunnelState struct {
+	mu      sync.RWMutex
+	current tunnelHandle
+	closed  bool
+}
+
+func (s *tunnelState) publish(ctx context.Context, next tunnelHandle) error {
+	s.mu.Lock()
+	err := ctx.Err()
+	if s.closed {
+		err = net.ErrClosed
+	}
+	discard := next
+	if err == nil {
+		discard = s.current
+		s.current = next
+	}
+	s.mu.Unlock()
+
+	if discard != nil {
+		discard.close()
+	}
+	return err
+}
+
+// Only the caller that detached a failed handle should request a rebuild.
+type tunnelResetError struct{ error }
+
+func (e *tunnelResetError) Unwrap() error { return e.error }
+
+func (s *tunnelState) OpenConn(ctx context.Context) (net.Conn, error) {
+	s.mu.RLock()
+	h := s.current
+	s.mu.RUnlock()
+	if h == nil {
+		return nil, ErrNoTunnelSession
+	}
+
+	conn, err := h.open(ctx)
+	if err == nil || (ctx.Err() != nil && !h.isClosed()) {
+		return conn, err
+	}
+
+	// An Init or another failed open may already have retired this handle.
+	s.mu.Lock()
+	if s.current != h {
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.current = nil
+	s.mu.Unlock()
+	h.close()
+	return nil, &tunnelResetError{err}
+}
+
+func (s *tunnelState) Close() {
+	s.mu.Lock()
+	s.closed = true
+	h := s.current
+	s.current = nil
+	s.mu.Unlock()
+	if h != nil {
+		h.close()
+	}
+}
+
 type KCPTunnelSession struct {
+	tunnelState
+}
+
+type kcpTunnelHandle struct {
 	session *fmux.Session
 	lConn   *net.UDPConn
-	mu      sync.RWMutex
 }
 
 func NewKCPTunnelSession() TunnelSession {
@@ -338,7 +416,7 @@ func newXTCPYamuxConfig() *fmux.Config {
 	return netpkg.NewYamuxConfig(10*time.Second, io.Discard)
 }
 
-func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+func (ks *KCPTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
 	listenConn.Close()
 	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
 	lConn, err := net.DialUDP("udp", laddr, raddr)
@@ -354,44 +432,35 @@ func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) er
 	session, err := fmux.Client(remote, newXTCPYamuxConfig())
 	if err != nil {
 		remote.Close()
+		lConn.Close()
 		return fmt.Errorf("initial client session error: %v", err)
 	}
-	ks.mu.Lock()
-	ks.session = session
-	ks.lConn = lConn
-	ks.mu.Unlock()
-	return nil
+	return ks.publish(ctx, &kcpTunnelHandle{session: session, lConn: lConn})
 }
 
-func (ks *KCPTunnelSession) OpenConn(_ context.Context) (net.Conn, error) {
-	ks.mu.RLock()
-	defer ks.mu.RUnlock()
-	session := ks.session
-	if session == nil {
-		return nil, ErrNoTunnelSession
+func (h *kcpTunnelHandle) open(ctx context.Context) (net.Conn, error) {
+	// yamux.Open cannot be canceled once it starts.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return session.Open()
+	return h.session.Open()
 }
 
-func (ks *KCPTunnelSession) Close() {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	if ks.session != nil {
-		_ = ks.session.Close()
-		ks.session = nil
-	}
-	if ks.lConn != nil {
-		_ = ks.lConn.Close()
-		ks.lConn = nil
-	}
+func (h *kcpTunnelHandle) isClosed() bool { return h.session.IsClosed() }
+
+func (h *kcpTunnelHandle) close() {
+	_ = h.session.Close()
+	_ = h.lConn.Close()
 }
 
 type QUICTunnelSession struct {
+	tunnelState
+	clientCfg *v1.ClientCommonConfig
+}
+
+type quicTunnelHandle struct {
 	session    *quic.Conn
 	listenConn *net.UDPConn
-	mu         sync.RWMutex
-
-	clientCfg *v1.ClientCommonConfig
 }
 
 func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
@@ -400,51 +469,46 @@ func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
 	}
 }
 
-func (qs *QUICTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+func (qs *QUICTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
 	tlsConfig, err := transport.NewClientTLSConfig("", "", "", raddr.String())
 	if err != nil {
+		listenConn.Close()
 		return fmt.Errorf("create tls config error: %v", err)
 	}
 	tlsConfig.NextProtos = []string{"frp"}
-	quicConn, err := quic.Dial(context.Background(), listenConn, raddr, tlsConfig,
-		&quic.Config{
-			MaxIdleTimeout:     time.Duration(qs.clientCfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-			MaxIncomingStreams: int64(qs.clientCfg.Transport.QUIC.MaxIncomingStreams),
-			KeepAlivePeriod:    time.Duration(qs.clientCfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-		})
-	if err != nil {
-		return fmt.Errorf("dial quic error: %v", err)
+	dialCtx := ctx
+	cfg := &quic.Config{}
+	if qs.clientCfg != nil {
+		if timeout := qs.clientCfg.Transport.DialServerTimeout; timeout > 0 {
+			var cancel context.CancelFunc
+			dialCtx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+			defer cancel()
+		}
+		opts := qs.clientCfg.Transport.QUIC
+		cfg.MaxIdleTimeout = time.Duration(opts.MaxIdleTimeout) * time.Second
+		cfg.MaxIncomingStreams = int64(opts.MaxIncomingStreams)
+		cfg.KeepAlivePeriod = time.Duration(opts.KeepalivePeriod) * time.Second
 	}
-	qs.mu.Lock()
-	qs.session = quicConn
-	qs.listenConn = listenConn
-	qs.mu.Unlock()
-	return nil
+	quicConn, err := quic.Dial(dialCtx, listenConn, raddr, tlsConfig, cfg)
+	if err != nil {
+		// quic.Dial leaves a caller-supplied UDP socket open.
+		listenConn.Close()
+		return fmt.Errorf("dial quic error: %w", err)
+	}
+	return qs.publish(ctx, &quicTunnelHandle{session: quicConn, listenConn: listenConn})
 }
 
-func (qs *QUICTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
-	qs.mu.RLock()
-	defer qs.mu.RUnlock()
-	session := qs.session
-	if session == nil {
-		return nil, ErrNoTunnelSession
-	}
-	stream, err := session.OpenStreamSync(ctx)
+func (h *quicTunnelHandle) open(ctx context.Context) (net.Conn, error) {
+	stream, err := h.session.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return netpkg.QuicStreamToNetConn(stream, session), nil
+	return netpkg.QuicStreamToNetConn(stream, h.session), nil
 }
 
-func (qs *QUICTunnelSession) Close() {
-	qs.mu.Lock()
-	defer qs.mu.Unlock()
-	if qs.session != nil {
-		_ = qs.session.CloseWithError(0, "")
-		qs.session = nil
-	}
-	if qs.listenConn != nil {
-		_ = qs.listenConn.Close()
-		qs.listenConn = nil
-	}
+func (h *quicTunnelHandle) isClosed() bool { return h.session.Context().Err() != nil }
+
+func (h *quicTunnelHandle) close() {
+	_ = h.session.CloseWithError(0, "")
+	_ = h.listenConn.Close()
 }
