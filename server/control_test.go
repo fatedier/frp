@@ -21,18 +21,21 @@ import (
 	"math"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	goliblog "github.com/fatedier/golib/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
+	"github.com/fatedier/frp/pkg/util/log"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/proxy"
 	"github.com/fatedier/frp/server/registry"
@@ -194,21 +197,190 @@ func TestControlCloseAndReplacedAreIdempotent(t *testing.T) {
 	require.Equal(t, int64(0), metrics.closedClients())
 }
 
-func TestControlHeartbeatTimeoutInterruptsRead(t *testing.T) {
-	manager := NewControlManager(registry.NewClientRegistry())
+func newHeartbeatTestControl(t *testing.T, timeout int64) (*Control, *deadlineReadConn, *countingServerMetrics) {
+	t.Helper()
 	metrics := newCountingServerMetrics()
 	ctl, conn := newLifecycleTestControl(t, "heartbeat", "heartbeat", metrics)
-	ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout = 1
-	ctl.lastPing.Store(time.Now().Add(-2 * time.Second))
+	ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout = timeout
+	mustAddAndActivate(t, NewControlManager(registry.NewClientRegistry()), ctl)
+	return ctl, conn, metrics
+}
 
-	mustAddAndActivate(t, manager, ctl)
-	require.True(t, ctl.Start())
-	waitForSignal(t, conn.readStarted, "control reader to start")
-	waitForControlDone(t, ctl)
+func captureHeartbeatLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var logs strings.Builder
+	t.Cleanup(log.SetLogger(log.WarnLevel, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+	return &logs
+}
 
-	require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
-	require.Equal(t, int64(1), metrics.newClients())
-	require.Equal(t, int64(1), metrics.closedClients())
+func TestControlHeartbeatTimeoutInterruptsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeStart time.Duration
+		wantDelay   time.Duration
+	}{
+		{"normal", 0, time.Second},
+		{"delayed start", 250 * time.Millisecond, 750 * time.Millisecond},
+		{"already expired", 2 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureHeartbeatLogs(t)
+				ctl, conn, metrics := newHeartbeatTestControl(t, 1)
+				time.Sleep(tc.beforeStart)
+				start := time.Now()
+				require.True(t, ctl.Start())
+				waitForSignal(t, conn.readStarted, "control reader to start")
+				waitForControlDone(t, ctl)
+
+				require.Equal(t, tc.wantDelay, time.Since(start))
+				require.Contains(t, logs.String(), "[W] heartbeat timeout\n")
+				require.Equal(t, 1, strings.Count(logs.String(), "heartbeat timeout"))
+				require.Nil(t, ctl.heartbeatTimer)
+				require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
+				require.Equal(t, int64(1), metrics.newClients())
+				require.Equal(t, int64(1), metrics.closedClients())
+			})
+		})
+	}
+}
+
+type blockingHeartbeatLog struct {
+	strings.Builder
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (w *blockingHeartbeatLog) Write(p []byte) (int, error) {
+	if w.Len() == 0 {
+		close(w.entered)
+		<-w.resume
+	}
+	return w.Builder.Write(p)
+}
+
+func TestControlHeartbeatBlockedLogDoesNotBlockClose(t *testing.T) {
+	var logs blockingHeartbeatLog
+	t.Cleanup(log.SetLogger(log.WarnLevel, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+	synctest.Test(t, func(t *testing.T) {
+		logs.entered = make(chan struct{})
+		logs.resume = make(chan struct{})
+		defer close(logs.resume)
+
+		ctl, _, _ := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		waitForSignal(t, logs.entered, "heartbeat warning to block")
+
+		// A mutex wait would prevent synctest from advancing if the lock regresses.
+		require.True(t, ctl.lifecycleMu.TryLock(), "heartbeat warning holds lifecycleMu")
+		ctl.lifecycleMu.Unlock()
+		require.NoError(t, ctl.Close())
+	})
+	require.Equal(t, 1, strings.Count(logs.String(), "[W] heartbeat timeout\n"))
+}
+
+func TestControlHeartbeatPingRenewsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctl, _, _ := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		timer := ctl.heartbeatTimer
+		for _, delay := range []time.Duration{time.Second - time.Nanosecond, 600 * time.Millisecond, 600 * time.Millisecond} {
+			time.Sleep(delay)
+			synctest.Wait()
+			require.NoError(t, ctl.ctx.Err())
+			require.Same(t, timer, ctl.heartbeatTimer)
+			ctl.handlePing(&msg.Ping{})
+		}
+		lastPing := time.Now()
+		waitForControlDone(t, ctl)
+		require.Equal(t, time.Second, time.Since(lastPing))
+	})
+}
+
+func TestControlHeartbeatTimeoutBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout int64
+	}{
+		{"zero", 0},
+		{"negative", -1},
+		{"overflow", math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctl, _, _ := newHeartbeatTestControl(t, tc.timeout)
+				require.True(t, ctl.Start())
+				require.Equal(t, tc.timeout > 0, ctl.heartbeatTimer != nil)
+				time.Sleep(24 * time.Hour)
+				synctest.Wait()
+				require.NoError(t, ctl.ctx.Err())
+				require.NoError(t, ctl.Close())
+				ctl.WaitClosed()
+			})
+		})
+	}
+}
+
+func TestControlHeartbeatTimerCleanup(t *testing.T) {
+	for _, action := range []string{"close before start", "close", "replace", "worker exit"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureHeartbeatLogs(t)
+				ctl, conn, _ := newHeartbeatTestControl(t, 1)
+				require.Nil(t, ctl.heartbeatTimer)
+				if action == "close before start" {
+					require.NoError(t, ctl.Close())
+					require.False(t, ctl.Start())
+				} else {
+					require.True(t, ctl.Start())
+					synctest.Wait()
+					timer := ctl.heartbeatTimer
+					require.NotNil(t, timer)
+					switch action {
+					case "close":
+						require.NoError(t, ctl.Close())
+					case "replace":
+						replacement, _ := newLifecycleTestControl(t, "heartbeat", "heartbeat", newCountingServerMetrics())
+						ctl.Replaced(replacement)
+					case "worker exit":
+						require.NoError(t, conn.Close())
+					}
+					ctl.WaitClosed()
+					require.False(t, timer.Stop(), "heartbeat timer was still active")
+				}
+				require.Nil(t, ctl.heartbeatTimer)
+				time.Sleep(2 * time.Second)
+				// A callback already dispatched when Stop ran must also be harmless.
+				ctl.checkHeartbeat(time.Second)
+				require.NotContains(t, logs.String(), "heartbeat timeout")
+			})
+		})
+	}
+}
+
+func TestControlHeartbeatConcurrentPingAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureHeartbeatLogs(t)
+		ctl, conn, metrics := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		time.Sleep(time.Second - time.Nanosecond)
+		ctl.handlePing(&msg.Ping{})
+		// Race a second Ping and Close with the original timer's callback.
+		time.AfterFunc(time.Nanosecond, func() { ctl.handlePing(&msg.Ping{}) })
+		time.AfterFunc(time.Nanosecond, func() { _ = ctl.Close() })
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Nil(t, ctl.heartbeatTimer)
+		require.NotContains(t, logs.String(), "heartbeat timeout")
+		require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
+		require.Equal(t, int64(1), metrics.newClients())
+		require.Equal(t, int64(1), metrics.closedClients())
+	})
+}
+
+func TestControlHeartbeatRecordPingAllocs(t *testing.T) {
+	ctl, _, _ := newHeartbeatTestControl(t, 1)
+	require.Zero(t, testing.AllocsPerRun(100, ctl.recordPing))
 }
 
 func TestControlStartReplacementRacePairsMetrics(t *testing.T) {

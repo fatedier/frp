@@ -36,7 +36,6 @@ import (
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/util"
-	"github.com/fatedier/frp/pkg/util/wait"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/metrics"
@@ -420,8 +419,9 @@ type Control struct {
 	// ports used, for limitations
 	portsUsedNum int
 
-	// last time got the Ping message
-	lastPing atomic.Value
+	heartbeatBase  time.Time
+	lastPing       atomic.Int64 // nanoseconds since heartbeatBase
+	heartbeatTimer *time.Timer  // protected by lifecycleMu
 
 	// runID never changes during the lifetime of a control. controlID is assigned
 	// once by ControlManager and distinguishes same-runID generations.
@@ -472,6 +472,7 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		proxies:       make(map[string]proxy.Proxy),
 		poolCount:     poolCount,
 		portsUsedNum:  0,
+		heartbeatBase: time.Now(),
 		runID:         sessionCtx.LoginMsg.RunID,
 		state:         controlStateCreated,
 		xl:            xlog.FromContextSafe(ctx),
@@ -480,7 +481,6 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		serverMetrics: metrics.Server,
 	}
 	ctl.ctx, ctl.cancel = context.WithCancel(ctx)
-	ctl.lastPing.Store(time.Now())
 
 	ctl.msgDispatcher = msg.NewDispatcher(sessionCtx.Conn)
 	ctl.registerMsgHandlers()
@@ -537,9 +537,23 @@ func (ctl *Control) startLocked() bool {
 		return false
 	}
 	ctl.state = controlStateRunning
+	if seconds := ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout; seconds > 0 {
+		timeout := time.Duration(min(seconds, math.MaxInt64/int64(time.Second))) * time.Second
+		ctl.heartbeatTimer = time.AfterFunc(ctl.heartbeatRemaining(timeout), func() {
+			ctl.checkHeartbeat(timeout)
+		})
+	}
 	ctl.activeWorkConnRequests++ // initial pool fill
 	go ctl.worker()
 	return true
+}
+
+func (ctl *Control) stopRunningLocked() {
+	ctl.state = controlStateClosing
+	if ctl.heartbeatTimer != nil {
+		ctl.heartbeatTimer.Stop()
+		ctl.heartbeatTimer = nil
+	}
 }
 
 func (ctl *Control) Close() error {
@@ -549,7 +563,7 @@ func (ctl *Control) Close() error {
 		ctl.state = controlStateClosing
 		ctl.finishLocked()
 	case controlStateRunning:
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
 	return ctl.interruptReadAndClose()
@@ -579,7 +593,7 @@ func (ctl *Control) markReplaced() <-chan struct{} {
 		ctl.finishLocked()
 		return barrier
 	case controlStateRunning:
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 		return ctl.doneCh
 	case controlStateClosing, controlStateClosed:
 		return ctl.doneCh
@@ -726,19 +740,34 @@ func (ctl *Control) requestWorkConns(n int) {
 	}
 }
 
-func (ctl *Control) heartbeatWorker() {
-	if ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout <= 0 {
+func (ctl *Control) recordPing() {
+	ctl.lastPing.Store(time.Since(ctl.heartbeatBase).Nanoseconds())
+}
+
+func (ctl *Control) heartbeatRemaining(timeout time.Duration) time.Duration {
+	// A concurrent Ping can be newer than the time sampled here.
+	elapsed := time.Since(ctl.heartbeatBase) - time.Duration(ctl.lastPing.Load())
+	return timeout - max(elapsed, 0)
+}
+
+func (ctl *Control) checkHeartbeat(timeout time.Duration) {
+	ctl.lifecycleMu.Lock()
+	if ctl.state != controlStateRunning {
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	if remaining := ctl.heartbeatRemaining(timeout); remaining > 0 {
+		ctl.heartbeatTimer.Reset(remaining)
+		ctl.lifecycleMu.Unlock()
 		return
 	}
 
+	// Claim the timeout under lifecycleMu, then release it before logging.
+	ctl.stopRunningLocked()
+	ctl.lifecycleMu.Unlock()
 	xl := ctl.xl
-	wait.Until(func() {
-		if time.Since(ctl.lastPing.Load().(time.Time)) > time.Duration(ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout)*time.Second {
-			xl.Warnf("heartbeat timeout")
-			_ = ctl.Close()
-			return
-		}
-	}, time.Second, ctl.doneCh)
+	xl.Warnf("heartbeat timeout")
+	_ = ctl.Close()
 }
 
 // block until Control closed
@@ -775,7 +804,6 @@ func (ctl *Control) worker() {
 	xl := ctl.xl
 	ctl.serverMetrics.NewClient()
 
-	go ctl.heartbeatWorker()
 	go ctl.msgDispatcher.Run()
 	go func() {
 		defer ctl.finishWorkConnRequest(true)
@@ -788,7 +816,7 @@ func (ctl *Control) worker() {
 		ctl.refillTimer.Stop()
 	}
 	if ctl.state == controlStateRunning {
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
 	_ = ctl.interruptReadAndClose()
@@ -886,7 +914,7 @@ func (ctl *Control) handlePing(m msg.Message) {
 		})
 		return
 	}
-	ctl.lastPing.Store(time.Now())
+	ctl.recordPing()
 	xl.Debugf("receive heartbeat")
 	_ = ctl.msgDispatcher.Send(&msg.Pong{})
 }
