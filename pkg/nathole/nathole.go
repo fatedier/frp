@@ -379,12 +379,12 @@ func waitDetectMessage(
 		xl.Debugf("get udp message local %s, from %s", conn.LocalAddr(), raddr)
 		var m msg.NatHoleSid
 		if err := DecodeMessageInto(buf[:n], key, &m); err != nil {
-			xl.Warnf("decode sid message error: %v", err)
+			xl.Debugf("decode sid message error: %v", err)
 			continue
 		}
 
 		if m.Sid != sid {
-			xl.Warnf("get sid message with wrong sid: %s, expect: %s", m.Sid, sid)
+			xl.Debugf("get sid message with wrong sid: %s, expect: %s", m.Sid, sid)
 			continue
 		}
 

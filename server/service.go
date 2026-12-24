@@ -654,7 +654,7 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			})
 		}
 	default:
-		log.Warnf("error message type for the new connection [%s]", conn.RemoteAddr().String())
+		log.Debugf("error message type for the new connection [%v]", conn.RemoteAddr())
 		conn.Close()
 	}
 }
@@ -810,47 +810,54 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			log.Warnf("listener for incoming connections from client closed")
+			// The golib mux listeners return an untyped error on service shutdown.
+			svr.lifecycleMu.Lock()
+			closed := svr.closed
+			svr.lifecycleMu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) ||
+				errors.Is(err, netpkg.ErrKCPListenerClosed) || errors.Is(err, netpkg.ErrWebsocketListenerClosed) {
+				log.Debugf("listener for incoming connections from client closed: %v", err)
+			} else {
+				log.Warnf("accept client connection error: %v", err)
+			}
 			return
 		}
-		// inject xlog object into net.Conn context
-		xl := xlog.New()
-		ctx := context.Background()
-
-		c = netpkg.NewContextConn(xlog.NewContext(ctx, xl), c)
 
 		// Start a new goroutine to handle connection.
-		go func(ctx context.Context, frpConn net.Conn) {
+		go func(frpConn net.Conn) {
+			// Keep mutable log prefixes out of the context shared by mux streams.
+			ctx := context.Background()
+			remoteAddr := frpConn.RemoteAddr()
 			if !internal {
-				log.Tracef("start check TLS connection...")
+				log.Tracef("start check TLS connection from [%v]", remoteAddr)
 				originConn := frpConn
 				forceTLS := svr.cfg.Transport.TLS.Force
 				var isTLS, custom bool
 				var err error
 				frpConn, isTLS, custom, err = netpkg.CheckAndEnableTLSServerConnWithTimeout(frpConn, svr.tlsConfig, forceTLS, connReadTimeout)
 				if err != nil {
-					log.Warnf("checkAndEnableTLSServerConnWithTimeout error: %v", err)
+					log.Debugf("checkAndEnableTLSServerConnWithTimeout error from [%v]: %v", remoteAddr, err)
 					originConn.Close()
 					return
 				}
-				log.Tracef("check TLS connection success, isTLS: %v custom: %v internal: %v", isTLS, custom, internal)
+				log.Tracef("check TLS connection from [%v] success, isTLS: %v custom: %v internal: %v", remoteAddr, isTLS, custom, internal)
 			}
 
 			if lo.FromPtr(svr.cfg.Transport.TCPMux) && !internal {
 				session, err := fmux.Server(frpConn, svr.yamuxConfig(ctx))
 				if err != nil {
-					log.Warnf("failed to create mux connection: %v", err)
+					log.Warnf("failed to create mux connection from [%v]: %v", remoteAddr, err)
 					frpConn.Close()
 					return
 				}
-				gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+				gate := newPreLoginGate(xlog.FromContextSafe(ctx), fmt.Sprint(remoteAddr), func() {
 					_ = session.Close()
 				})
 
 				for {
 					stream, err := session.AcceptStream()
 					if err != nil {
-						log.Debugf("accept new mux stream error: %v", err)
+						log.Debugf("accept new mux stream error from [%v]: %v", remoteAddr, err)
 						gate.close()
 						session.Close()
 						return
@@ -863,7 +870,7 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 			} else {
 				svr.handleConnection(ctx, frpConn, internal, nil, nil)
 			}
-		}(ctx, c)
+		}(c)
 	}
 }
 
@@ -872,7 +879,11 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 	for {
 		c, err := l.Accept(context.Background())
 		if err != nil {
-			log.Warnf("quic listener for incoming connections from client closed")
+			if errors.Is(err, quic.ErrServerClosed) {
+				log.Debugf("quic listener for incoming connections from client closed: %v", err)
+			} else {
+				log.Warnf("accept quic client connection error: %v", err)
+			}
 			return
 		}
 		// Start a new goroutine to handle connection.

@@ -28,6 +28,14 @@ import (
 	"github.com/fatedier/frp/pkg/proto/wire"
 )
 
+func TestInternalListenerAcceptAfterClose(t *testing.T) {
+	ln := NewInternalListener()
+	require.NoError(t, ln.Close())
+	conn, err := ln.Accept()
+	require.ErrorIs(t, err, stdnet.ErrClosed)
+	require.Nil(t, conn)
+}
+
 func TestEncryptionBlockCompatibility(t *testing.T) {
 	key := []byte("stream-key")
 	block, err := libcrypto.NewBlock(key)

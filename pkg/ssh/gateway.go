@@ -15,6 +15,7 @@
 package ssh
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -124,7 +125,11 @@ func (g *Gateway) handleConn(conn net.Conn) {
 		return
 	}
 	if err := ts.Run(); err != nil {
-		log.Errorf("ssh tunnel server run error: %v", err)
+		if _, ok := errors.AsType[tunnelServerError](err); ok {
+			log.Errorf("ssh tunnel server run error: %v", err)
+		} else {
+			log.Debugf("ssh tunnel server run error: %v", err)
+		}
 	}
 }
 

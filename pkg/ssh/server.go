@@ -78,6 +78,11 @@ type TunnelServer struct {
 	closeDoneChOnce    sync.Once
 }
 
+// tunnelServerError distinguishes local setup failures from client input and disconnects.
+type tunnelServerError struct{ error }
+
+func (e tunnelServerError) Unwrap() error { return e.error }
+
 func NewTunnelServer(conn net.Conn, sc *ssh.ServerConfig, peerServerListener *netpkg.InternalListener) (*TunnelServer, error) {
 	s := &TunnelServer{
 		underlyingConn:     conn,
@@ -108,7 +113,7 @@ func (s *TunnelServer) Run() error {
 			return nil
 		}
 		s.writeToClient(err.Error())
-		return fmt.Errorf("parse flags from ssh client error: %v", err)
+		return fmt.Errorf("parse flags from ssh client error: %w", err)
 	}
 	if err := clientCfg.Complete(); err != nil {
 		s.writeToClient(fmt.Sprintf("failed to complete client config: %v", err))
@@ -140,7 +145,7 @@ func (s *TunnelServer) Run() error {
 		},
 	})
 	if err != nil {
-		return err
+		return tunnelServerError{err}
 	}
 	s.vc = vc
 
@@ -277,7 +282,7 @@ func (s *TunnelServer) parseClientAndProxyConfigurer(_ *tcpipForward, extraPaylo
 	}
 	pc := v1.NewProxyConfigurerByType(v1.ProxyType(proxyType))
 	if pc == nil {
-		return nil, nil, helpMessage, fmt.Errorf("new proxy configurer error")
+		return nil, nil, helpMessage, tunnelServerError{errors.New("new proxy configurer error")}
 	}
 	config.RegisterProxyFlags(cmd, pc, config.WithSSHMode())
 
@@ -295,7 +300,7 @@ func (s *TunnelServer) parseClientAndProxyConfigurer(_ *tcpipForward, extraPaylo
 	if pc.GetBaseConfig().Name == "" {
 		id, err := util.RandIDWithLen(8)
 		if err != nil {
-			return nil, nil, helpMessage, fmt.Errorf("generate random id error: %v", err)
+			return nil, nil, helpMessage, tunnelServerError{fmt.Errorf("generate random id error: %w", err)}
 		}
 		pc.GetBaseConfig().Name = fmt.Sprintf("sshtunnel-%s-%s", proxyType, id)
 	}

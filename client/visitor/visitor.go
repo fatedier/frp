@@ -17,6 +17,7 @@ package visitor
 import (
 	"context"
 	"crypto/cipher"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -152,7 +153,11 @@ func (v *BaseVisitor) acceptLoop(l net.Listener, name string, handleConn func(ne
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			xl.Warnf("%s listener closed", name)
+			if errors.Is(err, net.ErrClosed) {
+				xl.Debugf("%s listener closed", name)
+			} else {
+				xl.Warnf("%s listener accept error: %v", name, err)
+			}
 			return
 		}
 		go handleConn(conn)

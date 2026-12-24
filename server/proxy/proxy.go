@@ -39,6 +39,7 @@ import (
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
+	"github.com/fatedier/frp/server/group"
 	"github.com/fatedier/frp/server/metrics"
 )
 
@@ -263,7 +264,11 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 						continue
 					}
 
-					xl.Warnf("listener is closed: %s", err)
+					if errors.Is(err, net.ErrClosed) || errors.Is(err, group.ErrListenerClosed) {
+						xl.Debugf("listener is closed: %v", err)
+					} else {
+						xl.Warnf("listener accept error: %v", err)
+					}
 					return
 				}
 				xl.Infof("get a user connection [%s]", c.RemoteAddr().String())

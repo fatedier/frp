@@ -15,16 +15,117 @@
 package ssh
 
 import (
+	"crypto/ed25519"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 	cryptossh "golang.org/x/crypto/ssh"
+
+	v1 "github.com/fatedier/frp/pkg/config/v1"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/virtual"
 )
+
+func testSSHSigner(t *testing.T) cryptossh.Signer {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	signer, err := cryptossh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	return signer
+}
+
+func TestTunnelServerClientErrors(t *testing.T) {
+	checkClientError := func(err error) {
+		t.Helper()
+		require.Error(t, err)
+		_, internal := errors.AsType[tunnelServerError](err)
+		require.False(t, internal, "unexpected server error: %v", err)
+	}
+
+	cfg := &cryptossh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(testSSHSigner(t))
+	for _, input := range []string{"", "GET / HTTP/1.0\r\n\r\n", "SSH-2.0-test\r\n"} {
+		conn := libio.WrapReadWriteCloser(strings.NewReader(input), io.Discard, nil)
+		s, err := NewTunnelServer(netpkg.WrapReadWriteCloserToConn(conn, nil), cfg, nil)
+		require.NoError(t, err)
+		checkClientError(s.Run())
+	}
+
+	s := &TunnelServer{}
+	for _, command := range []string{"unknown", "tcp --unknown-flag"} {
+		_, _, _, err := s.parseClientAndProxyConfigurer(nil, command)
+		checkClientError(err)
+	}
+	channels := make(chan cryptossh.NewChannel)
+	requests := make(chan *cryptossh.Request)
+	close(channels)
+	close(requests)
+	_, _, err := s.waitForwardAddrAndExtraPayload(channels, requests, time.Millisecond)
+	checkClientError(err)
+}
+
+func TestTunnelServerAuthenticationFailure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	client, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+	require.NoError(t, err)
+	defer client.Close()
+	server, err := ln.Accept()
+	require.NoError(t, err)
+	defer server.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	require.NoError(t, server.SetDeadline(deadline))
+	require.NoError(t, client.SetDeadline(deadline))
+
+	host := testSSHSigner(t)
+	cfg := &cryptossh.ServerConfig{
+		MaxAuthTries: 1,
+		PasswordCallback: func(cryptossh.ConnMetadata, []byte) (*cryptossh.Permissions, error) {
+			return nil, errors.New("authentication rejected")
+		},
+	}
+	cfg.AddHostKey(host)
+	s, err := NewTunnelServer(server, cfg, nil)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- s.Run() }()
+	_, _, _, err = cryptossh.NewClientConn(client, ln.Addr().String(), &cryptossh.ClientConfig{
+		User:            "test",
+		Auth:            []cryptossh.AuthMethod{cryptossh.Password("invalid")},
+		HostKeyCallback: cryptossh.FixedHostKey(host.PublicKey()),
+	})
+	require.Error(t, err)
+	err = <-done
+	_, authFailure := errors.AsType[*cryptossh.ServerAuthError](err)
+	require.True(t, authFailure, "expected SSH authentication failure, got %v", err)
+	_, internal := errors.AsType[tunnelServerError](err)
+	require.False(t, internal)
+}
+
+func TestTunnelServerSetupError(t *testing.T) {
+	cfg := &v1.ClientCommonConfig{}
+	cfg.Auth.Method = "unsupported"
+	_, cause := virtual.NewClient(virtual.ClientOptions{Common: cfg})
+	require.Error(t, cause)
+	setup := tunnelServerError{cause}
+	for _, err := range []error{setup, fmt.Errorf("setup: %w", setup)} {
+		got, ok := errors.AsType[tunnelServerError](err)
+		require.True(t, ok)
+		require.ErrorIs(t, got, cause)
+	}
+}
 
 func TestParseExecPayload(t *testing.T) {
 	payload := cryptossh.Marshal(&execPayload{Command: "tcp --remote_port 6000"})

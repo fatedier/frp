@@ -617,7 +617,7 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 	defer func() {
 		if err := recover(); err != nil {
 			xl.Errorf("panic error: %v", err)
-			xl.Errorf(string(debug.Stack()))
+			xl.Errorf("%s", debug.Stack())
 		}
 	}()
 

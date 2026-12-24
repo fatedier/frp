@@ -246,7 +246,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 	select {
 	case conn = <-l.accept:
 	case <-l.done:
-		return nil, fmt.Errorf("listener closed")
+		return nil, net.ErrClosed
 	}
 
 	// if rewriteHost func is exist
