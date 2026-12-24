@@ -211,7 +211,6 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 		return nil
 	}()
 	if err != nil {
-		log.Warnf("handle visitorMsg error: %v", err)
 		_ = transporter.Send(c.GenNatHoleResponse(m.TransactionID, nil, err.Error()))
 		return
 	}
@@ -227,7 +226,6 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 	case clientCfg.sidCh <- sid:
 	case <-clientCfg.closeCh:
 		err := fmt.Errorf("xtcp server for [%s] is closed", m.ProxyName)
-		log.Debugf("sid [%s] handle visitorMsg error: %v", sid, err)
 		_ = transporter.Send(c.GenNatHoleResponse(m.TransactionID, nil, err.Error()))
 		return
 	}
@@ -243,7 +241,6 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 	// Make hole-punching decisions based on the NAT information of the client and visitor.
 	vResp, cResp, err := c.analysis(session)
 	if err != nil {
-		log.Debugf("sid [%s] analysis error: %v", sid, err)
 		vResp = c.GenNatHoleResponse(session.visitorMsg.TransactionID, nil, err.Error())
 		cResp = c.GenNatHoleResponse(session.clientMsg.TransactionID, nil, err.Error())
 	}
