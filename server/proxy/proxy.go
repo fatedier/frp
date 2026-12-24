@@ -321,7 +321,7 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 		return
 	}
 
-	xl.Tracef("handler user tcp connection, use_encryption: %t, use_compression: %t",
+	xl.Tracef("handle user tcp connection, useEncryption: %t, useCompression: %t",
 		cfg.Transport.UseEncryption, cfg.Transport.UseCompression)
 	local, err := pxy.wrapWorkConn(workConn)
 	if err != nil {

@@ -70,3 +70,14 @@ func TestConcurrentLevelUpdates(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+func TestWriteLoggerDisabled(t *testing.T) {
+	p := bytes.Repeat([]byte("message\n"), 16)
+	writer := NewWriteLogger(TraceLevel, 0)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_, _ = writer.Write(p)
+	}))
+	n, err := writer.Write(p)
+	require.NoError(t, err)
+	require.Equal(t, len(p), n)
+}

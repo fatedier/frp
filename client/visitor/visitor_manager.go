@@ -124,15 +124,15 @@ func (vm *Manager) startVisitor(cfg v1.VisitorConfigurer) (err error) {
 	name := cfg.GetBaseConfig().Name
 	visitor, err := NewVisitor(vm.ctx, cfg, vm.clientCfg, vm.helper)
 	if err != nil {
-		xl.Warnf("new visitor error: %v", err)
+		xl.Warnf("[%s] new visitor error: %v", name, err)
 		return
 	}
 	err = visitor.Run()
 	if err != nil {
-		xl.Warnf("start error: %v", err)
+		xl.Warnf("[%s] start error: %v", name, err)
 	} else {
 		vm.visitors[name] = visitor
-		xl.Infof("start visitor success")
+		xl.Infof("[%s] start visitor success", name)
 	}
 	return
 }

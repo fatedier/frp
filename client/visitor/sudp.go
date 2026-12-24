@@ -176,12 +176,16 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 
 			switch m := rawMsg.(type) {
 			case *msg.Ping:
-				xl.Tracef("frpc visitor get ping message from frpc")
+				if xl.IsTraceEnabled() {
+					xl.Tracef("frpc visitor get ping message from frpc")
+				}
 				continue
 			case *msg.UDPPacket:
 				select {
 				case sv.readCh <- m:
-					xl.Tracef("frpc visitor get udp packet from workConn, len: %d", len(m.Content))
+					if xl.IsTraceEnabled() {
+						xl.Tracef("frpc visitor get udp packet from workConn, len: %d", len(m.Content))
+					}
 				case <-done:
 					return
 				}
@@ -203,7 +207,9 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 			if writeErr = payloadConn.WriteMsg(firstPacket); writeErr != nil {
 				return
 			}
-			xl.Tracef("send udp package to workConn, len: %d", len(firstPacket.Content))
+			if xl.IsTraceEnabled() {
+				xl.Tracef("send udp packet to workConn, len: %d", len(firstPacket.Content))
+			}
 		}
 
 		for {
@@ -216,7 +222,9 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 				if writeErr = payloadConn.WriteMsg(udpMsg); writeErr != nil {
 					return
 				}
-				xl.Tracef("send udp package to workConn, len: %d", len(udpMsg.Content))
+				if xl.IsTraceEnabled() {
+					xl.Tracef("send udp packet to workConn, len: %d", len(udpMsg.Content))
+				}
 			case <-done:
 				return
 			}
