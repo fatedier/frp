@@ -31,6 +31,54 @@ import (
 	"github.com/fatedier/frp/pkg/util/limit"
 )
 
+func TestNewYamuxConfig(t *testing.T) {
+	for _, tc := range []struct {
+		interval, wantTimeout time.Duration
+		wantErr               string
+	}{
+		{time.Second, time.Second, ""},
+		{5 * time.Second, 5 * time.Second, ""},
+		{10 * time.Second, 0, ""},
+		{30 * time.Second, 0, ""},
+		{0, 0, "keep-alive interval must be positive"},
+		{-time.Second, 0, ""}, // Yamux rejects zero intervals but accepts negative ones.
+	} {
+		t.Run(tc.interval.String(), func(t *testing.T) {
+			cfg := NewYamuxConfig(tc.interval, io.Discard)
+			require.Equal(t, tc.interval, cfg.KeepAliveInterval)
+			require.Equal(t, tc.wantTimeout, cfg.KeepAliveTimeout)
+			require.Equal(t, 10*time.Second, cfg.ConnectionWriteTimeout)
+			err := yamux.VerifyConfig(cfg)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestYamuxKeepAliveTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := NewYamuxConfig(time.Second, io.Discard)
+		require.Equal(t, 10*time.Second, cfg.ConnectionWriteTimeout)
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		start := time.Now()
+		session, err := yamux.Client(conn, cfg)
+		require.NoError(t, err)
+		defer session.Close()
+
+		// Discard the initial RTT probe and the first periodic Ping without replying.
+		require.NoError(t, peer.SetReadDeadline(start.Add(cfg.ConnectionWriteTimeout)))
+		_, err = io.Copy(io.Discard, peer)
+		require.NoError(t, err)
+		require.Equal(t, 2*time.Second, time.Since(start))
+		_, err = session.AcceptStream()
+		require.ErrorIs(t, err, yamux.ErrKeepAliveTimeout)
+	})
+}
+
 func TestStreamConnRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
