@@ -547,12 +547,18 @@ var _ = ginkgo.Describe("[Feature: HTTP]", func() {
 		vhostHTTPTimeout = 2
 		`
 
-		delayDuration := 0 * time.Second
+		var delayResponse atomic.Bool
 		localPort := f.AllocPort()
 		localServer := httpserver.New(
 			httpserver.WithBindPort(localPort),
 			httpserver.WithHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				time.Sleep(delayDuration)
+				if delayResponse.Load() {
+					select {
+					case <-time.After(3 * time.Second):
+					case <-req.Context().Done():
+						return
+					}
+				}
 				_, _ = w.Write([]byte(req.Host))
 			})),
 		)
@@ -576,7 +582,7 @@ var _ = ginkgo.Describe("[Feature: HTTP]", func() {
 			ExpectResp([]byte("normal.example.com")).
 			Ensure()
 
-		delayDuration = 3 * time.Second
+		delayResponse.Store(true)
 		framework.NewRequestExpect(f).Port(vhostHTTPPort).
 			RequestModify(func(r *request.Request) {
 				r.HTTP().HTTPHost("normal.example.com").HTTP().Timeout(5 * time.Second)

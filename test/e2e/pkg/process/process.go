@@ -120,25 +120,29 @@ func (p *Process) CountOutput(pattern string) int {
 // WaitForOutput polls the combined process output until the pattern is found
 // count time(s) or the timeout is reached. It also returns early if the process exits.
 func (p *Process) WaitForOutput(pattern string, count int, timeout time.Duration) error {
+	return p.WaitForOutputMatch(fmt.Sprintf("%d occurrence(s) of %q", count, pattern), timeout, func(output string) bool {
+		return strings.Count(output, pattern) >= count
+	})
+}
+
+// WaitForOutputMatch polls the combined output and checks it once more on exit or timeout.
+func (p *Process) WaitForOutputMatch(description string, timeout time.Duration, matches func(string) bool) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		output := p.Output()
-		if strings.Count(output, pattern) >= count {
+		if matches(p.Output()) {
 			return nil
 		}
 		select {
 		case <-p.Done():
-			// Process exited, check one last time.
-			output = p.Output()
-			if strings.Count(output, pattern) >= count {
+			if matches(p.Output()) {
 				return nil
 			}
-			return fmt.Errorf("process exited before %d occurrence(s) of %q found", count, pattern)
+			return fmt.Errorf("process exited before %s found", description)
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	if strings.Count(p.Output(), pattern) >= count {
+	if matches(p.Output()) {
 		return nil
 	}
-	return fmt.Errorf("timeout waiting for %d occurrence(s) of %q", count, pattern)
+	return fmt.Errorf("timeout waiting for %s", description)
 }

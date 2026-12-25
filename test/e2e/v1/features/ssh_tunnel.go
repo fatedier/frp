@@ -22,6 +22,10 @@ import (
 var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 	f := framework.NewDefaultFramework()
 
+	// Each frps runs one SSH virtual client. Its proxy name is generated
+	// unless supplied by the command, so match the client readiness suffix.
+	const tunnelReady = "] start proxy success"
+
 	ginkgo.It("tcp", func() {
 		sshPort := f.AllocPort()
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
@@ -29,7 +33,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshTunnelGateway.autoGenPrivateKeyPath = %q
 		`, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
-		f.RunProcesses(serverConf, nil)
+		serverProcess, _ := f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
 
 		localPort := f.PortByName(framework.TCPEchoServerPort)
@@ -42,7 +46,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		framework.ExpectNoError(tc.Start())
 		defer tc.Close()
 
-		time.Sleep(time.Second)
+		framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
 		framework.NewRequestExpect(f).Port(remotePort).Ensure()
 	})
 
@@ -55,7 +59,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshTunnelGateway.autoGenPrivateKeyPath = %q
 		`, vhostPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
-		f.RunProcesses(serverConf, nil)
+		serverProcess, _ := f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
 
 		localPort := f.PortByName(framework.HTTPSimpleServerPort)
@@ -67,7 +71,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		framework.ExpectNoError(tc.Start())
 		defer tc.Close()
 
-		time.Sleep(time.Second)
+		framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
 		framework.NewRequestExpect(f).Port(vhostPort).
 			RequestModify(func(r *request.Request) {
 				r.HTTP().HTTPHost("test.example.com")
@@ -84,7 +88,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshTunnelGateway.autoGenPrivateKeyPath = %q
 		`, vhostPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
-		f.RunProcesses(serverConf, nil)
+		serverProcess, _ := f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
 
 		localPort := f.AllocPort()
@@ -106,7 +110,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		)
 		f.RunServer("", localServer)
 
-		time.Sleep(time.Second)
+		framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
 		framework.NewRequestExpect(f).
 			Port(vhostPort).
 			RequestModify(func(r *request.Request) {
@@ -128,7 +132,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshTunnelGateway.autoGenPrivateKeyPath = %q
 		`, tcpmuxPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
-		f.RunProcesses(serverConf, nil)
+		serverProcess, _ := f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
 
 		localPort := f.AllocPort()
@@ -148,7 +152,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		)
 		f.RunServer("", localServer)
 
-		time.Sleep(time.Second)
+		framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
 		// Request without HTTP connect should get error
 		framework.NewRequestExpect(f).
 			Port(tcpmuxPort).
@@ -185,7 +189,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		bindPort = %d
 		`, bindPort)
 
-		f.RunProcesses(serverConf, []string{visitorConf})
+		serverProcess, _ := f.RunProcesses(serverConf, []string{visitorConf})
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
 
 		localPort := f.PortByName(framework.TCPEchoServerPort)
@@ -197,7 +201,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		framework.ExpectNoError(tc.Start())
 		defer tc.Close()
 
-		time.Sleep(time.Second)
+		framework.ExpectNoError(serverProcess.WaitForOutput("[stcp-test] start proxy success", 1, 5*time.Second))
 
 		framework.NewRequestExpect(f).
 			Port(bindPort).

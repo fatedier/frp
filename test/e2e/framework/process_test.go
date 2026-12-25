@@ -2,6 +2,7 @@ package framework
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,41 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
+
+func TestStartFrpsAndFrpcAndWait(t *testing.T) {
+	echo, err := exec.LookPath("echo")
+	if err != nil {
+		t.Skip("echo executable unavailable")
+	}
+	oldGomega, oldServer, oldClient := gomega.Default, TestContext.FRPServerPath, TestContext.FRPClientPath
+	gomega.Default = gomega.NewWithT(t)
+	TestContext.FRPServerPath, TestContext.FRPClientPath = echo, echo
+	t.Cleanup(func() {
+		gomega.Default, TestContext.FRPServerPath, TestContext.FRPClientPath = oldGomega, oldServer, oldClient
+	})
+
+	// Stand in for the control listener and use echo for the process output.
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer ln.Close()
+	f := &Framework{}
+	server := f.StartFrpsAndWait(ln.Addr().(*net.TCPAddr).Port, "-c", "server")
+	defer server.Stop()
+	require.Same(t, server, f.serverProcesses[0])
+	require.NoError(t, ln.SetDeadline(time.Now().Add(time.Second)))
+	conn, err := ln.Accept()
+	require.NoError(t, err)
+	conn.Close()
+
+	client := f.StartFrpcAndWait("udp", "[udp] start proxy success")
+	require.Same(t, client, f.clientProcesses[0])
+	client = f.StartFrpcAndWait("tcp_test", "[test.tcp_test] start proxy success")
+	require.Same(t, client, f.clientProcesses[1])
+	err = gomega.InterceptGomegaFailure(func() {
+		f.StartFrpcAndWait("tcp_test", "[other_tcp_test] start proxy success")
+	})
+	require.ErrorContains(t, err, "[tcp_test] start proxy success")
+}
 
 func TestRunClients(t *testing.T) {
 	// Echo the config path and exit without requiring frpc or a running server.
@@ -82,6 +118,13 @@ func (c stubClient) WaitForOutput(pattern string, count int, _ time.Duration) er
 	return nil
 }
 
+func (c stubClient) WaitForOutputMatch(_ string, _ time.Duration, matches func(string) bool) error {
+	if !matches(c.output) {
+		return errors.New("missing output")
+	}
+	return nil
+}
+
 func TestWaitForClientReady(t *testing.T) {
 	const proxy = `
 		[[proxies]]
@@ -103,7 +146,11 @@ func TestWaitForClientReady(t *testing.T) {
 		return waitForClientReady(path, client, 0, newRunProcessesOptions(opts...), time.Second)
 	}
 
-	client.output = "[tcp] start proxy success\n"
+	client.output = "[othertcp] start proxy success\n[info] test.tcp] start proxy success\n"
+	require.False(t, ready(WithReadyProxies(0, "tcp")))
+	client.output = "[testXtcp] start proxy success\n"
+	require.False(t, ready(WithReadyProxies(0, "test.tcp")))
+	client.output = "[test.tcp] start proxy success\n"
 	require.True(t, ready(WithReadyProxies(0, "tcp")))
 	require.False(t, ready(WithReadyProxies(0, "tcp", "udp")))
 	client.output += "[a] start visitor success\n"

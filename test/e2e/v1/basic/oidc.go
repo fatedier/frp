@@ -98,13 +98,11 @@ remotePort = %d
 		serverConfigPath := f.GenerateConfigFile(serverConf)
 		clientConfigPath := f.GenerateConfigFile(clientConf)
 
-		_, _, err := f.RunFrps("-c", serverConfigPath)
-		framework.ExpectNoError(err)
-		clientProcess, _, err := f.RunFrpc("-c", clientConfigPath)
-		framework.ExpectNoError(err)
+		f.StartFrpsAndWait(serverPort, "-c", serverConfigPath)
+		clientProcess := f.StartFrpcAndWait("tcp", "-c", clientConfigPath)
 
 		// Wait for several authenticated heartbeat cycles instead of a fixed sleep.
-		err = clientProcess.WaitForOutput("send heartbeat to server", 3, 10*time.Second)
+		err := clientProcess.WaitForOutput("send heartbeat to server", 3, 10*time.Second)
 		framework.ExpectNoError(err)
 
 		// Proxy should still work: heartbeat auth has not failed.

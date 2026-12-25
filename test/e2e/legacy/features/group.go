@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 
 	"github.com/fatedier/frp/test/e2e/framework"
 	"github.com/fatedier/frp/test/e2e/framework/consts"
@@ -112,6 +113,8 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 	})
 
 	ginkgo.Describe("Health Check", func() {
+		const barStarted = "[bar] start proxy success"
+
 		ginkgo.It("TCP", func() {
 			serverConf := consts.LegacyDefaultServerConfig
 			clientConf := consts.LegacyDefaultClientConfig
@@ -121,7 +124,10 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			f.RunServer("", fooServer)
 
 			barPort := f.AllocPort()
-			barServer := streamserver.New(streamserver.TCP, streamserver.WithBindPort(barPort), streamserver.WithRespContent([]byte("bar")))
+			newBarServer := func() *streamserver.Server {
+				return streamserver.New(streamserver.TCP, streamserver.WithBindPort(barPort), streamserver.WithRespContent([]byte("bar")))
+			}
+			barServer := newBarServer()
 			f.RunServer("", barServer)
 
 			remotePort := f.AllocPort()
@@ -145,7 +151,7 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			health_check_interval_s = 1
 			`, fooPort, remotePort, barPort, remotePort)
 
-			f.RunProcesses(serverConf, []string{clientConf})
+			server, clients := f.RunProcesses(serverConf, []string{clientConf})
 
 			// check foo and bar is ok
 			results := []string{}
@@ -158,15 +164,18 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 
 			// close bar server, check foo is ok
-			barServer.Close()
-			time.Sleep(2 * time.Second)
+			framework.ExpectNoError(barServer.Close())
+			gomega.Eventually(server.Output, 5*time.Second, 50*time.Millisecond).
+				Should(gomega.ContainSubstring("close proxy [bar] success"))
 			for range 10 {
 				framework.NewRequestExpect(f).Port(remotePort).ExpectResp([]byte("foo")).Ensure()
 			}
 
 			// resume bar server, check foo and bar is ok
-			f.RunServer("", barServer)
-			time.Sleep(2 * time.Second)
+			starts := clients[0].CountOutput(barStarted)
+			f.RunServer("", newBarServer())
+			gomega.Eventually(clients[0].CountOutput, 5*time.Second, 50*time.Millisecond).
+				WithArguments(barStarted).Should(gomega.BeNumerically(">", starts))
 			results = []string{}
 			for range 10 {
 				framework.NewRequestExpect(f).Port(remotePort).Ensure(validateFooBarResponse, func(resp *request.Response) bool {
@@ -214,7 +223,7 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			health_check_url = /healthz
 			`, fooPort, barPort)
 
-			f.RunProcesses(serverConf, []string{clientConf})
+			server, clients := f.RunProcesses(serverConf, []string{clientConf})
 
 			// send first HTTP request
 			var contents []string
@@ -244,15 +253,18 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 
 			// close bar server, check foo is ok
-			barServer.Close()
-			time.Sleep(2 * time.Second)
+			framework.ExpectNoError(barServer.Close())
+			gomega.Eventually(server.Output, 5*time.Second, 50*time.Millisecond).
+				Should(gomega.ContainSubstring("close proxy [bar] success"))
 			results = doFooBarHTTPRequest(vhostPort, "example.com")
 			framework.ExpectContainElements(results, []string{"foo"})
 			framework.ExpectNotContainElements(results, []string{"bar"})
 
 			// resume bar server, check foo and bar is ok
-			f.RunServer("", barServer)
-			time.Sleep(2 * time.Second)
+			starts := clients[0].CountOutput(barStarted)
+			f.RunServer("", newHTTPServer(barPort, "bar"))
+			gomega.Eventually(clients[0].CountOutput, 5*time.Second, 50*time.Millisecond).
+				WithArguments(barStarted).Should(gomega.BeNumerically(">", starts))
 			results = doFooBarHTTPRequest(vhostPort, "example.com")
 			framework.ExpectContainElements(results, []string{"foo", "bar"})
 		})

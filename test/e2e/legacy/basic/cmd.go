@@ -64,28 +64,24 @@ var _ = ginkgo.Describe("[Feature: Cmd]", func() {
 	ginkgo.Describe("Single proxy", func() {
 		ginkgo.It("TCP", func() {
 			serverPort := f.AllocPort()
-			_, _, err := f.RunFrps("-t", "123", "-p", strconv.Itoa(serverPort))
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-t", "123", "-p", strconv.Itoa(serverPort))
 
 			localPort := f.PortByName(framework.TCPEchoServerPort)
 			remotePort := f.AllocPort()
-			_, _, err = f.RunFrpc("tcp", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
+			f.StartFrpcAndWait("tcp_test", "tcp", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
 				"-l", strconv.Itoa(localPort), "-r", strconv.Itoa(remotePort), "-n", "tcp_test")
-			framework.ExpectNoError(err)
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 		})
 
 		ginkgo.It("UDP", func() {
 			serverPort := f.AllocPort()
-			_, _, err := f.RunFrps("-t", "123", "-p", strconv.Itoa(serverPort))
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-t", "123", "-p", strconv.Itoa(serverPort))
 
 			localPort := f.PortByName(framework.UDPEchoServerPort)
 			remotePort := f.AllocPort()
-			_, _, err = f.RunFrpc("udp", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
+			f.StartFrpcAndWait("udp_test", "udp", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
 				"-l", strconv.Itoa(localPort), "-r", strconv.Itoa(remotePort), "-n", "udp_test")
-			framework.ExpectNoError(err)
 
 			framework.NewRequestExpect(f).Protocol("udp").
 				Port(remotePort).Ensure()
@@ -94,13 +90,11 @@ var _ = ginkgo.Describe("[Feature: Cmd]", func() {
 		ginkgo.It("HTTP", func() {
 			serverPort := f.AllocPort()
 			vhostHTTPPort := f.AllocPort()
-			_, _, err := f.RunFrps("-t", "123", "-p", strconv.Itoa(serverPort), "--vhost_http_port", strconv.Itoa(vhostHTTPPort))
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-t", "123", "-p", strconv.Itoa(serverPort), "--vhost_http_port", strconv.Itoa(vhostHTTPPort))
 
-			_, _, err = f.RunFrpc("http", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
+			f.StartFrpcAndWait("udp_test", "http", "-s", "127.0.0.1", "-P", strconv.Itoa(serverPort), "-t", "123", "-u", "test",
 				"-n", "udp_test", "-l", strconv.Itoa(f.PortByName(framework.HTTPSimpleServerPort)),
 				"--custom_domain", "test.example.com")
-			framework.ExpectNoError(err)
 
 			framework.NewRequestExpect(f).Port(vhostHTTPPort).
 				RequestModify(func(r *request.Request) {

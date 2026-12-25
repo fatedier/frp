@@ -48,7 +48,7 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 			framework.TCPEchoServerPort, p2Port,
 			framework.TCPEchoServerPort, p3Port)
 
-		f.RunProcesses(serverConf, []string{clientConf})
+		_, clientProcesses := f.RunProcesses(serverConf, []string{clientConf})
 
 		framework.NewRequestExpect(f).Port(p1Port).Ensure()
 		framework.NewRequestExpect(f).Port(p2Port).Ensure()
@@ -69,9 +69,14 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 		err = client.UpdateConfig(context.Background(), newClientConf)
 		framework.ExpectNoError(err)
 
+		const p2Started = "[p2] start proxy success"
+		p2Starts := clientProcesses[0].CountOutput(p2Started)
 		err = client.Reload(context.Background(), true)
 		framework.ExpectNoError(err)
-		time.Sleep(time.Second)
+		framework.ExpectNoError(clientProcesses[0].WaitForOutput(p2Started, p2Starts+1, 5*time.Second))
+		for _, port := range []int{p2Port, p3Port} {
+			framework.ExpectNoError(framework.WaitForTCPUnreachable(fmt.Sprintf("127.0.0.1:%d", port), 50*time.Millisecond, 5*time.Second))
+		}
 
 		framework.NewRequestExpect(f).Port(p1Port).Explain("p1 port").Ensure()
 		framework.NewRequestExpect(f).Port(p2Port).Explain("original p2 port").ExpectError(true).Ensure()
@@ -116,7 +121,7 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 		remote_port = %d
 		`, adminPort, framework.TCPEchoServerPort, testPort)
 
-		f.RunProcesses(serverConf, []string{clientConf})
+		_, clientProcesses := f.RunProcesses(serverConf, []string{clientConf})
 
 		framework.NewRequestExpect(f).Port(testPort).Ensure()
 
@@ -124,7 +129,12 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 		err := client.Stop(context.Background())
 		framework.ExpectNoError(err)
 
-		time.Sleep(3 * time.Second)
+		select {
+		case <-clientProcesses[0].Done():
+		case <-time.After(5 * time.Second):
+			framework.Failf("frpc did not exit after stop")
+		}
+		framework.ExpectNoError(framework.WaitForTCPUnreachable(fmt.Sprintf("127.0.0.1:%d", testPort), 50*time.Millisecond, 5*time.Second))
 
 		// frpc stopped so the port is not listened, expect error
 		framework.NewRequestExpect(f).Port(testPort).ExpectError(true).Ensure()
