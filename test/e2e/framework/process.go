@@ -2,7 +2,6 @@ package framework
 
 import (
 	"fmt"
-	"maps"
 	"net"
 	"strconv"
 	"time"
@@ -62,12 +61,8 @@ func (f *Framework) RunProcessesWithBinaries(
 	clientTemplates []string,
 	opts ...RunProcessesOption,
 ) (*process.Process, []*process.Process) {
-	options := newRunProcessesOptions(opts...)
 	templates := append([]string{serverTemplate}, clientTemplates...)
-	outs, ports, err := f.RenderTemplates(templates)
-	ExpectNoError(err)
-
-	maps.Copy(f.usedPorts, ports)
+	outs, ports := f.renderProcessTemplates(templates)
 
 	// Start frps.
 	serverPath := f.writeConfigFile("server", outs[0])
@@ -79,8 +74,7 @@ func (f *Framework) RunProcessesWithBinaries(
 	serverProcess := process.NewWithEnvs(serverBinaryPath, []string{"-c", serverPath}, f.osEnvs)
 	f.serverConfPaths = append(f.serverConfPaths, serverPath)
 	f.serverProcesses = append(f.serverProcesses, serverProcess)
-	err = serverProcess.Start()
-	ExpectNoError(err)
+	ExpectNoError(serverProcess.Start())
 
 	if port, ok := ports[consts.PortServerName]; ok {
 		ExpectNoError(WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second))
@@ -88,22 +82,56 @@ func (f *Framework) RunProcessesWithBinaries(
 		time.Sleep(2 * time.Second)
 	}
 
-	// Start frpc(s).
+	return serverProcess, f.startClients(clientBinaryPath, outs[1:], opts...)
+}
+
+// RunClients starts additional frpc processes without starting another frps.
+// Client indices in opts are relative to this call.
+func (f *Framework) RunClients(clientTemplates []string, opts ...RunProcessesOption) []*process.Process {
+	return f.RunClientsWithBinaries(TestContext.FRPClientPath, clientTemplates, opts...)
+}
+
+// RunClientsWithBinaries starts additional frpc processes with an explicit binary path.
+func (f *Framework) RunClientsWithBinaries(
+	clientBinaryPath string,
+	clientTemplates []string,
+	opts ...RunProcessesOption,
+) []*process.Process {
+	outs, _ := f.renderProcessTemplates(clientTemplates)
+	return f.startClients(clientBinaryPath, outs, opts...)
+}
+
+func (f *Framework) renderProcessTemplates(templates []string) ([]string, map[string]int) {
+	outs, ports, err := f.RenderTemplates(templates)
+	ExpectNoError(err)
+	for name, port := range ports {
+		// RenderTemplates prefers an existing binding over a new allocation.
+		if existing, ok := f.usedPorts[name]; ok {
+			f.portAllocator.Release(port)
+			ports[name] = existing
+		} else {
+			f.usedPorts[name] = port
+		}
+	}
+	return outs, ports
+}
+
+func (f *Framework) startClients(clientBinaryPath string, configs []string, opts ...RunProcessesOption) []*process.Process {
+	options := newRunProcessesOptions(opts...)
 	firstClient := len(f.clientConfPaths)
-	clientProcesses := make([]*process.Process, 0, len(clientTemplates))
-	for i := range clientTemplates {
-		path := f.writeConfigFile("client", outs[1+i])
+	clientProcesses := make([]*process.Process, 0, len(configs))
+	for _, clientConf := range configs {
+		path := f.writeConfigFile("client", clientConf)
 
 		if TestContext.Debug {
-			flog.Debugf("[%s] %s", path, outs[1+i])
+			flog.Debugf("[%s] %s", path, clientConf)
 		}
 
 		p := process.NewWithEnvs(clientBinaryPath, []string{"-c", path}, f.osEnvs)
 		f.clientConfPaths = append(f.clientConfPaths, path)
 		f.clientProcesses = append(f.clientProcesses, p)
 		clientProcesses = append(clientProcesses, p)
-		err = p.Start()
-		ExpectNoError(err)
+		ExpectNoError(p.Start())
 	}
 
 	allConfirmed := true
@@ -120,7 +148,7 @@ func (f *Framework) RunProcessesWithBinaries(
 		time.Sleep(1500*time.Millisecond - time.Since(start))
 	}
 
-	return serverProcess, clientProcesses
+	return clientProcesses
 }
 
 func (f *Framework) RunFrps(args ...string) (*process.Process, string, error) {

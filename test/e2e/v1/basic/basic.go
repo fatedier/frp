@@ -344,6 +344,7 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 					proxyExtraConfig   string
 					visitorExtraConfig string
 					expectError        bool
+					expectedXTCPLog    string
 					deployUser2Client  bool
 				}{
 					{
@@ -373,10 +374,11 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 						`,
 					},
 					{
-						proxyName:    "with-error-sk",
-						bindPortName: port.GenName("WithErrorSK"),
-						visitorSK:    wrongSK,
-						expectError:  true,
+						proxyName:       "with-error-sk",
+						bindPortName:    port.GenName("WithErrorSK"),
+						visitorSK:       wrongSK,
+						expectError:     true,
+						expectedXTCPLog: "nathole exchange info error: natHoleRespMsg get error info: xtcp connection of [user1.with-error-sk] auth failed",
 					},
 					{
 						proxyName:          "allowed-user",
@@ -393,6 +395,7 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 						proxyExtraConfig:   `allowUsers = ["invalid"]`,
 						visitorExtraConfig: `serverUser = "user1"`,
 						expectError:        true,
+						expectedXTCPLog:    "nathole precheck error: xtcp visitor user [user1] not allowed for [user1.not-allowed-user]",
 					},
 					{
 						proxyName:          "allow-all",
@@ -419,18 +422,28 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 					}
 				}
 				// run frps and frpc
-				f.RunProcesses(serverConf, []string{clientServerConf.String(), clientVisitorConf.String(), clientUser2VisitorConf.String()})
+				_, clientProcesses := f.RunProcesses(serverConf, []string{
+					clientServerConf.String(), clientVisitorConf.String(), clientUser2VisitorConf.String(),
+				})
 
 				for _, test := range tests {
+					xtcpRejection := proxyType == "xtcp" && test.expectedXTCPLog != ""
+					requestTimeout := timeout
+					if xtcpRejection {
+						requestTimeout = 2 * time.Second
+					}
 					framework.NewRequestExpect(f).
 						RequestModify(func(r *request.Request) {
-							r.Timeout(timeout)
+							r.Timeout(requestTimeout)
 						}).
 						Protocol(protocol).
 						PortName(test.bindPortName).
 						Explain(test.proxyName).
 						ExpectError(test.expectError).
 						Ensure()
+					if xtcpRejection {
+						framework.ExpectNoError(clientProcesses[1].WaitForOutput(test.expectedXTCPLog, 1, 5*time.Second))
+					}
 				}
 			})
 		}
