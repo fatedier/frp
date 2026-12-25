@@ -21,13 +21,16 @@
     </div>
 
     <div v-loading="visitorStore.loading">
-      <div v-if="!visitorStore.storeEnabled" class="store-disabled">
+      <div
+        v-if="visitorStore.storeChecked && !visitorStore.storeEnabled"
+        class="store-disabled"
+      >
         <p>Store is not enabled. Add the following to your frpc configuration:</p>
         <pre class="config-hint">[store]
 path = "./frpc_store.json"</pre>
       </div>
 
-      <template v-else>
+      <template v-else-if="visitorStore.storeEnabled">
         <div class="filter-bar">
           <el-input v-model="searchText" placeholder="Search..." clearable class="search-input">
             <template #prefix><el-icon><Search /></el-icon></template>
@@ -70,6 +73,10 @@ path = "./frpc_store.json"</pre>
           <p class="empty-hint">Click "New Visitor" to create one.</p>
         </div>
       </template>
+      <div v-else-if="!visitorStore.loading" class="empty-state">
+        <p class="empty-text">Failed to load store visitors</p>
+        <p class="empty-hint">{{ visitorStore.error || 'Please try refreshing.' }}</p>
+      </div>
     </div>
 
     <ConfirmDialog v-model="deleteDialog.visible" title="Delete Visitor"
@@ -135,7 +142,11 @@ const getServerName = (v: VisitorDefinition): string => {
 }
 
 const fetchData = () => {
-  visitorStore.fetchStoreVisitors()
+  visitorStore.fetchStoreVisitors().catch((err: any) => {
+    ElMessage.error(
+      'Failed to load store visitors: ' + (err?.message || 'Unknown error'),
+    )
+  })
 }
 
 const handleCreate = () => {
@@ -162,7 +173,6 @@ const doDelete = async () => {
     await visitorStore.deleteVisitor(deleteDialog.name)
     ElMessage.success('Visitor deleted')
     deleteDialog.visible = false
-    fetchData()
   } catch (err: any) {
     ElMessage.error('Delete failed: ' + (err.message || 'Unknown error'))
   } finally {
