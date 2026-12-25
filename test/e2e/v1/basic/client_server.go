@@ -199,11 +199,11 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 			caCrtPath = f.WriteTempFile("ca.crt", string(artifacts.CACert))
 			serverCrtPath = f.WriteTempFile("server.crt", string(artifacts.Cert))
 			serverKeyPath = f.WriteTempFile("server.key", string(artifacts.Key))
-			generator.SetCA(artifacts.CACert, artifacts.CAKey)
-			_, err = generator.Generate("127.0.0.1")
+			generator.SetCA(artifacts.CAKey, artifacts.CACert)
+			clientArtifacts, err := generator.Generate("127.0.0.1")
 			framework.ExpectNoError(err)
-			clientCrtPath = f.WriteTempFile("client.crt", string(artifacts.Cert))
-			clientKeyPath = f.WriteTempFile("client.key", string(artifacts.Key))
+			clientCrtPath = f.WriteTempFile("client.crt", string(clientArtifacts.Cert))
+			clientKeyPath = f.WriteTempFile("client.key", string(clientArtifacts.Key))
 		})
 
 		for _, protocol := range supportProtocols {
@@ -256,11 +256,11 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 			caCrtPath = f.WriteTempFile("ca.crt", string(artifacts.CACert))
 			serverCrtPath = f.WriteTempFile("server.crt", string(artifacts.Cert))
 			serverKeyPath = f.WriteTempFile("server.key", string(artifacts.Key))
-			generator.SetCA(artifacts.CACert, artifacts.CAKey)
-			_, err = generator.Generate("example.com")
+			generator.SetCA(artifacts.CAKey, artifacts.CACert)
+			clientArtifacts, err := generator.Generate("example.com")
 			framework.ExpectNoError(err)
-			clientCrtPath = f.WriteTempFile("client.crt", string(artifacts.Cert))
-			clientKeyPath = f.WriteTempFile("client.key", string(artifacts.Key))
+			clientCrtPath = f.WriteTempFile("client.crt", string(clientArtifacts.Cert))
+			clientKeyPath = f.WriteTempFile("client.key", string(clientArtifacts.Key))
 		})
 
 		ginkgo.It("mutual authentication", func() {

@@ -131,6 +131,7 @@ func (f *Framework) AfterEach() {
 	for _, s := range f.servers {
 		s.Close()
 	}
+	f.servers = nil
 
 	// clean directory
 	os.RemoveAll(f.TempDirectory)

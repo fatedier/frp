@@ -50,6 +50,7 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 		}
 		for range 10 {
 			wait.Go(func() {
+				defer ginkgo.GinkgoRecover()
 				expectFn()
 			})
 		}

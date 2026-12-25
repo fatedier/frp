@@ -107,7 +107,7 @@ var _ = ginkgo.Describe("[Feature: Client-Plugins]", func() {
 		// connect TCP server by CONNECT method
 		framework.NewRequestExpect(f).PortName(framework.TCPEchoServerPort).RequestModify(func(r *request.Request) {
 			r.TCP().Proxy("http://abc:123@127.0.0.1:" + strconv.Itoa(remotePort))
-		})
+		}).Ensure()
 	})
 
 	ginkgo.It("socks5 proxy", func() {

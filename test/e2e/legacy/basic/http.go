@@ -365,6 +365,7 @@ var _ = ginkgo.Describe("[Feature: HTTP]", func() {
 		u := url.URL{Scheme: "ws", Host: "127.0.0.1:" + strconv.Itoa(vhostHTTPPort)}
 		c, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
 		framework.ExpectNoError(err)
+		defer c.Close()
 
 		err = c.WriteMessage(websocket.TextMessage, []byte(consts.TestString))
 		framework.ExpectNoError(err)

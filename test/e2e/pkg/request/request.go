@@ -3,6 +3,7 @@ package request
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -149,7 +150,13 @@ func (r *Request) Do() (*Response, error) {
 			r.host, r.headers, r.proxyURL, r.body, r.tlsConfig)
 	}
 
-	// for protocol tcp and udp
+	// Share one timeout across dialing, proxy negotiation and request I/O.
+	ctx := context.Background()
+	if r.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.timeout)
+		defer cancel()
+	}
 	if len(r.proxyURL) > 0 {
 		if r.protocol != "tcp" {
 			return nil, fmt.Errorf("only tcp protocol is allowed for proxy")
@@ -158,17 +165,15 @@ func (r *Request) Do() (*Response, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse ProxyURL error: %v", err)
 		}
-		conn, err = libnet.Dial(addr, libnet.WithProxy(proxyType, proxyAddress), libnet.WithProxyAuth(auth))
+		conn, err = libnet.DialContext(ctx, addr, libnet.WithProxy(proxyType, proxyAddress), libnet.WithProxyAuth(auth))
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		dialer := &net.Dialer{}
+		var dialer net.Dialer
 		switch r.protocol {
-		case "tcp":
-			conn, err = dialer.Dial("tcp", addr)
-		case "udp":
-			conn, err = dialer.Dial("udp", addr)
+		case "tcp", "udp":
+			conn, err = dialer.DialContext(ctx, r.protocol, addr)
 		default:
 			return nil, fmt.Errorf("invalid protocol")
 		}
@@ -178,8 +183,10 @@ func (r *Request) Do() (*Response, error) {
 	}
 
 	defer conn.Close()
-	if r.timeout > 0 {
-		_ = conn.SetDeadline(time.Now().Add(r.timeout))
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
 	}
 	buf, err := r.sendRequestByConn(conn, r.body)
 	if err != nil {
@@ -230,7 +237,8 @@ func (r *Request) sendHTTPRequest(method, urlstr string, host string, headers ma
 			return url.Parse(proxy)
 		}
 	}
-	client := http.Client{Transport: tr}
+	defer tr.CloseIdleConnections()
+	client := http.Client{Transport: tr, Timeout: r.timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -249,7 +257,7 @@ func (r *Request) sendHTTPRequest(method, urlstr string, host string, headers ma
 func (r *Request) sendRequestByConn(c net.Conn, content []byte) ([]byte, error) {
 	_, err := rpc.WriteBytes(c, content)
 	if err != nil {
-		return nil, fmt.Errorf("write error: %v", err)
+		return nil, fmt.Errorf("write error: %w", err)
 	}
 
 	var reader io.Reader = c
@@ -259,7 +267,7 @@ func (r *Request) sendRequestByConn(c net.Conn, content []byte) ([]byte, error) 
 
 	buf, err := rpc.ReadBytes(reader)
 	if err != nil {
-		return nil, fmt.Errorf("read error: %v", err)
+		return nil, fmt.Errorf("read error: %w", err)
 	}
 	return buf, nil
 }

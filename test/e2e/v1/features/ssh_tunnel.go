@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -25,7 +26,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshPort := f.AllocPort()
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
 		sshTunnelGateway.bindPort = %d
-		`, sshPort)
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
 		f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
@@ -50,7 +52,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
 		vhostHTTPPort = %d
 		sshTunnelGateway.bindPort = %d
-		`, vhostPort, sshPort)
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, vhostPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
 		f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
@@ -78,7 +81,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
 		vhostHTTPSPort = %d
 		sshTunnelGateway.bindPort = %d
-		`, vhostPort, sshPort)
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, vhostPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
 		f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
@@ -121,7 +125,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
 		tcpmuxHTTPConnectPort = %d
 		sshTunnelGateway.bindPort = %d
-		`, tcpmuxPort, sshPort)
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, tcpmuxPort, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
 		f.RunProcesses(serverConf, nil)
 		framework.ExpectNoError(framework.WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), 5*time.Second))
@@ -167,7 +172,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
 		sshPort := f.AllocPort()
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
 		sshTunnelGateway.bindPort = %d
-		`, sshPort)
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, sshPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
 
 		bindPort := f.AllocPort()
 		visitorConf := consts.DefaultClientConfig + fmt.Sprintf(`
