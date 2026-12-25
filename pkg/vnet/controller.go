@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/fatedier/golib/pool"
@@ -38,6 +39,9 @@ const (
 
 type Controller struct {
 	addr string
+
+	stopOnce sync.Once
+	stopErr  error
 
 	tun          io.ReadWriteCloser
 	clientRouter *clientRouter // Route based on destination IP (client mode)
@@ -73,79 +77,51 @@ func (c *Controller) Run() error {
 			return err
 		}
 
-		c.handlePacket(buf[:n])
-		pool.PutBuf(buf)
+		if !c.handlePacket(buf[:n]) {
+			pool.PutBuf(buf)
+		}
 	}
 }
 
-// handlePacket processes a single packet. The caller is responsible for managing the buffer.
-func (c *Controller) handlePacket(buf []byte) {
+// handlePacket returns true if a peer took ownership of buf.
+func (c *Controller) handlePacket(buf []byte) bool {
 	trace := log.IsLevelEnabled(log.TraceLevel)
 	if trace {
 		log.Tracef("vnet read from tun [%d]: %s", len(buf), base64.StdEncoding.EncodeToString(buf))
 	}
 
-	var src, dst net.IP
-	switch {
-	case waterutil.IsIPv4(buf):
-		header, err := ipv4.ParseHeader(buf)
-		if err != nil {
-			log.Warnf("parse ipv4 header error: %v", err)
-			return
-		}
-		src = header.Src
-		dst = header.Dst
-		if trace {
-			log.Tracef("%s >> %s %d/%-4d %-4x %d",
-				header.Src, header.Dst,
-				header.Len, header.TotalLen, header.ID, header.Flags)
-		}
-	case waterutil.IsIPv6(buf):
-		header, err := ipv6.ParseHeader(buf)
-		if err != nil {
-			log.Warnf("parse ipv6 header error: %v", err)
-			return
-		}
-		src = header.Src
-		dst = header.Dst
-		if trace {
-			log.Tracef("%s >> %s %d %d",
-				header.Src, header.Dst,
-				header.PayloadLen, header.TrafficClass)
-		}
-	default:
-		if trace {
-			log.Tracef("unknown packet, discarded(%d)", len(buf))
-		}
-		return
+	src, dst, ok := extractIPAddrs(buf)
+	if trace || !ok {
+		logIPHeader(xlog.New(), buf, trace)
 	}
-
-	targetConn, err := c.clientRouter.findConn(dst)
-	if err == nil {
-		if err := WriteMessage(targetConn, buf); err != nil {
-			log.Warnf("write to client target conn error: %v", err)
-		}
-		return
+	if !ok {
+		return false
 	}
-
-	targetConn, err = c.serverRouter.findConnBySrc(dst)
-	if err == nil {
-		if err := WriteMessage(targetConn, buf); err != nil {
-			log.Warnf("write to server target conn error: %v", err)
-		}
-		return
+	if sender, found := c.clientRouter.findConn(dst); found {
+		return sender.enqueue(buf)
 	}
-
+	if sender, found := c.serverRouter.findConnBySrc(dst); found {
+		return sender.enqueue(buf)
+	}
 	if trace {
 		log.Tracef("no route found for packet from %s to %s", src, dst)
 	}
+	return false
 }
 
 func (c *Controller) Stop() error {
-	if c.tun == nil {
-		return nil
-	}
-	return c.tun.Close()
+	c.stopOnce.Do(func() {
+		if c.tun != nil {
+			c.stopErr = c.tun.Close()
+		}
+		if c.clientRouter != nil {
+			c.clientRouter.stop()
+		}
+		if c.serverRouter != nil {
+			c.serverRouter.stop()
+		}
+	})
+	return c.stopErr
 }
 
 // Match the length checks in x/net's ipv4.Header.Parse and ipv6.ParseHeader.
@@ -161,111 +137,94 @@ func validIPHeaderLength(data []byte) bool {
 	return waterutil.IsIPv6(data) && len(data) >= ipv6.HeaderLen
 }
 
-// Client connection read loop
-func (c *Controller) readLoopClient(ctx context.Context, conn io.ReadWriteCloser) {
-	xl := xlog.FromContextSafe(ctx)
-	defer func() {
-		// Remove the route when read loop ends (connection closed)
-		c.clientRouter.removeConnRoute(conn)
-		conn.Close()
-	}()
+func extractIPAddrs(data []byte) (src, dst netip.Addr, ok bool) {
+	if !validIPHeaderLength(data) {
+		return src, dst, false
+	}
+	if waterutil.IsIPv4(data) {
+		return netip.AddrFrom4([4]byte(data[12:16])), netip.AddrFrom4([4]byte(data[16:20])), true
+	}
+	return netip.AddrFrom16([16]byte(data[8:24])), netip.AddrFrom16([16]byte(data[24:40])), true
+}
 
-	for {
-		data, err := ReadMessage(conn)
+// Only parse full headers for trace output and parser-specific warnings.
+func logIPHeader(xl *xlog.Logger, data []byte, trace bool) {
+	switch {
+	case len(data) == 0:
+		return
+	case waterutil.IsIPv4(data):
+		header, err := ipv4.ParseHeader(data)
 		if err != nil {
-			xl.Warnf("client read error: %v", err)
-			return
-		}
-
-		if len(data) == 0 {
-			continue
-		}
-
-		trace := xl.IsTraceEnabled()
-		switch {
-		case !trace && validIPHeaderLength(data):
-			// Only trace logging needs the parsed header.
-		case waterutil.IsIPv4(data):
-			header, err := ipv4.ParseHeader(data)
-			if err != nil {
-				xl.Warnf("parse ipv4 header error: %v", err)
-				continue
-			}
+			xl.Warnf("parse ipv4 header error: %v", err)
+		} else if trace {
 			xl.Tracef("%s >> %s %d/%-4d %-4x %d",
 				header.Src, header.Dst,
 				header.Len, header.TotalLen, header.ID, header.Flags)
-		case waterutil.IsIPv6(data):
-			header, err := ipv6.ParseHeader(data)
-			if err != nil {
-				xl.Warnf("parse ipv6 header error: %v", err)
-				continue
-			}
+		}
+	case waterutil.IsIPv6(data):
+		header, err := ipv6.ParseHeader(data)
+		if err != nil {
+			xl.Warnf("parse ipv6 header error: %v", err)
+		} else if trace {
 			xl.Tracef("%s >> %s %d %d",
 				header.Src, header.Dst,
 				header.PayloadLen, header.TrafficClass)
-		default:
-			xl.Tracef("unknown packet, discarded(%d)", len(data))
-			continue
 		}
-
-		if trace {
-			xl.Tracef("vnet write to tun (client) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
-		}
-		_, err = c.tun.Write(data)
-		if err != nil {
-			xl.Warnf("client write tun error: %v", err)
-		}
+	case trace:
+		xl.Tracef("unknown packet, discarded(%d)", len(data))
 	}
 }
 
-// Server connection read loop
-func (c *Controller) readLoopServer(ctx context.Context, conn io.ReadWriteCloser, onClose func()) {
-	xl := xlog.FromContextSafe(ctx)
-	defer func() {
-		// Clean up all IP mappings associated with this connection when it closes
-		c.serverRouter.cleanupConnIPs(conn)
-		// Call the provided callback upon closure
-		if onClose != nil {
-			onClose()
-		}
-		conn.Close()
-	}()
+func (c *Controller) readLoopClient(ctx context.Context, conn io.ReadWriteCloser) {
+	defer c.clientRouter.removeConnRoute(conn)
+	c.readLoop(ctx, conn, nil)
+}
 
+func (c *Controller) readLoopServer(ctx context.Context, conn io.ReadWriteCloser, onClose func()) {
+	if onClose != nil {
+		defer onClose()
+	}
+	sender := c.serverRouter.addConn(conn)
+	if sender == nil {
+		return
+	}
+	defer c.serverRouter.cleanupConnIPs(sender)
+	c.readLoop(ctx, conn, sender)
+}
+
+func (c *Controller) readLoop(ctx context.Context, conn io.Reader, server *peerSender) {
+	xl := xlog.FromContextSafe(ctx)
+	side := "client"
+	if server != nil {
+		side = "server"
+	}
+
+	var header [4]byte
+	buf := make([]byte, maxPacketSize)
 	for {
-		data, err := ReadMessage(conn)
+		data, err := readMessage(conn, &header, buf)
 		if err != nil {
-			xl.Warnf("server read error: %v", err)
+			xl.Warnf("%s read error: %v", side, err)
 			return
 		}
 
-		if len(data) == 0 {
+		trace := xl.IsTraceEnabled()
+		src, _, ok := extractIPAddrs(data)
+		if trace || !ok {
+			logIPHeader(xl, data, trace)
+		}
+		if !ok {
 			continue
 		}
-
-		// Register source IP to connection mapping
-		if waterutil.IsIPv4(data) || waterutil.IsIPv6(data) {
-			var src net.IP
-			if waterutil.IsIPv4(data) {
-				header, err := ipv4.ParseHeader(data)
-				if err == nil {
-					src = header.Src
-					c.serverRouter.registerSrcIP(src, conn)
-				}
-			} else {
-				header, err := ipv6.ParseHeader(data)
-				if err == nil {
-					src = header.Src
-					c.serverRouter.registerSrcIP(src, conn)
-				}
-			}
+		if server != nil {
+			c.serverRouter.registerSrcIP(src, server)
 		}
 
-		if xl.IsTraceEnabled() {
-			xl.Tracef("vnet write to tun (server) [%d]: %s", len(data), base64.StdEncoding.EncodeToString(data))
+		if trace {
+			xl.Tracef("vnet write to tun (%s) [%d]: %s", side, len(data), base64.StdEncoding.EncodeToString(data))
 		}
-		_, err = c.tun.Write(data)
-		if err != nil {
-			xl.Warnf("server write tun error: %v", err)
+		if _, err := c.tun.Write(data); err != nil {
+			xl.Warnf("%s write tun error: %v", side, err)
 		}
 	}
 }
@@ -273,8 +232,9 @@ func (c *Controller) readLoopServer(ctx context.Context, conn io.ReadWriteCloser
 // RegisterClientRoute registers a client route (based on destination IP CIDR)
 // and starts the read loop
 func (c *Controller) RegisterClientRoute(ctx context.Context, name string, routes []net.IPNet, conn io.ReadWriteCloser) {
-	c.clientRouter.addRoute(name, routes, conn)
-	go c.readLoopClient(ctx, conn)
+	if c.clientRouter.addRoute(name, routes, conn) {
+		go c.readLoopClient(ctx, conn)
+	}
 }
 
 // UnregisterClientRoute removes a client route only when it is still owned by conn.
@@ -299,125 +259,4 @@ func ParseRoutes(routeStrings []string) ([]net.IPNet, error) {
 		routes = append(routes, *ipNet)
 	}
 	return routes, nil
-}
-
-// Client router (based on destination IP routing)
-type clientRouter struct {
-	routes map[string]*routeElement
-	mu     sync.RWMutex
-}
-
-func newClientRouter() *clientRouter {
-	return &clientRouter{
-		routes: make(map[string]*routeElement),
-	}
-}
-
-func (r *clientRouter) addRoute(name string, routes []net.IPNet, conn io.ReadWriteCloser) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.routes[name] = &routeElement{
-		routes: routes,
-		conn:   conn,
-	}
-}
-
-func (r *clientRouter) findConn(dst net.IP) (io.Writer, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, re := range r.routes {
-		for _, route := range re.routes {
-			if route.Contains(dst) {
-				return re.conn, nil
-			}
-		}
-	}
-	return nil, fmt.Errorf("no route found for destination %s", dst)
-}
-
-func (r *clientRouter) delRoute(name string, conn io.Writer) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	re, ok := r.routes[name]
-	if !ok || re.conn != conn {
-		return false
-	}
-	delete(r.routes, name)
-	return true
-}
-
-func (r *clientRouter) removeConnRoute(conn io.Writer) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for name, re := range r.routes {
-		if re.conn == conn {
-			delete(r.routes, name)
-			return
-		}
-	}
-}
-
-// Server router (based solely on source IP routing)
-type serverRouter struct {
-	srcIPConns map[string]io.Writer // Source IP string to connection mapping
-	mu         sync.RWMutex
-}
-
-func newServerRouter() *serverRouter {
-	return &serverRouter{
-		srcIPConns: make(map[string]io.Writer),
-	}
-}
-
-func (r *serverRouter) findConnBySrc(src net.IP) (io.Writer, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	conn, exists := r.srcIPConns[src.String()]
-	if !exists {
-		return nil, fmt.Errorf("no route found for source %s", src)
-	}
-	return conn, nil
-}
-
-func (r *serverRouter) registerSrcIP(src net.IP, conn io.Writer) {
-	key := src.String()
-
-	r.mu.RLock()
-	existingConn, ok := r.srcIPConns[key]
-	r.mu.RUnlock()
-
-	// If the entry exists and the connection is the same, no need to do anything.
-	if ok && existingConn == conn {
-		return
-	}
-
-	// Acquire write lock to update the map.
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	// Double-check after acquiring the write lock to handle potential race conditions.
-	existingConn, ok = r.srcIPConns[key]
-	if ok && existingConn == conn {
-		return
-	}
-
-	r.srcIPConns[key] = conn
-}
-
-// cleanupConnIPs removes all IP mappings associated with the specified connection
-func (r *serverRouter) cleanupConnIPs(conn io.Writer) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	// Find and delete all IP mappings pointing to this connection
-	for ip, mappedConn := range r.srcIPConns {
-		if mappedConn == conn {
-			delete(r.srcIPConns, ip)
-		}
-	}
-}
-
-type routeElement struct {
-	routes []net.IPNet
-	conn   io.ReadWriteCloser
 }
