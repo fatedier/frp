@@ -137,5 +137,8 @@ func (p *Process) WaitForOutput(pattern string, count int, timeout time.Duration
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+	if strings.Count(p.Output(), pattern) >= count {
+		return nil
+	}
 	return fmt.Errorf("timeout waiting for %d occurrence(s) of %q", count, pattern)
 }

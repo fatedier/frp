@@ -40,6 +40,12 @@ func runClientServerTest(f *framework.Framework, configures *generalTestConfigur
 	if configures.clientPrefix != "" {
 		clientConf = configures.clientPrefix
 	}
+	var opts []framework.RunProcessesOption
+	// All negative cases in this helper fail during login.
+	if configures.expectError {
+		clientConf = strings.Replace(clientConf, "login_fail_exit = false", "login_fail_exit = true", 1)
+		opts = append(opts, framework.WithExpectClientExit(0))
+	}
 
 	serverConf += fmt.Sprintf(`
 				%s
@@ -76,7 +82,7 @@ func runClientServerTest(f *framework.Framework, configures *generalTestConfigur
 		clientConfs = append(clientConfs, client2Conf)
 	}
 
-	f.RunProcesses(serverConf, clientConfs)
+	f.RunProcesses(serverConf, clientConfs, opts...)
 
 	if configures.testDelay > 0 {
 		time.Sleep(configures.testDelay)

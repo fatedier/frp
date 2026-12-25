@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -171,7 +172,7 @@ remotePort = {{ .%s }}
 			framework.ExpectNoError(err)
 
 			serverConf := consts.DefaultServerConfig
-			clientConf := consts.DefaultClientConfig
+			clientConf := strings.Replace(consts.DefaultClientConfig, "loginFailExit = false", "loginFailExit = true", 1)
 
 			portName := port.GenName("TCP")
 
@@ -193,7 +194,7 @@ localPort = {{ .%s }}
 remotePort = {{ .%s }}
 `, clientTokenFile, framework.TCPEchoServerPort, portName)
 
-			f.RunProcesses(serverConf, []string{clientConf})
+			f.RunProcesses(serverConf, []string{clientConf}, framework.WithExpectClientExit(0))
 
 			// This should fail due to token mismatch - the client should not be able to connect
 			// We expect the request to fail because the proxy tunnel is not established
