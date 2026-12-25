@@ -17,10 +17,13 @@ package ssh
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -73,22 +76,14 @@ func NewGateway(
 	sshConfig.AddHostKey(privateKey)
 
 	sshConfig.NoClientAuth = cfg.AuthorizedKeysFile == ""
-	sshConfig.PublicKeyCallback = func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-		authorizedKeysMap, err := loadAuthorizedKeysFromFile(cfg.AuthorizedKeysFile)
-		if err != nil {
-			log.Errorf("load authorized keys file error: %v", err)
-			return nil, fmt.Errorf("internal error")
+	if cfg.AuthorizedKeysFile != "" {
+		cache := &authorizedKeysCache{
+			path: cfg.AuthorizedKeysFile,
+			now:  time.Now,
+			open: os.Open,
+			read: io.ReadAll,
 		}
-
-		user, ok := authorizedKeysMap[string(key.Marshal())]
-		if !ok {
-			return nil, fmt.Errorf("unknown public key for remoteAddr %q", conn.RemoteAddr())
-		}
-		return &ssh.Permissions{
-			Extensions: map[string]string{
-				"user": user,
-			},
-		}, nil
+		sshConfig.PublicKeyCallback = cache.publicKeyCallback
 	}
 
 	ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(cfg.BindPort)))
@@ -133,20 +128,84 @@ func (g *Gateway) handleConn(conn net.Conn) {
 	}
 }
 
-func loadAuthorizedKeysFromFile(path string) (map[string]string, error) {
-	authorizedKeysMap := make(map[string]string) // value is username
-	authorizedKeysBytes, err := os.ReadFile(path)
+// Filesystems with coarse timestamps can hide same-size writes within this window.
+const authorizedKeysStabilityWindow = 2 * time.Second
+
+type authorizedKeysCache struct {
+	path string
+	now  func() time.Time
+	open func(string) (*os.File, error)
+	read func(io.Reader) ([]byte, error)
+
+	mu   sync.Mutex
+	info os.FileInfo
+	keys map[string]string // Immutable once published to callers.
+}
+
+func (c *authorizedKeysCache) publicKeyCallback(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	keys, err := c.load()
+	if err != nil {
+		log.Errorf("load authorized keys file error: %v", err)
+		return nil, fmt.Errorf("internal error")
+	}
+
+	user, ok := keys[string(key.Marshal())]
+	if !ok {
+		return nil, fmt.Errorf("unknown public key for remoteAddr %q", conn.RemoteAddr())
+	}
+	return &ssh.Permissions{
+		Extensions: map[string]string{"user": user},
+	}, nil
+}
+
+func (c *authorizedKeysCache) load() (map[string]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	// Recheck read access even on cache hits. Permissions can change independently of mtime.
+	f, err := c.open(c.path)
+	if err != nil {
+		c.info, c.keys = nil, nil
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	stable := err == nil && now.Sub(info.ModTime()) >= authorizedKeysStabilityWindow
+	if stable && c.info != nil && os.SameFile(c.info, info) && c.info.Mode() == info.Mode() &&
+		c.info.ModTime().Equal(info.ModTime()) && c.info.Size() == info.Size() {
+		return c.keys, nil
+	}
+
+	c.info, c.keys = nil, nil
 	if err != nil {
 		return nil, err
 	}
-	for len(authorizedKeysBytes) > 0 {
-		pubKey, comment, _, rest, err := ssh.ParseAuthorizedKey(authorizedKeysBytes)
+	data, err := c.read(f)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := parseAuthorizedKeys(data)
+	if err != nil {
+		return nil, err
+	}
+	if stable {
+		c.info, c.keys = info, keys
+	}
+	return keys, nil
+}
+
+func parseAuthorizedKeys(data []byte) (map[string]string, error) {
+	keys := make(map[string]string)
+	for len(data) > 0 {
+		pubKey, comment, _, rest, err := ssh.ParseAuthorizedKey(data)
 		if err != nil {
 			return nil, err
 		}
 
-		authorizedKeysMap[string(pubKey.Marshal())] = strings.TrimSpace(comment)
-		authorizedKeysBytes = rest
+		keys[string(pubKey.Marshal())] = strings.TrimSpace(comment)
+		data = rest
 	}
-	return authorizedKeysMap, nil
+	return keys, nil
 }
