@@ -32,6 +32,10 @@ func NewYamuxConfig(keepAliveInterval time.Duration, logOutput io.Writer) *fmux.
 	cfg.InitialStreamWindowSize = 512 * 1024
 	cfg.MaxStreamWindowSize = 6 * 1024 * 1024
 	cfg.KeepAliveInterval = keepAliveInterval
+	// Bound probes by the interval without shortening transport write deadlines.
+	if keepAliveInterval > 0 && keepAliveInterval < cfg.ConnectionWriteTimeout {
+		cfg.KeepAliveTimeout = keepAliveInterval
+	}
 	cfg.LogOutput = logOutput
 	return cfg
 }
