@@ -28,34 +28,53 @@ func TestRegisterServerConfigFlagsDashboardTLSMode(t *testing.T) {
 		cfg := &v1.ServerConfig{}
 		cmd := &cobra.Command{}
 		RegisterServerConfigFlags(cmd, cfg)
+		cmd.SetGlobalNormalizationFunc(WordSepNormalizeFunc)
 		return cmd, cfg
 	}
 
-	t.Run("enabled with value", func(t *testing.T) {
-		cmd, cfg := buildCmd()
-		cmd.SetArgs([]string{
-			"--dashboard_tls_mode=true",
-			"--dashboard_tls_cert_file=/tmp/cert.pem",
-			"--dashboard_tls_key_file=/tmp/key.pem",
+	const (
+		mode = "--dashboard_tls_mode"
+		cert = "--dashboard_tls_cert_file=/tmp/cert.pem"
+		key  = "--dashboard_tls_key_file=/tmp/key.pem"
+	)
+	withFiles := &v1.TLSConfig{CertFile: "/tmp/cert.pem", KeyFile: "/tmp/key.pem"}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantTLS *v1.TLSConfig
+	}{
+		{"not set", nil, nil},
+		{"enabled with value", []string{mode + "=true", cert, key}, withFiles},
+		{"bare", []string{mode}, &v1.TLSConfig{}},
+		{"bare before cert and key", []string{mode, cert, key}, withFiles},
+		{"disabled before cert and key", []string{mode + "=false", cert, key}, nil},
+		{"enabled then disabled", []string{mode + "=true", mode + "=false"}, nil},
+		{"bare then disabled", []string{mode, mode + "=false"}, nil},
+		{"disabled then enabled", []string{mode + "=false", cert, key, mode}, withFiles},
+		{"re-enabled", []string{mode, cert, mode + "=false", key, mode}, withFiles},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, cfg := buildCmd()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			require.Equal(t, tc.wantTLS, cfg.WebServer.TLS)
 		})
-		require.NoError(t, cmd.Execute())
+	}
+
+	t.Run("bare before positional argument", func(t *testing.T) {
+		cmd, cfg := buildCmd()
+		require.NoError(t, cmd.ParseFlags([]string{mode, "false"}))
 		require.NotNil(t, cfg.WebServer.TLS)
-		require.Equal(t, "/tmp/cert.pem", cfg.WebServer.TLS.CertFile)
-		require.Equal(t, "/tmp/key.pem", cfg.WebServer.TLS.KeyFile)
+		require.Equal(t, []string{"false"}, cmd.Flags().Args())
 	})
 
-	t.Run("disabled", func(t *testing.T) {
-		cmd, cfg := buildCmd()
-		cmd.SetArgs([]string{"--dashboard_tls_mode=false"})
-		require.NoError(t, cmd.Execute())
-		require.Nil(t, cfg.WebServer.TLS)
-	})
-
-	t.Run("not set", func(t *testing.T) {
-		cmd, cfg := buildCmd()
-		cmd.SetArgs(nil)
-		require.NoError(t, cmd.Execute())
-		require.Nil(t, cfg.WebServer.TLS)
+	t.Run("boolean defaults and help", func(t *testing.T) {
+		cmd, _ := buildCmd()
+		flags := cmd.PersistentFlags()
+		flag := flags.Lookup("dashboard_tls_mode")
+		require.NotNil(t, flag)
+		require.Equal(t, "false", flag.DefValue)
+		require.Equal(t, "true", flag.NoOptDefVal)
+		require.Regexp(t, `(?m)^\s*--dashboard-tls-mode\s+if enable dashboard tls mode$`, flags.FlagUsages())
 	})
 }
 
@@ -66,11 +85,27 @@ func TestBoolFuncFlagSet(t *testing.T) {
 		FalseFunc: func() { called = "false" },
 	}
 
+	require.Equal(t, "bool", f.Type())
+	require.Equal(t, "false", f.String())
+
 	require.NoError(t, f.Set("true"))
 	require.Equal(t, "true", called)
+	require.Equal(t, "true", f.String())
+
+	called = ""
+	require.Error(t, f.Set("not-a-bool"))
+	require.Empty(t, called)
+	require.Equal(t, "true", f.String())
 
 	require.NoError(t, f.Set("false"))
 	require.Equal(t, "false", called)
+	require.Equal(t, "false", f.String())
+}
 
-	require.Error(t, f.Set("not-a-bool"))
+func TestBoolFuncFlagNilCallbacks(t *testing.T) {
+	f := &BoolFuncFlag{}
+	require.NoError(t, f.Set("1"))
+	require.Equal(t, "true", f.String())
+	require.NoError(t, f.Set("0"))
+	require.Equal(t, "false", f.String())
 }
