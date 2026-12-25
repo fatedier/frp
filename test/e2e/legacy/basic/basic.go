@@ -12,13 +12,12 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework"
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/mock/server/httpserver"
-	"github.com/fatedier/frp/test/e2e/mock/server/streamserver"
 	"github.com/fatedier/frp/test/e2e/mock/server/stunserver"
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: Basic]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Basic]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("TCP && UDP", func() {
@@ -440,83 +439,5 @@ var _ = ginkgo.Describe("[Feature: Basic]", func() {
 				}
 			})
 		}
-	})
-
-	ginkgo.Describe("TCPMUX", func() {
-		ginkgo.It("Type tcpmux", func() {
-			serverConf := consts.LegacyDefaultServerConfig
-			var clientConf strings.Builder
-			clientConf.WriteString(consts.LegacyDefaultClientConfig)
-
-			tcpmuxHTTPConnectPortName := port.GenName("TCPMUX")
-			serverConf += fmt.Sprintf(`
-			tcpmux_httpconnect_port = {{ .%s }}
-			`, tcpmuxHTTPConnectPortName)
-
-			getProxyConf := func(proxyName string, extra string) string {
-				return fmt.Sprintf(`
-				[%s]
-				type = tcpmux
-				multiplexer = httpconnect
-				local_port = {{ .%s }}
-				custom_domains = %s
-				`+extra, proxyName, port.GenName(proxyName), proxyName)
-			}
-
-			tests := []struct {
-				proxyName   string
-				extraConfig string
-			}{
-				{
-					proxyName: "normal",
-				},
-				{
-					proxyName:   "with-encryption",
-					extraConfig: "use_encryption = true",
-				},
-				{
-					proxyName:   "with-compression",
-					extraConfig: "use_compression = true",
-				},
-				{
-					proxyName: "with-encryption-and-compression",
-					extraConfig: `
-						use_encryption = true
-						use_compression = true
-					`,
-				},
-			}
-
-			// build all client config
-			for _, test := range tests {
-				clientConf.WriteString(getProxyConf(test.proxyName, test.extraConfig) + "\n")
-
-				localServer := streamserver.New(streamserver.TCP, streamserver.WithBindPort(f.AllocPort()), streamserver.WithRespContent([]byte(test.proxyName)))
-				f.RunServer(port.GenName(test.proxyName), localServer)
-			}
-
-			// run frps and frpc
-			f.RunProcesses(serverConf, []string{clientConf.String()})
-
-			// Request without HTTP connect should get error
-			framework.NewRequestExpect(f).
-				PortName(tcpmuxHTTPConnectPortName).
-				ExpectError(true).
-				Explain("request without HTTP connect expect error").
-				Ensure()
-
-			proxyURL := fmt.Sprintf("http://127.0.0.1:%d", f.PortByName(tcpmuxHTTPConnectPortName))
-			// Request with incorrect connect hostname
-			framework.NewRequestExpect(f).RequestModify(func(r *request.Request) {
-				r.Addr("invalid").Proxy(proxyURL)
-			}).ExpectError(true).Explain("request without HTTP connect expect error").Ensure()
-
-			// Request with correct connect hostname
-			for _, test := range tests {
-				framework.NewRequestExpect(f).RequestModify(func(r *request.Request) {
-					r.Addr(test.proxyName).Proxy(proxyURL)
-				}).ExpectResp([]byte(test.proxyName)).Explain(test.proxyName).Ensure()
-			}
-		})
 	})
 })

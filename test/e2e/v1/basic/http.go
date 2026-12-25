@@ -17,7 +17,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: HTTP]", func() {
+var _ = ginkgo.Describe("[Feature: HTTP]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	getDefaultServerConf := func(vhostHTTPPort int) string {

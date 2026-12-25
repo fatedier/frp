@@ -92,7 +92,7 @@ func defineClientServerTest(desc string, f *framework.Framework, configures *gen
 	})
 }
 
-var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
+var _ = ginkgo.Describe("[Feature: Client-Server]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Protocol", func() {

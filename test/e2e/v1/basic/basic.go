@@ -18,7 +18,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: Basic]", func() {
+var _ = ginkgo.Describe("[Feature: Basic]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("TCP && UDP", func() {

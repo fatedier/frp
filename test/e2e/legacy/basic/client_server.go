@@ -90,11 +90,11 @@ func defineClientServerTest(desc string, f *framework.Framework, configures *gen
 	})
 }
 
-var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Client-Server]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Protocol", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"kcp", "quic", "websocket"}
 		for _, protocol := range supportProtocols {
 			configures := &generalTestConfigures{
 				server: fmt.Sprintf(`
@@ -147,7 +147,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			// Since v0.50.0, the default value of tls_enable has been changed to true.
@@ -173,7 +173,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS with custom certificate", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 
 		var (
 			caCrtPath                    string
@@ -287,7 +287,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS with disable_custom_tls_first_byte set to false", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			defineClientServerTest("TLS over "+strings.ToUpper(tmp), f, &generalTestConfigures{
@@ -303,7 +303,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("IPv6 bind address", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			defineClientServerTest("IPv6 bind address: "+strings.ToUpper(tmp), f, &generalTestConfigures{

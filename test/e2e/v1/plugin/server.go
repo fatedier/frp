@@ -15,7 +15,7 @@ import (
 	pluginpkg "github.com/fatedier/frp/test/e2e/pkg/plugin"
 )
 
-var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
+var _ = ginkgo.Describe("[Feature: Server-Plugins]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Login", func() {

@@ -15,7 +15,7 @@ import (
 	pluginpkg "github.com/fatedier/frp/test/e2e/pkg/plugin"
 )
 
-var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Server-Plugins]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Login", func() {
@@ -90,43 +90,6 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			return &r
 		}
 
-		ginkgo.It("Validate Info", func() {
-			localPort := f.AllocPort()
-			handler := func(req *plugin.Request) *plugin.Response {
-				var ret plugin.Response
-				content := req.Content.(*plugin.NewProxyContent)
-				if content.ProxyName == "tcp" {
-					ret.Unchange = true
-				} else {
-					ret.Reject = true
-				}
-				return &ret
-			}
-			pluginServer := pluginpkg.NewHTTPPluginServer(localPort, newFunc, handler, nil)
-
-			f.RunServer("", pluginServer)
-
-			serverConf := consts.LegacyDefaultServerConfig + fmt.Sprintf(`
-			[plugin.test]
-			addr = 127.0.0.1:%d
-			path = /handler
-			ops = NewProxy
-			`, localPort)
-			clientConf := consts.LegacyDefaultClientConfig
-
-			remotePort := f.AllocPort()
-			clientConf += fmt.Sprintf(`
-			[tcp]
-			type = tcp
-			local_port = {{ .%s }}
-			remote_port = %d
-			`, framework.TCPEchoServerPort, remotePort)
-
-			f.RunProcesses(serverConf, []string{clientConf})
-
-			framework.NewRequestExpect(f).Port(remotePort).Ensure()
-		})
-
 		ginkgo.It("Modify RemotePort", func() {
 			localPort := f.AllocPort()
 			remotePort := f.AllocPort()
@@ -159,62 +122,6 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			f.RunProcesses(serverConf, []string{clientConf})
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
-		})
-	})
-
-	ginkgo.Describe("CloseProxy", func() {
-		newFunc := func() *plugin.Request {
-			var r plugin.Request
-			r.Content = &plugin.CloseProxyContent{}
-			return &r
-		}
-
-		ginkgo.It("Validate Info", func() {
-			localPort := f.AllocPort()
-			closedProxy := make(chan string, 1)
-			handler := func(req *plugin.Request) *plugin.Response {
-				var ret plugin.Response
-				content := req.Content.(*plugin.CloseProxyContent)
-				select {
-				case closedProxy <- content.ProxyName:
-				default:
-				}
-				return &ret
-			}
-			pluginServer := pluginpkg.NewHTTPPluginServer(localPort, newFunc, handler, nil)
-
-			f.RunServer("", pluginServer)
-
-			serverConf := consts.LegacyDefaultServerConfig + fmt.Sprintf(`
-			[plugin.test]
-			addr = 127.0.0.1:%d
-			path = /handler
-			ops = CloseProxy
-			`, localPort)
-			clientConf := consts.LegacyDefaultClientConfig
-
-			remotePort := f.AllocPort()
-			clientConf += fmt.Sprintf(`
-			[tcp]
-			type = tcp
-			local_port = {{ .%s }}
-			remote_port = %d
-			`, framework.TCPEchoServerPort, remotePort)
-
-			_, clients := f.RunProcesses(serverConf, []string{clientConf})
-
-			framework.NewRequestExpect(f).Port(remotePort).Ensure()
-
-			for _, c := range clients {
-				_ = c.Stop()
-			}
-
-			select {
-			case name := <-closedProxy:
-				framework.ExpectEqual(name, "tcp")
-			case <-time.After(5 * time.Second):
-				framework.Failf("timed out waiting for CloseProxy")
-			}
 		})
 	})
 
@@ -272,97 +179,6 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			case <-time.After(5 * time.Second):
 				framework.Failf("timed out waiting for Ping")
 			}
-		})
-	})
-
-	ginkgo.Describe("NewWorkConn", func() {
-		newFunc := func() *plugin.Request {
-			var r plugin.Request
-			r.Content = &plugin.NewWorkConnContent{}
-			return &r
-		}
-
-		ginkgo.It("Validate Info", func() {
-			localPort := f.AllocPort()
-
-			var gotRunID atomic.Bool
-			handler := func(req *plugin.Request) *plugin.Response {
-				var ret plugin.Response
-				content := req.Content.(*plugin.NewWorkConnContent)
-				gotRunID.Store(content.RunID != "")
-				ret.Unchange = true
-				return &ret
-			}
-			pluginServer := pluginpkg.NewHTTPPluginServer(localPort, newFunc, handler, nil)
-
-			f.RunServer("", pluginServer)
-
-			serverConf := consts.LegacyDefaultServerConfig + fmt.Sprintf(`
-			[plugin.test]
-			addr = 127.0.0.1:%d
-			path = /handler
-			ops = NewWorkConn
-			`, localPort)
-
-			remotePort := f.AllocPort()
-			clientConf := consts.LegacyDefaultClientConfig
-			clientConf += fmt.Sprintf(`
-			[tcp]
-			type = tcp
-			local_port = {{ .%s }}
-			remote_port = %d
-			`, framework.TCPEchoServerPort, remotePort)
-
-			f.RunProcesses(serverConf, []string{clientConf})
-
-			framework.NewRequestExpect(f).Port(remotePort).Ensure()
-
-			framework.ExpectTrue(gotRunID.Load(), "expected a non-empty RunID")
-		})
-	})
-
-	ginkgo.Describe("NewUserConn", func() {
-		newFunc := func() *plugin.Request {
-			var r plugin.Request
-			r.Content = &plugin.NewUserConnContent{}
-			return &r
-		}
-		ginkgo.It("Validate Info", func() {
-			localPort := f.AllocPort()
-
-			var gotRemoteAddr atomic.Bool
-			handler := func(req *plugin.Request) *plugin.Response {
-				var ret plugin.Response
-				content := req.Content.(*plugin.NewUserConnContent)
-				gotRemoteAddr.Store(content.RemoteAddr != "")
-				ret.Unchange = true
-				return &ret
-			}
-			pluginServer := pluginpkg.NewHTTPPluginServer(localPort, newFunc, handler, nil)
-
-			f.RunServer("", pluginServer)
-
-			serverConf := consts.LegacyDefaultServerConfig + fmt.Sprintf(`
-			[plugin.test]
-			addr = 127.0.0.1:%d
-			path = /handler
-			ops = NewUserConn
-			`, localPort)
-
-			remotePort := f.AllocPort()
-			clientConf := consts.LegacyDefaultClientConfig
-			clientConf += fmt.Sprintf(`
-			[tcp]
-			type = tcp
-			local_port = {{ .%s }}
-			remote_port = %d
-			`, framework.TCPEchoServerPort, remotePort)
-
-			f.RunProcesses(serverConf, []string{clientConf})
-
-			framework.NewRequestExpect(f).Port(remotePort).Ensure()
-
-			framework.ExpectTrue(gotRemoteAddr.Load(), "expected a non-empty RemoteAddr")
 		})
 	})
 

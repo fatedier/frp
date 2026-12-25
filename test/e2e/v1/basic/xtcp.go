@@ -13,7 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: XTCP]", func() {
+var _ = ginkgo.Describe("[Feature: XTCP]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	for _, test := range []struct {

@@ -97,7 +97,7 @@ type httpHealthStage struct {
 	release <-chan struct{}
 }
 
-var _ = ginkgo.Describe("[Feature: Group]", func() {
+var _ = ginkgo.Describe("[Feature: Group]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	newHTTPServer := func(port int, respContent string) *httpserver.Server {

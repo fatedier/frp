@@ -9,7 +9,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework"
 )
 
-var _ = ginkgo.Describe("[Feature: Chaos]", func() {
+var _ = ginkgo.Describe("[Feature: Chaos]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("reconnect after frps restart", func() {

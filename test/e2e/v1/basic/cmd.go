@@ -14,7 +14,7 @@ const (
 	ConfigValidStr = "syntax is ok"
 )
 
-var _ = ginkgo.Describe("[Feature: Cmd]", func() {
+var _ = ginkgo.Describe("[Feature: Cmd]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Verify", func() {

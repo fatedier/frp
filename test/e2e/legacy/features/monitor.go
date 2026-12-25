@@ -13,7 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 )
 
-var _ = ginkgo.Describe("[Feature: Monitor]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Monitor]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("Prometheus metrics", func() {

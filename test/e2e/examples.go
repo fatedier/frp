@@ -9,7 +9,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 )
 
-var _ = ginkgo.Describe("[Feature: Example]", func() {
+var _ = ginkgo.Describe("[Feature: Example]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("TCP", func() {

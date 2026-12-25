@@ -12,7 +12,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: Config]", func() {
+var _ = ginkgo.Describe("[Feature: Config]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Template", func() {

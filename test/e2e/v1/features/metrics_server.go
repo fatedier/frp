@@ -33,7 +33,7 @@ func metricsRequest(port int, path string, authenticated bool) *request.Request 
 	return r
 }
 
-var _ = ginkgo.Describe("[Feature: Metrics Server]", func() {
+var _ = ginkgo.Describe("[Feature: Metrics Server]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	// A single connected client must produce exactly one event, including when

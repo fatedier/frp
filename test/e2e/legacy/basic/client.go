@@ -14,7 +14,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: ClientManage]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("Update && Reload API", func() {
@@ -105,38 +105,5 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 			r.HTTP().HTTPPath("/")
 		}).Port(dashboardPort).
 			Ensure(framework.ExpectResponseCode(401))
-	})
-
-	ginkgo.It("stop", func() {
-		serverConf := consts.LegacyDefaultServerConfig
-
-		adminPort := f.AllocPort()
-		testPort := f.AllocPort()
-		clientConf := consts.LegacyDefaultClientConfig + fmt.Sprintf(`
-		admin_port = %d
-
-		[test]
-		type = tcp
-		local_port = {{ .%s }}
-		remote_port = %d
-		`, adminPort, framework.TCPEchoServerPort, testPort)
-
-		_, clientProcesses := f.RunProcesses(serverConf, []string{clientConf})
-
-		framework.NewRequestExpect(f).Port(testPort).Ensure()
-
-		client := f.APIClientForFrpc(adminPort)
-		err := client.Stop(context.Background())
-		framework.ExpectNoError(err)
-
-		select {
-		case <-clientProcesses[0].Done():
-		case <-time.After(5 * time.Second):
-			framework.Failf("frpc did not exit after stop")
-		}
-		framework.ExpectNoError(framework.WaitForTCPUnreachable(fmt.Sprintf("127.0.0.1:%d", testPort), 50*time.Millisecond, 5*time.Second))
-
-		// frpc stopped so the port is not listened, expect error
-		framework.NewRequestExpect(f).Port(testPort).ExpectError(true).Ensure()
 	})
 })

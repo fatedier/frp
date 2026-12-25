@@ -30,7 +30,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: TokenSource]", func() {
+var _ = ginkgo.Describe("[Feature: TokenSource]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	createExecTokenScript := func(name string) string {
