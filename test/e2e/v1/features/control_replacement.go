@@ -31,7 +31,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: ControlReplacement]", func() {
+var _ = ginkgo.Describe("[Feature: ControlReplacement]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	for _, wireProtocol := range []string{"v1", "v2"} {

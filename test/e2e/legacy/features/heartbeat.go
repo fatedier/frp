@@ -10,7 +10,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 )
 
-var _ = ginkgo.Describe("[Feature: Heartbeat]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Heartbeat]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("disable application layer heartbeat", func() {

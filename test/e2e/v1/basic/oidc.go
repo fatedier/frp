@@ -27,7 +27,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: OIDC]", func() {
+var _ = ginkgo.Describe("[Feature: OIDC]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("should work with OIDC authentication", func() {

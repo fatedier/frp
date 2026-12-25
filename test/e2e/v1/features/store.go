@@ -13,7 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: Store]", func() {
+var _ = ginkgo.Describe("[Feature: Store]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Store API", func() {

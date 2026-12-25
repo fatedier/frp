@@ -16,7 +16,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/rpc"
 )
 
-var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: TCPMUX httpconnect]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	getDefaultServerConf := func(httpconnectPort int) string {

@@ -13,7 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: WireProtocol]", func() {
+var _ = ginkgo.Describe("[Feature: WireProtocol]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("v1 tcp and udp proxies", func() {
@@ -204,7 +204,7 @@ var _ = ginkgo.Describe("[Feature: WireProtocol]", func() {
 	})
 })
 
-var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", func() {
+var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	for _, tc := range []struct {

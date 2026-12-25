@@ -31,4 +31,8 @@ if [ "${CONCURRENCY}" ]; then
     concurrency="${CONCURRENCY}"
 fi
 
-ginkgo -nodes=${concurrency} --poll-progress-after=60s ${ROOT}/test/e2e -- -frpc-path=${frpcPath} -frps-path=${frpsPath} -log-level=${logLevel} -debug=${debug}
+if [ -n "${LABEL_FILTER:-}" ]; then
+    set -- "--label-filter=${LABEL_FILTER}" "$@"
+fi
+ginkgo -nodes="${concurrency}" --poll-progress-after=60s "$@" "${ROOT}/test/e2e" -- \
+    "-frpc-path=${frpcPath}" "-frps-path=${frpsPath}" "-log-level=${logLevel}" "-debug=${debug}"

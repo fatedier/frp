@@ -19,7 +19,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/ssh"
 )
 
-var _ = ginkgo.Describe("[Feature: SSH Tunnel]", func() {
+var _ = ginkgo.Describe("[Feature: SSH Tunnel]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	// Each frps runs one SSH virtual client. Its proxy name is generated

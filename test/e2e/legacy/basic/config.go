@@ -11,7 +11,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: Config]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Config]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Template", func() {

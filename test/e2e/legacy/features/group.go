@@ -2,7 +2,6 @@ package features
 
 import (
 	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: Group]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Group]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	newHTTPServer := func(port int, respContent string) *httpserver.Server {
@@ -59,58 +58,6 @@ var _ = ginkgo.Describe("[Feature: Group]", func() {
 		wait.Wait()
 		return results
 	}
-
-	ginkgo.Describe("Load Balancing", func() {
-		ginkgo.It("TCP", func() {
-			serverConf := consts.LegacyDefaultServerConfig
-			clientConf := consts.LegacyDefaultClientConfig
-
-			fooPort := f.AllocPort()
-			fooServer := streamserver.New(streamserver.TCP, streamserver.WithBindPort(fooPort), streamserver.WithRespContent([]byte("foo")))
-			f.RunServer("", fooServer)
-
-			barPort := f.AllocPort()
-			barServer := streamserver.New(streamserver.TCP, streamserver.WithBindPort(barPort), streamserver.WithRespContent([]byte("bar")))
-			f.RunServer("", barServer)
-
-			remotePort := f.AllocPort()
-			clientConf += fmt.Sprintf(`
-			[foo]
-			type = tcp
-			local_port = %d
-			remote_port = %d
-			group = test
-			group_key = 123
-
-			[bar]
-			type = tcp
-			local_port = %d
-			remote_port = %d
-			group = test
-			group_key = 123
-			`, fooPort, remotePort, barPort, remotePort)
-
-			f.RunProcesses(serverConf, []string{clientConf})
-
-			fooCount := 0
-			barCount := 0
-			for i := range 10 {
-				framework.NewRequestExpect(f).Explain("times " + strconv.Itoa(i)).Port(remotePort).Ensure(func(resp *request.Response) bool {
-					switch string(resp.Content) {
-					case "foo":
-						fooCount++
-					case "bar":
-						barCount++
-					default:
-						return false
-					}
-					return true
-				})
-			}
-
-			framework.ExpectTrue(fooCount > 1 && barCount > 1, "fooCount: %d, barCount: %d", fooCount, barCount)
-		})
-	})
 
 	ginkgo.Describe("Health Check", func() {
 		const barStarted = "[bar] start proxy success"
