@@ -15,9 +15,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -26,8 +28,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/fatedier/golib/net/mux"
 	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
@@ -535,6 +539,94 @@ func TestServiceWorkConnRoutingRequiresCurrentRunningControl(t *testing.T) {
 	require.NoError(t, ctl.Close())
 	waitForControlDone(t, ctl)
 	require.Equal(t, int64(1), runningConn.closeCount.Load())
+}
+
+type controlTokenVerifier func(context.Context, string) (*oidc.IDToken, error)
+
+func (v controlTokenVerifier) Verify(ctx context.Context, token string) (*oidc.IDToken, error) {
+	return v(ctx, token)
+}
+
+func TestServiceWorkConnVerifiesOIDCSubjectForRunID(t *testing.T) {
+	svr := newControlTestService(t)
+	verifier := controlTokenVerifier(func(_ context.Context, subject string) (*oidc.IDToken, error) {
+		return &oidc.IDToken{Subject: subject}, nil
+	})
+	svr.auth.Verifier = auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeNewWorkConns}, verifier)
+
+	login := func(runID, subject string) *Control {
+		t.Helper()
+		conn := newDeadlineReadConn()
+		ctl, err := svr.RegisterControl(msg.NewConn(conn, msg.NewV1ReadWriter(conn)), &msg.Login{
+			RunID: runID, PrivilegeKey: subject,
+		}, false, wire.ProtocolV1, "", nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = ctl.Close()
+			waitForControlDone(t, ctl)
+		})
+		require.NoError(t, svr.completeControlLogin(ctl, func() error { return nil }))
+		return ctl
+	}
+	a := login("run-a", "sub-a")
+	b := login("run-b", "sub-b")
+
+	newWorkConn := func() *msg.Conn {
+		conn := newCountingCloseConn()
+		return msg.NewConn(conn, msg.NewV1ReadWriter(conn))
+	}
+	require.NoError(t, svr.RegisterWorkConn(newWorkConn(), &msg.NewWorkConn{RunID: a.RunID(), PrivilegeKey: "sub-a"}, wire.ProtocolV1, false))
+	require.NoError(t, svr.RegisterWorkConn(newWorkConn(), &msg.NewWorkConn{RunID: b.RunID(), PrivilegeKey: "sub-b"}, wire.ProtocolV1, false))
+
+	rejected := newWorkConn()
+	defer rejected.Close()
+	err := svr.RegisterWorkConn(rejected, &msg.NewWorkConn{RunID: a.RunID(), PrivilegeKey: "sub-b"}, wire.ProtocolV1, false)
+	require.EqualError(t, err, "received different OIDC subject in login and NewWorkConn. new subject: sub-b")
+	require.Len(t, a.workConnCh, 1)
+	require.Len(t, b.workConnCh, 1)
+}
+
+func TestControlCloseCancelsOIDCPingVerification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureHeartbeatLogs(t)
+		ctl, _, _ := newHeartbeatTestControl(t, 0)
+		started := make(chan struct{})
+		verifier := controlTokenVerifier(func(ctx context.Context, token string) (*oidc.IDToken, error) {
+			if token == "login" {
+				return &oidc.IDToken{Subject: "sub-a"}, nil
+			}
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats}, verifier)
+		session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "login"})
+		require.NoError(t, err)
+		ctl.sessionCtx.AuthVerifier = session
+
+		// Keep the dispatcher writable after Close so any pong is observable.
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		var replies bytes.Buffer
+		rw := struct {
+			io.Reader
+			io.Writer
+		}{reader, &replies}
+		ctl.msgDispatcher = msg.NewDispatcher(msg.NewV1ReadWriter(rw))
+		ctl.registerMsgHandlers()
+		require.True(t, ctl.Start())
+		require.NoError(t, msg.WriteMsg(writer, &msg.Ping{PrivilegeKey: "ping"}))
+		waitForSignal(t, started, "ping token verification to start")
+
+		start := time.Now()
+		require.NoError(t, ctl.Close())
+		synctest.Wait()
+		require.NoError(t, writer.Close())
+		waitForControlDone(t, ctl)
+		require.Zero(t, time.Since(start))
+		require.Empty(t, replies.Bytes())
+		require.Empty(t, logs.String())
+	})
 }
 
 func TestServiceWorkConnRoutingRejectsWireProtocolMismatch(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -22,26 +23,33 @@ import (
 )
 
 type mockTokenVerifier struct {
-	contexts []context.Context
+	recordContext func(context.Context)
 }
 
 func (m *mockTokenVerifier) Verify(ctx context.Context, subject string) (*oidc.IDToken, error) {
-	m.contexts = append(m.contexts, ctx)
-	return &oidc.IDToken{
-		Subject: subject,
-	}, nil
+	if m.recordContext != nil {
+		m.recordContext(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &oidc.IDToken{Subject: subject}, nil
 }
 
 func TestOidcAuthConsumerVerifyDeadlines(t *testing.T) {
 	r := require.New(t)
-	verifier := &mockTokenVerifier{}
+	var contexts []context.Context
+	verifier := &mockTokenVerifier{recordContext: func(ctx context.Context) {
+		contexts = append(contexts, ctx)
+	}}
 	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, verifier)
-	r.NoError(consumer.VerifyLogin(&msg.Login{PrivilegeKey: "subject"}))
-	r.NoError(consumer.VerifyPing(&msg.Ping{PrivilegeKey: "subject"}))
-	r.NoError(consumer.VerifyNewWorkConn(&msg.NewWorkConn{PrivilegeKey: "subject"}))
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "subject"})
+	r.NoError(err)
+	r.NoError(session.VerifyPing(t.Context(), &msg.Ping{PrivilegeKey: "subject"}))
+	r.NoError(session.VerifyNewWorkConn(t.Context(), &msg.NewWorkConn{PrivilegeKey: "subject"}))
 
-	r.Len(verifier.contexts, 3)
-	for _, ctx := range verifier.contexts {
+	r.Len(contexts, 3)
+	for _, ctx := range contexts {
 		_, ok := ctx.Deadline()
 		r.True(ok)
 		r.ErrorIs(ctx.Err(), context.Canceled)
@@ -133,43 +141,116 @@ func TestTokenVerifierRecoversAfterJWKSTimeout(t *testing.T) {
 func TestPingWithEmptySubjectFromLoginFails(t *testing.T) {
 	r := require.New(t)
 	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats}, &mockTokenVerifier{})
-	err := consumer.VerifyPing(&msg.Ping{
-		PrivilegeKey: "ping-without-login",
-		Timestamp:    time.Now().UnixMilli(),
-	})
-	r.Error(err)
-	r.Contains(err.Error(), "received different OIDC subject in login and ping")
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{})
+	r.NoError(err)
+	err = session.VerifyPing(t.Context(), &msg.Ping{PrivilegeKey: "nonempty"})
+	r.EqualError(err, "received different OIDC subject in login and ping. new subject: nonempty")
 }
 
 func TestPingAfterLoginWithNewSubjectSucceeds(t *testing.T) {
 	r := require.New(t)
 	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats}, &mockTokenVerifier{})
-	err := consumer.VerifyLogin(&msg.Login{
-		PrivilegeKey: "ping-after-login",
-	})
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "ping-after-login"})
 	r.NoError(err)
-
-	err = consumer.VerifyPing(&msg.Ping{
-		PrivilegeKey: "ping-after-login",
-		Timestamp:    time.Now().UnixMilli(),
-	})
-	r.NoError(err)
+	r.NoError(session.VerifyPing(t.Context(), &msg.Ping{PrivilegeKey: "ping-after-login"}))
+	r.NoError(session.VerifyNewWorkConn(t.Context(), &msg.NewWorkConn{}))
 }
 
 func TestPingAfterLoginWithDifferentSubjectFails(t *testing.T) {
 	r := require.New(t)
 	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats}, &mockTokenVerifier{})
-	err := consumer.VerifyLogin(&msg.Login{
-		PrivilegeKey: "login-with-first-subject",
-	})
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "sub-a"})
+	r.NoError(err)
+	err = session.VerifyPing(t.Context(), &msg.Ping{PrivilegeKey: "sub-b"})
+	r.EqualError(err, "received different OIDC subject in login and ping. new subject: sub-b")
+}
+
+func TestOidcAuthConsumerIsolatesSessions(t *testing.T) {
+	r := require.New(t)
+	ctx := t.Context()
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, &mockTokenVerifier{})
+	a, err := consumer.VerifyLogin(ctx, &msg.Login{PrivilegeKey: "sub-a"})
+	r.NoError(err)
+	b, err := consumer.VerifyLogin(ctx, &msg.Login{PrivilegeKey: "sub-b"})
 	r.NoError(err)
 
-	err = consumer.VerifyPing(&msg.Ping{
-		PrivilegeKey: "ping-with-different-subject",
-		Timestamp:    time.Now().UnixMilli(),
-	})
-	r.Error(err)
-	r.Contains(err.Error(), "received different OIDC subject in login and ping")
+	checkSession := func(session auth.SessionVerifier, own, other string) {
+		t.Helper()
+		r.NoError(session.VerifyPing(ctx, &msg.Ping{PrivilegeKey: own}))
+		r.NoError(session.VerifyNewWorkConn(ctx, &msg.NewWorkConn{PrivilegeKey: own}))
+		r.ErrorContains(session.VerifyPing(ctx, &msg.Ping{PrivilegeKey: other}), "different OIDC subject")
+		r.ErrorContains(session.VerifyNewWorkConn(ctx, &msg.NewWorkConn{PrivilegeKey: other}), "different OIDC subject")
+	}
+	checkSession(a, "sub-a", "sub-b")
+	checkSession(b, "sub-b", "sub-a")
+}
+
+func TestOidcAuthConsumerConcurrentSessionsWithSameSubject(t *testing.T) {
+	ctx := t.Context()
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, &mockTokenVerifier{})
+	var group errgroup.Group
+	for range 16 {
+		session, err := consumer.VerifyLogin(ctx, &msg.Login{PrivilegeKey: "shared"})
+		require.NoError(t, err)
+		group.Go(func() error {
+			return session.VerifyPing(ctx, &msg.Ping{PrivilegeKey: "shared"})
+		})
+		group.Go(func() error {
+			return session.VerifyNewWorkConn(ctx, &msg.NewWorkConn{PrivilegeKey: "shared"})
+		})
+	}
+	require.NoError(t, group.Wait())
+}
+
+func TestOidcAuthConsumerNewWorkConnsOnly(t *testing.T) {
+	r := require.New(t)
+	calls := 0
+	verifier := &mockTokenVerifier{recordContext: func(context.Context) { calls++ }}
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeNewWorkConns}, verifier)
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "sub-a"})
+	r.NoError(err)
+	r.NoError(session.VerifyPing(t.Context(), &msg.Ping{PrivilegeKey: "sub-b"}))
+	r.Equal(1, calls)
+	r.NoError(session.VerifyNewWorkConn(t.Context(), &msg.NewWorkConn{PrivilegeKey: "sub-a"}))
+	err = session.VerifyNewWorkConn(t.Context(), &msg.NewWorkConn{PrivilegeKey: "sub-b"})
+	r.EqualError(err, "received different OIDC subject in login and NewWorkConn. new subject: sub-b")
+}
+
+func TestOidcAuthConsumerWithoutAdditionalScopes(t *testing.T) {
+	calls := 0
+	verifier := &mockTokenVerifier{recordContext: func(context.Context) { calls++ }}
+	consumer := auth.NewOidcAuthVerifier(nil, verifier)
+	session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "subject"})
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.Same(t, auth.AlwaysPassVerifier, session)
+}
+
+func TestOidcAuthConsumerParentCancellation(t *testing.T) {
+	r := require.New(t)
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, &mockTokenVerifier{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	session, err := consumer.VerifyLogin(ctx, &msg.Login{PrivilegeKey: "subject"})
+	r.EqualError(err, "invalid OIDC token in login: context canceled")
+	r.Nil(session)
+
+	session, err = consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "subject"})
+	r.NoError(err)
+	err = session.VerifyPing(ctx, &msg.Ping{PrivilegeKey: "subject"})
+	r.EqualError(err, "invalid OIDC token in ping: context canceled")
+	err = session.VerifyNewWorkConn(ctx, &msg.NewWorkConn{PrivilegeKey: "subject"})
+	r.EqualError(err, "invalid OIDC token in NewWorkConn: context canceled")
+}
+
+func TestOidcAuthConsumerNilContext(t *testing.T) {
+	r := require.New(t)
+	consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats, v1.AuthScopeNewWorkConns}, &mockTokenVerifier{})
+	var ctx context.Context
+	session, err := consumer.VerifyLogin(ctx, &msg.Login{PrivilegeKey: "subject"})
+	r.NoError(err)
+	r.NoError(session.VerifyPing(ctx, &msg.Ping{PrivilegeKey: "subject"}))
+	r.NoError(session.VerifyNewWorkConn(ctx, &msg.NewWorkConn{PrivilegeKey: "subject"}))
 }
 
 func writeTestTokenResponse(w http.ResponseWriter, token string, expiresIn int) {

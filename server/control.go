@@ -362,8 +362,8 @@ type SessionContext struct {
 	PxyManager *proxy.Manager
 	// plugin manager
 	PluginManager *plugin.Manager
-	// verifies authentication based on selected method
-	AuthVerifier auth.Verifier
+	// verifies pings and work connections for this login
+	AuthVerifier auth.SessionVerifier
 	// Work connections share a block. Key-only callers derive one per proxy.
 	EncryptionBlock cipher.Block
 	EncryptionKey   []byte
@@ -905,7 +905,10 @@ func (ctl *Control) handlePing(m msg.Message) {
 	}
 	if err == nil {
 		inMsg = &retContent.Ping
-		err = ctl.sessionCtx.AuthVerifier.VerifyPing(inMsg)
+		err = ctl.sessionCtx.AuthVerifier.VerifyPing(ctl.ctx, inMsg)
+		if ctl.ctx.Err() != nil {
+			return
+		}
 	}
 	if err != nil {
 		xl.Warnf("received invalid ping: %v", err)

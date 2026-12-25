@@ -965,7 +965,8 @@ func (svr *Service) RegisterControl(
 	if internal && loginMsg.ClientSpec.AlwaysAuthPass {
 		authVerifier = auth.AlwaysPassVerifier
 	}
-	if err := authVerifier.VerifyLogin(loginMsg); err != nil {
+	sessionVerifier, err := authVerifier.VerifyLogin(ctx, loginMsg)
+	if err != nil {
 		return nil, err
 	}
 
@@ -973,7 +974,7 @@ func (svr *Service) RegisterControl(
 		RC:              svr.rc,
 		PxyManager:      svr.pxyManager,
 		PluginManager:   svr.pluginManager,
-		AuthVerifier:    authVerifier,
+		AuthVerifier:    sessionVerifier,
 		EncryptionBlock: svr.encBlock,
 		Conn:            ctlConn,
 		Session:         session,
@@ -1035,7 +1036,7 @@ func (svr *Service) RegisterWorkConn(
 	if err == nil {
 		newMsg = &retContent.NewWorkConn
 		// Check auth.
-		err = ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(newMsg)
+		err = ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(ctl.ctx, newMsg)
 	}
 	if err != nil {
 		return err
