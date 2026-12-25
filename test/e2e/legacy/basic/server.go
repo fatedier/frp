@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -66,7 +67,11 @@ var _ = ginkgo.Describe("[Feature: Server Manager]", func() {
 			remote_port = %d
 			`, framework.UDPEchoServerPort, udpPortNotAllowed)
 
-		f.RunProcesses(serverConf, []string{clientConf})
+		_, clientProcesses := f.RunProcesses(serverConf, []string{clientConf},
+			framework.WithReadyProxies(0, "tcp-allowed-in-range", "tcp-allowed-single", "udp-allowed-in-range"))
+		for _, name := range []string{"tcp-port-not-allowed", "tcp-port-unavailable", "udp-port-not-allowed"} {
+			framework.ExpectNoError(clientProcesses[0].WaitForOutput(fmt.Sprintf("[%s] start error:", name), 1, 5*time.Second))
+		}
 
 		// TCP
 		// Allowed in range

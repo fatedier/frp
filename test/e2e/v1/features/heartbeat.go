@@ -7,23 +7,22 @@ import (
 	"github.com/onsi/ginkgo/v2"
 
 	"github.com/fatedier/frp/test/e2e/framework"
+	"github.com/fatedier/frp/test/e2e/framework/consts"
 )
 
 var _ = ginkgo.Describe("[Feature: Heartbeat]", func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("disable application layer heartbeat", func() {
-		serverPort := f.AllocPort()
-		serverConf := fmt.Sprintf(`
+		serverConf := consts.DefaultServerConfig + `
 		bindAddr = "0.0.0.0"
-		bindPort = %d
 		transport.heartbeatTimeout = -1
 		transport.tcpMuxKeepaliveInterval = 2
-		`, serverPort)
+		`
 
 		remotePort := f.AllocPort()
 		clientConf := fmt.Sprintf(`
-		serverPort = %d
+		serverPort = {{ .%s }}
 		log.level = "trace"
 		transport.heartbeatInterval = -1
 		transport.heartbeatTimeout = -1
@@ -34,7 +33,7 @@ var _ = ginkgo.Describe("[Feature: Heartbeat]", func() {
 		type = "tcp"
 		localPort = %d
 		remotePort = %d
-		`, serverPort, f.PortByName(framework.TCPEchoServerPort), remotePort)
+		`, consts.PortServerName, f.PortByName(framework.TCPEchoServerPort), remotePort)
 
 		// run frps and frpc
 		f.RunProcesses(serverConf, []string{clientConf})

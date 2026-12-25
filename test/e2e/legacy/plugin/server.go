@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -64,14 +65,15 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			`, framework.TCPEchoServerPort, remotePort)
 
 			remotePort2 := f.AllocPort()
-			invalidTokenClientConf := consts.LegacyDefaultClientConfig + fmt.Sprintf(`
+			invalidTokenClientConf := strings.Replace(consts.LegacyDefaultClientConfig, "login_fail_exit = false", "login_fail_exit = true", 1)
+			invalidTokenClientConf += fmt.Sprintf(`
 			[tcp2]
 			type = tcp
 			local_port = {{ .%s }}
 			remote_port = %d
 			`, framework.TCPEchoServerPort, remotePort2)
 
-			f.RunProcesses(serverConf, []string{clientConf, invalidTokenClientConf})
+			f.RunProcesses(serverConf, []string{clientConf, invalidTokenClientConf}, framework.WithExpectClientExit(1))
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 			framework.NewRequestExpect(f).Port(remotePort2).ExpectError(true).Ensure()
