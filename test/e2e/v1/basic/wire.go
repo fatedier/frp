@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -252,7 +251,7 @@ var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", func() {
 			type = "https2http"
 			localAddr = "127.0.0.1:{{ .%s }}"
 			`, wssPort, consts.PortServerName),
-			testDelay: 10 * time.Second,
+			client2ReadyAddr: fmt.Sprintf("127.0.0.1:%d", wssPort),
 		})
 	})
 

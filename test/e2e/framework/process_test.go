@@ -3,13 +3,70 @@ package framework
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fatedier/frp/test/e2e/framework/consts"
+	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
+
+func TestRunClients(t *testing.T) {
+	// Echo the config path and exit without requiring frpc or a running server.
+	echo, err := exec.LookPath("echo")
+	if err != nil {
+		t.Skip("echo executable unavailable")
+	}
+	oldGomega, oldPath := gomega.Default, TestContext.FRPClientPath
+	gomega.Default = gomega.NewWithT(t)
+	t.Cleanup(func() {
+		gomega.Default, TestContext.FRPClientPath = oldGomega, oldPath
+	})
+
+	allocator := port.NewAllocator(10000, 11000, 1, 0)
+	f := &Framework{
+		TempDirectory: t.TempDir(),
+		portAllocator: allocator,
+		mockServers:   NewMockServers(allocator),
+		usedPorts:     make(map[string]int),
+	}
+	t.Cleanup(f.mockServers.Close)
+
+	first := f.RunClientsWithBinaries(echo, []string{consts.DefaultClientConfig}, WithExpectClientExit(0))
+	serverPort := f.PortByName(consts.PortServerName)
+	require.Positive(t, serverPort)
+	TestContext.FRPClientPath = echo
+	second := f.RunClients([]string{consts.DefaultClientConfig + `
+		[[proxies]]
+		name = "tcp"
+		type = "tcp"
+		remotePort = {{ .Port_TCP }}
+	`}, WithExpectClientExit(0))
+
+	require.Empty(t, f.serverProcesses)
+	require.Len(t, first, 1)
+	require.Len(t, second, 1)
+	require.Len(t, f.clientProcesses, 2)
+	require.Same(t, first[0], f.clientProcesses[0])
+	require.Same(t, second[0], f.clientProcesses[1])
+	require.Equal(t, serverPort, f.PortByName(consts.PortServerName))
+	require.Positive(t, f.PortByName("Port_TCP"))
+	require.Len(t, f.clientConfPaths, 2)
+	for i, path := range f.clientConfPaths {
+		require.Equal(t, "frp-e2e-client-"+strconv.Itoa(i+1), filepath.Base(path))
+		require.Contains(t, f.clientProcesses[i].StdOutput(), path)
+	}
+	content, err := os.ReadFile(f.clientConfPaths[1])
+	require.NoError(t, err)
+	require.Contains(t, string(content), "serverPort = "+strconv.Itoa(serverPort))
+	require.Contains(t, string(content), "remotePort = "+strconv.Itoa(f.PortByName("Port_TCP")))
+}
 
 type stubClient struct {
 	output string
@@ -64,6 +121,17 @@ func TestWaitForClientReady(t *testing.T) {
 	require.True(t, ready())
 	client.output = "[a] start visitor success\nstart visitor success\n"
 	require.True(t, ready())
+
+	for _, config := range []string{
+		"transport.protocol = \"wss\"\n" + proxy + "\n[[proxies]]\nname = \"udp\"\ntype = \"udp\"\n",
+		"[common]\nprotocol = wss\n[tcp]\ntype = tcp\n[udp]\ntype = udp\n",
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+		client.output = "[tcp] start proxy success\n"
+		require.False(t, ready())
+		client.output += "[udp] start proxy success\n"
+		require.True(t, ready())
+	}
 
 	require.NoError(t, os.WriteFile(path, []byte("serverPort = 7000"), 0o600))
 	require.False(t, ready())
