@@ -259,11 +259,8 @@ remotePort = %d
 			serverConfigPath := f.GenerateConfigFile(serverConf)
 			clientConfigPath := f.GenerateConfigFile(clientConf)
 
-			_, _, err := f.RunFrps("-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
-
-			_, _, err = f.RunFrpc("-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
+			f.StartFrpcAndWait("tcp", "-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 		})
@@ -301,11 +298,8 @@ remotePort = %d
 			serverConfigPath := f.GenerateConfigFile(serverConf)
 			clientConfigPath := f.GenerateConfigFile(clientConf)
 
-			_, _, err := f.RunFrps("-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
-
-			_, _, err = f.RunFrpc("-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
+			f.StartFrpcAndWait("tcp", "-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 		})
@@ -345,11 +339,8 @@ remotePort = %d
 			serverConfigPath := f.GenerateConfigFile(serverConf)
 			clientConfigPath := f.GenerateConfigFile(clientConf)
 
-			_, _, err := f.RunFrps("-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
-
-			_, _, err = f.RunFrpc("-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-c", serverConfigPath, "--allow-unsafe=TokenSourceExec")
+			f.StartFrpcAndWait("tcp", "-c", clientConfigPath, "--allow-unsafe=TokenSourceExec")
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 		})

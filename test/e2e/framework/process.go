@@ -3,6 +3,7 @@ package framework
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -175,6 +176,14 @@ func (f *Framework) StartFrps(args ...string) (*process.Process, string, error) 
 	return p, p.Output(), nil
 }
 
+// StartFrpsAndWait starts frps and waits for its TCP control listener.
+func (f *Framework) StartFrpsAndWait(port int, args ...string) *process.Process {
+	p, _, err := f.StartFrps(args...)
+	ExpectNoErrorWithOffset(1, err)
+	ExpectNoErrorWithOffset(1, WaitForTCPReady(tcpReadyAddr("127.0.0.1", port), 5*time.Second))
+	return p
+}
+
 func (f *Framework) RunFrpc(args ...string) (*process.Process, string, error) {
 	p, output, err := f.StartFrpc(args...)
 	if err != nil {
@@ -199,6 +208,14 @@ func (f *Framework) StartFrpc(args ...string) (*process.Process, string, error) 
 	return p, p.Output(), nil
 }
 
+// StartFrpcAndWait starts frpc and waits for the named proxy to start.
+func (f *Framework) StartFrpcAndWait(proxyName string, args ...string) *process.Process {
+	p, _, err := f.StartFrpc(args...)
+	ExpectNoErrorWithOffset(1, err)
+	ExpectNoErrorWithOffset(1, waitForProxyStart(p, proxyName, 5*time.Second))
+	return p
+}
+
 func (f *Framework) GenerateConfigFile(content string) string {
 	return f.writeConfigFile("config", content)
 }
@@ -211,6 +228,13 @@ func (f *Framework) writeConfigFile(kind, content string) string {
 type clientProcess interface {
 	Done() <-chan struct{}
 	WaitForOutput(pattern string, count int, timeout time.Duration) error
+	WaitForOutputMatch(description string, timeout time.Duration, matches func(string) bool) error
+}
+
+func waitForProxyStart(p clientProcess, name string, timeout time.Duration) error {
+	// Older clients include the user in [user.proxy]. Match the whole bracketed name.
+	started := regexp.MustCompile(`\[(?:[^\[\]\s]+\.)?` + regexp.QuoteMeta(name) + `\] start proxy success`)
+	return p.WaitForOutputMatch("["+name+"] start proxy success", timeout, started.MatchString)
 }
 
 // All readiness checks for a client share one deadline.
@@ -230,7 +254,8 @@ func waitForClientReady(configPath string, p clientProcess, clientIndex int, opt
 		return remaining > 0 && p.WaitForOutput(pattern, count, remaining) == nil
 	}
 	waitForProxy := func(name string) bool {
-		return waitForOutput(fmt.Sprintf("[%s] start proxy success", name), 1)
+		remaining := time.Until(deadline)
+		return remaining > 0 && waitForProxyStart(p, name, remaining) == nil
 	}
 	if names := opts.readyProxies[clientIndex]; len(names) > 0 {
 		for _, name := range names {
