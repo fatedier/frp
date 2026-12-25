@@ -65,14 +65,11 @@ func TestRunClients(t *testing.T) {
 		gomega.Default, TestContext.FRPClientPath = oldGomega, oldPath
 	})
 
-	allocator := port.NewAllocator(10000, 11000, 1, 0)
 	f := &Framework{
 		TempDirectory: t.TempDir(),
-		portAllocator: allocator,
-		mockServers:   NewMockServers(allocator),
+		portAllocator: port.NewAllocator(10000, 11000, 1, 0),
 		usedPorts:     make(map[string]int),
 	}
-	t.Cleanup(f.mockServers.Close)
 
 	first := f.RunClientsWithBinaries(echo, []string{consts.DefaultClientConfig}, WithExpectClientExit(0))
 	serverPort := f.PortByName(consts.PortServerName)
