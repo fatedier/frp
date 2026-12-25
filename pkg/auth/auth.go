@@ -80,10 +80,16 @@ func NewAuthSetter(cfg v1.AuthClientConfig) (authProvider Setter, err error) {
 	return authProvider, nil
 }
 
+// Verifier authenticates a login and returns the verifier for that session.
 type Verifier interface {
-	VerifyLogin(*msg.Login) error
-	VerifyPing(*msg.Ping) error
-	VerifyNewWorkConn(*msg.NewWorkConn) error
+	VerifyLogin(ctx context.Context, m *msg.Login) (SessionVerifier, error)
+}
+
+// SessionVerifier authenticates subsequent messages for a successful login.
+// Its methods may be called concurrently.
+type SessionVerifier interface {
+	VerifyPing(ctx context.Context, m *msg.Ping) error
+	VerifyNewWorkConn(ctx context.Context, m *msg.NewWorkConn) error
 }
 
 type ServerAuth struct {

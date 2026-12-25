@@ -278,12 +278,11 @@ type TokenVerifier interface {
 	Verify(context.Context, string) (*oidc.IDToken, error)
 }
 
+var _ Verifier = (*OidcAuthConsumer)(nil)
+
 type OidcAuthConsumer struct {
 	additionalAuthScopes []v1.AuthScope
-
-	verifier          TokenVerifier
-	mu                sync.RWMutex
-	subjectsFromLogin map[string]struct{}
+	verifier             TokenVerifier
 }
 
 func NewTokenVerifier(cfg v1.AuthOIDCServerConfig) TokenVerifier {
@@ -308,57 +307,66 @@ func NewTokenVerifier(cfg v1.AuthOIDCServerConfig) TokenVerifier {
 
 func NewOidcAuthVerifier(additionalAuthScopes []v1.AuthScope, verifier TokenVerifier) *OidcAuthConsumer {
 	return &OidcAuthConsumer{
-		additionalAuthScopes: additionalAuthScopes,
+		additionalAuthScopes: slices.Clone(additionalAuthScopes),
 		verifier:             verifier,
-		subjectsFromLogin:    make(map[string]struct{}),
 	}
 }
 
-func (auth *OidcAuthConsumer) VerifyLogin(loginMsg *msg.Login) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+func oidcVerifyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, oidcRequestTimeout)
+}
+
+func (auth *OidcAuthConsumer) VerifyLogin(ctx context.Context, loginMsg *msg.Login) (SessionVerifier, error) {
+	ctx, cancel := oidcVerifyContext(ctx)
 	defer cancel()
 
 	token, err := auth.verifier.Verify(ctx, loginMsg.PrivilegeKey)
 	if err != nil {
-		return fmt.Errorf("invalid OIDC token in login: %v", err)
+		return nil, fmt.Errorf("invalid OIDC token in login: %v", err)
 	}
-	auth.mu.Lock()
-	auth.subjectsFromLogin[token.Subject] = struct{}{}
-	auth.mu.Unlock()
-	return nil
+	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeHeartBeats) &&
+		!slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
+		return AlwaysPassVerifier, nil
+	}
+	return &oidcSessionVerifier{consumer: auth, subject: token.Subject}, nil
 }
 
-func (auth *OidcAuthConsumer) verifyPostLoginToken(privilegeKey string) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+var _ SessionVerifier = (*oidcSessionVerifier)(nil)
+
+type oidcSessionVerifier struct {
+	consumer *OidcAuthConsumer
+	subject  string
+}
+
+func (v *oidcSessionVerifier) verifyPostLoginToken(ctx context.Context, scopeName string, privilegeKey string) error {
+	ctx, cancel := oidcVerifyContext(ctx)
 	defer cancel()
 
-	token, err := auth.verifier.Verify(ctx, privilegeKey)
+	token, err := v.consumer.verifier.Verify(ctx, privilegeKey)
 	if err != nil {
-		return fmt.Errorf("invalid OIDC token in ping: %v", err)
+		return fmt.Errorf("invalid OIDC token in %s: %v", scopeName, err)
 	}
-	auth.mu.RLock()
-	_, ok := auth.subjectsFromLogin[token.Subject]
-	auth.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("received different OIDC subject in login and ping. "+
-			"new subject: %s",
-			token.Subject)
+	if token.Subject != v.subject {
+		return fmt.Errorf("received different OIDC subject in login and %s. new subject: %s", scopeName, token.Subject)
 	}
 	return nil
 }
 
-func (auth *OidcAuthConsumer) VerifyPing(pingMsg *msg.Ping) (err error) {
-	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeHeartBeats) {
+func (v *oidcSessionVerifier) VerifyPing(ctx context.Context, pingMsg *msg.Ping) error {
+	if !slices.Contains(v.consumer.additionalAuthScopes, v1.AuthScopeHeartBeats) {
 		return nil
 	}
 
-	return auth.verifyPostLoginToken(pingMsg.PrivilegeKey)
+	return v.verifyPostLoginToken(ctx, "ping", pingMsg.PrivilegeKey)
 }
 
-func (auth *OidcAuthConsumer) VerifyNewWorkConn(newWorkConnMsg *msg.NewWorkConn) (err error) {
-	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
+func (v *oidcSessionVerifier) VerifyNewWorkConn(ctx context.Context, newWorkConnMsg *msg.NewWorkConn) error {
+	if !slices.Contains(v.consumer.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
 		return nil
 	}
 
-	return auth.verifyPostLoginToken(newWorkConnMsg.PrivilegeKey)
+	return v.verifyPostLoginToken(ctx, "NewWorkConn", newWorkConnMsg.PrivilegeKey)
 }
