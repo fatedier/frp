@@ -18,6 +18,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"github.com/fatedier/golib/pool"
 )
 
 // Maximum message size
@@ -25,18 +27,20 @@ const (
 	maxMessageSize = 1024 * 1024 // 1MB
 )
 
-// Format: [length(4 bytes)][data(length bytes)]
-
-// ReadMessage reads a framed message from the reader
+// ReadMessage reads a message prefixed by its 4-byte little-endian length.
 func ReadMessage(r io.Reader) ([]byte, error) {
-	// Read length (4 bytes)
-	var length uint32
-	err := binary.Read(r, binary.LittleEndian, &length)
-	if err != nil {
+	header := pool.GetBuf(4)
+	defer pool.PutBuf(header)
+	return readMessage(r, (*[4]byte)(header), nil)
+}
+
+// readMessage borrows buf for normal packets. Larger messages get a one-off buffer.
+func readMessage(r io.Reader, header *[4]byte, buf []byte) ([]byte, error) {
+	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, fmt.Errorf("read message length error: %w", err)
 	}
 
-	// Check length to prevent DoS
+	length := binary.LittleEndian.Uint32(header[:])
 	if length == 0 {
 		return nil, fmt.Errorf("message length is 0")
 	}
@@ -44,20 +48,20 @@ func ReadMessage(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("message too large: %d > %d", length, maxMessageSize)
 	}
 
-	// Read message data
-	data := make([]byte, length)
-	_, err = io.ReadFull(r, data)
-	if err != nil {
+	if int(length) > cap(buf) {
+		buf = make([]byte, length)
+	}
+	data := buf[:length]
+	if _, err := io.ReadFull(r, data); err != nil {
 		return nil, fmt.Errorf("read message data error: %w", err)
 	}
 
 	return data, nil
 }
 
-// WriteMessage writes a framed message to the writer
+// WriteMessage writes a length prefix and payload in a single write.
 func WriteMessage(w io.Writer, data []byte) error {
-	// Get data length
-	length := uint32(len(data))
+	length := len(data)
 	if length == 0 {
 		return fmt.Errorf("message data length is 0")
 	}
@@ -65,14 +69,19 @@ func WriteMessage(w io.Writer, data []byte) error {
 		return fmt.Errorf("message too large: %d > %d", length, maxMessageSize)
 	}
 
-	// Write length
-	err := binary.Write(w, binary.LittleEndian, length)
-	if err != nil {
-		return fmt.Errorf("write message length error: %w", err)
-	}
+	buf := pool.GetBuf(4 + length)
+	defer pool.PutBuf(buf)
+	return writeFrame(w, buf, data)
+}
 
-	// Write message data
-	_, err = w.Write(data)
+func writeFrame(w io.Writer, buf, data []byte) error {
+	buf = buf[:4+len(data)]
+	binary.LittleEndian.PutUint32(buf, uint32(len(data)))
+	copy(buf[4:], data)
+	n, err := w.Write(buf)
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		return fmt.Errorf("write message data error: %w", err)
 	}
