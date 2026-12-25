@@ -207,17 +207,18 @@ func (f *BoolFuncFlag) String() string {
 }
 
 func (f *BoolFuncFlag) Set(s string) error {
-	f.v = strconv.FormatBool(f.v) == "true"
-
-	if !f.v {
-		if f.FalseFunc != nil {
-			f.FalseFunc()
-		}
-		return nil
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return err
 	}
+	f.v = v
 
-	if f.TrueFunc != nil {
-		f.TrueFunc()
+	if v {
+		if f.TrueFunc != nil {
+			f.TrueFunc()
+		}
+	} else if f.FalseFunc != nil {
+		f.FalseFunc()
 	}
 	return nil
 }
