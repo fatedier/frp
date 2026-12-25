@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia'
+import { defineStore, storeToRefs } from 'pinia'
 import { ref } from 'vue'
 import type { ProxyStatus, ProxyDefinition } from '../types'
 import {
@@ -9,15 +9,18 @@ import {
   updateStoreProxy,
   deleteStoreProxy,
 } from '../api/frpc'
+import { useStoreAvailabilityStore } from './store-availability'
 
 export const useProxyStore = defineStore('proxy', () => {
+  const storeAvailability = useStoreAvailabilityStore()
+  const { storeEnabled, storeChecked } = storeToRefs(storeAvailability)
+
   const proxies = ref<ProxyStatus[]>([])
   const storeProxies = ref<ProxyDefinition[]>([])
-  const storeEnabled = ref(false)
-  const storeChecked = ref(false)
   const loading = ref(false)
   const storeLoading = ref(false)
   const error = ref<string | null>(null)
+  const storeError = ref<string | null>(null)
 
   const fetchStatus = async () => {
     loading.value = true
@@ -32,7 +35,7 @@ export const useProxyStore = defineStore('proxy', () => {
       }
       proxies.value = list
     } catch (err: any) {
-      error.value = err.message
+      error.value = err?.message || 'Failed to fetch status'
       throw err
     } finally {
       loading.value = false
@@ -41,40 +44,57 @@ export const useProxyStore = defineStore('proxy', () => {
 
   const fetchStoreProxies = async () => {
     storeLoading.value = true
+    storeError.value = null
     try {
-      const res = await listStoreProxies()
-      storeProxies.value = res.proxies || []
-      storeEnabled.value = true
-      storeChecked.value = true
-    } catch (err: any) {
-      if (err?.status === 404) {
-        storeEnabled.value = false
+      const res = await storeAvailability.runStoreRequest(
+        () => listStoreProxies(),
+        () => {
+          storeProxies.value = []
+        },
+      )
+      if (res) {
+        storeProxies.value = res.proxies || []
       }
-      storeChecked.value = true
+    } catch (err: any) {
+      storeError.value = err?.message || 'Failed to fetch store proxies'
+      throw err
     } finally {
       storeLoading.value = false
     }
   }
 
   const checkStoreEnabled = async () => {
-    if (storeChecked.value) return storeEnabled.value
-    await fetchStoreProxies()
-    return storeEnabled.value
+    return storeAvailability.ensureStoreEnabled(fetchStoreProxies)
+  }
+
+  const refreshAfterMutation = async (includeStatus = false) => {
+    if (includeStatus) {
+      try {
+        await fetchStatus()
+      } catch {
+        // Preserve error.value without failing a committed store mutation
+      }
+    }
+    try {
+      await fetchStoreProxies()
+    } catch {
+      // Preserve storeError.value without failing a committed store mutation
+    }
   }
 
   const createProxy = async (data: ProxyDefinition) => {
     await createStoreProxy(data)
-    await fetchStoreProxies()
+    await refreshAfterMutation()
   }
 
   const updateProxy = async (name: string, data: ProxyDefinition) => {
     await updateStoreProxy(name, data)
-    await fetchStoreProxies()
+    await refreshAfterMutation()
   }
 
   const deleteProxy = async (name: string) => {
     await deleteStoreProxy(name)
-    await fetchStoreProxies()
+    await refreshAfterMutation()
   }
 
   const toggleProxy = async (name: string, enabled: boolean) => {
@@ -84,8 +104,7 @@ export const useProxyStore = defineStore('proxy', () => {
       block.enabled = enabled
     }
     await updateStoreProxy(name, def)
-    await fetchStatus()
-    await fetchStoreProxies()
+    await refreshAfterMutation(true)
   }
 
   const storeProxyWithStatus = (def: ProxyDefinition): ProxyStatus => {
@@ -99,15 +118,18 @@ export const useProxyStore = defineStore('proxy', () => {
     const remote_addr = remotePort != null ? `:${remotePort}` : ''
     const plugin = block?.plugin?.type || ''
 
-    const status = proxies.value.find((p) => p.name === def.name)
+    const runtimeStatus = enabled
+      ? proxies.value.find((p) => p.name === def.name && p.source === 'store')
+      : undefined
+
     return {
       name: def.name,
       type: def.type,
-      status: !enabled ? 'disabled' : (status?.status || 'waiting'),
-      err: status?.err || '',
-      local_addr: status?.local_addr || local_addr,
-      remote_addr: status?.remote_addr || remote_addr,
-      plugin: status?.plugin || plugin,
+      status: !enabled ? 'disabled' : runtimeStatus?.status || 'waiting',
+      err: runtimeStatus ? runtimeStatus.err : '',
+      local_addr: runtimeStatus?.local_addr || local_addr,
+      remote_addr: runtimeStatus?.remote_addr || remote_addr,
+      plugin: runtimeStatus?.plugin || plugin,
       source: 'store',
     }
   }
@@ -120,6 +142,7 @@ export const useProxyStore = defineStore('proxy', () => {
     loading,
     storeLoading,
     error,
+    storeError,
     fetchStatus,
     fetchStoreProxies,
     checkStoreEnabled,

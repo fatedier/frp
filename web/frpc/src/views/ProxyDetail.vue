@@ -22,6 +22,9 @@
               Source: {{ displaySource }} &middot; Type:
               {{ proxy.type.toUpperCase() }}
             </p>
+            <p v-if="hasShadowedStoreDef" class="source-note">
+              Showing active config proxy; a store definition with this name is currently inactive.
+            </p>
           </div>
           <div v-if="isStore" class="header-actions">
             <ActionButton variant="outline" size="small" @click="handleEdit">
@@ -73,8 +76,14 @@ import ActionButton from '@shared/components/ActionButton.vue'
 import ProxyFormLayout from '../components/proxy-form/ProxyFormLayout.vue'
 import { getProxyConfig, getStoreProxy } from '../api/frpc'
 import { useProxyStore } from '../stores/proxy'
-import { storeProxyToForm } from '../types'
-import type { ProxyStatus, ProxyDefinition, ProxyFormData } from '../types'
+import { isHttpNotFound } from '../stores/store-availability'
+import {
+  getProxyStatusClass,
+  storeProxyToForm,
+  type ProxyStatus,
+  type ProxyDefinition,
+  type ProxyFormData,
+} from '../types'
 
 const route = useRoute()
 const router = useRouter()
@@ -86,52 +95,87 @@ const proxyConfig = ref<ProxyDefinition | null>(null)
 const loading = ref(true)
 const notFound = ref(false)
 const isStore = ref(false)
+const hasShadowedStoreDef = ref(false)
 
 onMounted(async () => {
   try {
-    // Try status API first
     await proxyStore.fetchStatus()
     const found = proxyStore.proxies.find((p) => p.name === proxyName)
 
-    // Try config API (works for any source)
     let configDef: ProxyDefinition | null = null
+    let configErr: any = null
     try {
       configDef = await getProxyConfig(proxyName)
       proxyConfig.value = configDef
-    } catch {
-      // Config not available
-    }
-
-    // Check if proxy is from the store (for Edit/Delete buttons)
-    try {
-      await getStoreProxy(proxyName)
-      isStore.value = true
-    } catch {
-      // Not a store proxy
+    } catch (err: any) {
+      if (!isHttpNotFound(err)) {
+        configErr = err
+      }
     }
 
     if (found) {
+      isStore.value = found.source === 'store'
       proxy.value = found
-    } else if (configDef) {
-      // Proxy not in status (e.g. disabled), build from config definition
-      const block = (configDef as any)[configDef.type]
+      if (!isStore.value) {
+        hasShadowedStoreDef.value = proxyStore.storeProxies.some(
+          (p) => p.name === proxyName,
+        )
+      }
+      if (configErr) {
+        ElMessage.error(
+          'Failed to load proxy config: ' +
+            (configErr?.message || 'Unknown error'),
+        )
+      }
+      return
+    }
+
+    if (configErr) {
+      ElMessage.error(
+        'Failed to load proxy: ' + (configErr?.message || 'Unknown error'),
+      )
+      return
+    }
+
+    // Proxy is not active in runtime status; check store definition
+    let storeDef: ProxyDefinition | null = null
+    try {
+      storeDef = await getStoreProxy(proxyName)
+      isStore.value = true
+    } catch (err: any) {
+      isStore.value = false
+      if (!isHttpNotFound(err)) {
+        ElMessage.error(
+          'Failed to load store proxy: ' + (err?.message || 'Unknown error'),
+        )
+        if (!configDef) {
+          return
+        }
+      }
+    }
+
+    const def = storeDef ?? configDef
+    if (def) {
+      proxyConfig.value = def
+      const block = (def as any)[def.type]
       const localIP = block?.localIP || '127.0.0.1'
       const localPort = block?.localPort
       const enabled = block?.enabled !== false
       proxy.value = {
-        name: configDef.name,
-        type: configDef.type,
+        name: def.name,
+        type: def.type,
         status: enabled ? 'waiting' : 'disabled',
         err: '',
         local_addr: localPort != null ? `${localIP}:${localPort}` : '',
         remote_addr: block?.remotePort != null ? `:${block.remotePort}` : '',
         plugin: block?.plugin?.type || '',
+        source: isStore.value ? 'store' : 'config',
       }
     } else {
       notFound.value = true
     }
   } catch (err: any) {
-    ElMessage.error('Failed to load proxy: ' + err.message)
+    ElMessage.error('Failed to load proxy: ' + (err?.message || 'Unknown error'))
   } finally {
     loading.value = false
   }
@@ -141,13 +185,7 @@ const displaySource = computed(() =>
   isStore.value ? 'store' : 'config',
 )
 
-const statusClass = computed(() => {
-  const s = proxy.value?.status
-  if (s === 'running') return 'running'
-  if (s === 'error') return 'error'
-  if (s === 'disabled') return 'disabled'
-  return 'waiting'
-})
+const statusClass = computed(() => getProxyStatusClass(proxy.value?.status))
 
 const formData = computed((): ProxyFormData | null => {
   if (!proxyConfig.value) return null
@@ -231,6 +269,12 @@ const handleEdit = () => {
   font-size: $font-size-sm;
   color: $color-text-muted;
   margin: 0;
+}
+
+.source-note {
+  font-size: $font-size-xs;
+  color: $color-text-light;
+  margin: $spacing-xs 0 0;
 }
 
 .header-actions {
