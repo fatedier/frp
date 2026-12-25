@@ -2,8 +2,9 @@ package framework
 
 import (
 	"fmt"
-	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sync"
 
 	"github.com/fatedier/frp/test/e2e/framework/consts"
@@ -20,65 +21,120 @@ const (
 	HTTPSimpleServerPort = "HTTPSimpleServerPort"
 )
 
+var mockServerRegex = regexp.MustCompile(`{{-?\s*\.(` +
+	TCPEchoServerPort + "|" + UDPEchoServerPort + "|" + UDSEchoServerAddr + "|" + HTTPSimpleServerPort + `)\s*-?}}`)
+
 type MockServers struct {
-	portAllocator    *port.Allocator
-	udsIndex         int
-	closeOnce        sync.Once
-	tcpEchoServer    server.Server
-	udpEchoServer    server.Server
-	udsEchoServer    server.Server
-	httpSimpleServer server.Server
+	portAllocator *port.Allocator
+	tempDir       string
+	ownsTempDir   bool
+
+	mu        sync.Mutex
+	closeOnce sync.Once
+	servers   map[string]server.Server
 }
 
-func NewMockServers(portAllocator *port.Allocator) *MockServers {
-	s := &MockServers{portAllocator: portAllocator}
-	tcpPort := portAllocator.Get()
-	udpPort := portAllocator.Get()
-	httpPort := portAllocator.Get()
-	s.tcpEchoServer = streamserver.New(streamserver.TCP, streamserver.WithBindPort(tcpPort))
-	s.udpEchoServer = streamserver.New(streamserver.UDP, streamserver.WithBindPort(udpPort))
-	s.httpSimpleServer = httpserver.New(httpserver.WithBindPort(httpPort),
-		httpserver.WithHandler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			_, _ = w.Write([]byte(consts.TestString))
-		})),
-	)
-
-	s.udsIndex = portAllocator.Get()
-	udsAddr := fmt.Sprintf("%s/frp_echo_server_%d.sock", os.TempDir(), s.udsIndex)
-	os.Remove(udsAddr)
-	s.udsEchoServer = streamserver.New(streamserver.Unix, streamserver.WithBindAddr(udsAddr))
-	return s
+func NewMockServers(portAllocator *port.Allocator, tempDir string) *MockServers {
+	return &MockServers{
+		portAllocator: portAllocator,
+		tempDir:       tempDir,
+		servers:       make(map[string]server.Server),
+	}
 }
 
-func (m *MockServers) Run() error {
-	if err := m.tcpEchoServer.Run(); err != nil {
-		return err
+func (m *MockServers) start(name string) (server.Server, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.servers == nil {
+		return nil, fmt.Errorf("mock servers are closed")
 	}
-	if err := m.udpEchoServer.Run(); err != nil {
-		return err
+	if s := m.servers[name]; s != nil {
+		return s, nil
 	}
-	if err := m.udsEchoServer.Run(); err != nil {
-		return err
+
+	var s server.Server
+	if name == UDSEchoServerAddr {
+		addr, err := m.udsAddr()
+		if err != nil {
+			return nil, err
+		}
+		s = streamserver.New(streamserver.Unix, streamserver.WithBindAddr(addr))
+	} else {
+		p := m.portAllocator.Get()
+		if p <= 0 {
+			return nil, fmt.Errorf("can't allocate port for %s", name)
+		}
+		switch name {
+		case TCPEchoServerPort:
+			s = streamserver.New(streamserver.TCP, streamserver.WithBindPort(p))
+		case UDPEchoServerPort:
+			s = streamserver.New(streamserver.UDP, streamserver.WithBindPort(p))
+		case HTTPSimpleServerPort:
+			s = httpserver.New(httpserver.WithBindPort(p), httpserver.WithResponse([]byte(consts.TestString)))
+		default:
+			m.portAllocator.Release(p)
+			return nil, fmt.Errorf("unknown mock server %q", name)
+		}
 	}
-	return m.httpSimpleServer.Run()
+
+	if err := s.Run(); err != nil {
+		m.portAllocator.Release(s.BindPort())
+		return nil, fmt.Errorf("start %s: %w", name, err)
+	}
+	m.servers[name] = s
+	return s, nil
+}
+
+func (m *MockServers) udsAddr() (string, error) {
+	if m.tempDir == "" {
+		dir, err := os.MkdirTemp("", "frp-e2e-*")
+		if err != nil {
+			return "", err
+		}
+		m.tempDir = dir
+		m.ownsTempDir = true
+	}
+
+	addr := filepath.Join(m.tempDir, "uds.sock")
+	// macOS sun_path must have room for a trailing NUL.
+	if len(addr) >= 104 {
+		return "", fmt.Errorf("unix socket path too long: %s", addr)
+	}
+	return addr, nil
+}
+
+func (m *MockServers) addTemplateParams(t string, params map[string]any) error {
+	for _, match := range mockServerRegex.FindAllStringSubmatch(t, -1) {
+		name := match[1]
+		s, err := m.start(name)
+		if err != nil {
+			return err
+		}
+		if name == UDSEchoServerAddr {
+			params[name] = s.BindAddr()
+		} else {
+			params[name] = s.BindPort()
+		}
+	}
+	return nil
 }
 
 func (m *MockServers) Close() {
 	m.closeOnce.Do(func() {
-		m.tcpEchoServer.Close()
-		m.udpEchoServer.Close()
-		m.udsEchoServer.Close()
-		m.httpSimpleServer.Close()
-		os.Remove(m.udsEchoServer.BindAddr())
-		m.portAllocator.Release(m.udsIndex)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for name, s := range m.servers {
+			_ = s.Close()
+			if name == UDSEchoServerAddr {
+				_ = os.Remove(s.BindAddr())
+			} else {
+				m.portAllocator.Release(s.BindPort())
+			}
+		}
+		m.servers = nil
+		if m.ownsTempDir {
+			_ = os.RemoveAll(m.tempDir)
+		}
 	})
-}
-
-func (m *MockServers) GetTemplateParams() map[string]any {
-	ret := make(map[string]any)
-	ret[TCPEchoServerPort] = m.tcpEchoServer.BindPort()
-	ret[UDPEchoServerPort] = m.udpEchoServer.BindPort()
-	ret[UDSEchoServerAddr] = m.udsEchoServer.BindAddr()
-	ret[HTTPSimpleServerPort] = m.httpSimpleServer.BindPort()
-	return ret
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/onsi/ginkgo/v2"
@@ -21,6 +22,24 @@ type Options struct {
 	CurrentNodeIndex  int
 	FromPortIndex     int
 	ToPortIndex       int
+}
+
+func (opt Options) newPortAllocator() *port.Allocator {
+	return port.NewAllocator(opt.FromPortIndex, opt.ToPortIndex, opt.TotalParallelNode, opt.CurrentNodeIndex-1)
+}
+
+var (
+	defaultAllocatorsMu sync.Mutex
+	defaultAllocators   = make(map[Options]*port.Allocator)
+)
+
+func defaultPortAllocator(opt Options) *port.Allocator {
+	defaultAllocatorsMu.Lock()
+	defer defaultAllocatorsMu.Unlock()
+	if defaultAllocators[opt] == nil {
+		defaultAllocators[opt] = opt.newPortAllocator()
+	}
+	return defaultAllocators[opt]
 }
 
 type Framework struct {
@@ -64,12 +83,16 @@ func NewDefaultFramework() *Framework {
 		FromPortIndex:     10000,
 		ToPortIndex:       30000,
 	}
-	return NewFramework(options)
+	return newFramework(defaultPortAllocator(options))
 }
 
 func NewFramework(opt Options) *Framework {
+	return newFramework(opt.newPortAllocator())
+}
+
+func newFramework(allocator *port.Allocator) *Framework {
 	f := &Framework{
-		portAllocator: port.NewAllocator(opt.FromPortIndex, opt.ToPortIndex, opt.TotalParallelNode, opt.CurrentNodeIndex-1),
+		portAllocator: allocator,
 		usedPorts:     make(map[string]int),
 	}
 
@@ -78,7 +101,7 @@ func NewFramework(opt Options) *Framework {
 	return f
 }
 
-// BeforeEach create a temp directory.
+// BeforeEach prepares a fresh directory and lazy mock servers for the spec.
 func (f *Framework) BeforeEach() {
 	f.beforeEachStarted = true
 
@@ -86,25 +109,14 @@ func (f *Framework) BeforeEach() {
 	ExpectNoError(err)
 	f.TempDirectory = dir
 
-	f.mockServers = NewMockServers(f.portAllocator)
-	if err := f.mockServers.Run(); err != nil {
-		Failf("%v", err)
-	}
-
-	params := f.mockServers.GetTemplateParams()
-	for k, v := range params {
-		switch t := v.(type) {
-		case int:
-			f.usedPorts[k] = t
-		default:
-		}
-	}
+	f.mockServers = NewMockServers(f.portAllocator, f.TempDirectory)
 }
 
 func (f *Framework) AfterEach() {
 	if !f.beforeEachStarted {
 		return
 	}
+	f.beforeEachStarted = false
 
 	// stop processor
 	for _, p := range f.serverProcesses {
@@ -125,7 +137,10 @@ func (f *Framework) AfterEach() {
 	f.clientProcesses = nil
 
 	// close default mock servers
-	f.mockServers.Close()
+	if f.mockServers != nil {
+		f.mockServers.Close()
+		f.mockServers = nil
+	}
 
 	// close manual registered mock servers
 	for _, s := range f.servers {
@@ -157,14 +172,9 @@ func (f *Framework) AfterEach() {
 
 var portRegex = regexp.MustCompile(`{{ \.Port.*? }}`)
 
-// RenderPortsTemplate render templates with ports.
-//
-// Local: {{ .Port1 }}
-// Target: {{ .Port2 }}
-//
-// return rendered content and all allocated ports.
-func (f *Framework) genPortsFromTemplates(templates []string) (ports map[string]int, err error) {
-	ports = make(map[string]int)
+// Return partial allocations on error so RenderTemplates can release them.
+func (f *Framework) genPortsFromTemplates(templates []string) (map[string]int, error) {
+	ports := make(map[string]int)
 	for _, t := range templates {
 		arrs := portRegex.FindAllString(t, -1)
 		for _, str := range arrs {
@@ -174,32 +184,31 @@ func (f *Framework) genPortsFromTemplates(templates []string) (ports map[string]
 			ports[str] = 0
 		}
 	}
-	defer func() {
-		if err != nil {
-			for _, port := range ports {
-				f.portAllocator.Release(port)
-			}
-		}
-	}()
-
 	for name := range ports {
 		port := f.portAllocator.GetByName(name)
 		if port <= 0 {
-			return nil, fmt.Errorf("can't allocate port")
+			return ports, fmt.Errorf("can't allocate port for %s", name)
 		}
 		ports[name] = port
 	}
-	return
+	return ports, nil
 }
 
-// RenderTemplates alloc all ports for port names placeholder.
+// RenderTemplates allocates named ports and starts only the referenced mocks.
 func (f *Framework) RenderTemplates(templates []string) (outs []string, ports map[string]int, err error) {
 	ports, err = f.genPortsFromTemplates(templates)
+	defer func(allocated map[string]int) {
+		if err != nil {
+			for _, p := range allocated {
+				f.portAllocator.Release(p)
+			}
+		}
+	}(ports)
 	if err != nil {
-		return
+		return nil, nil, err
 	}
 
-	params := f.mockServers.GetTemplateParams()
+	params := make(map[string]any)
 	for name, port := range ports {
 		params[name] = port
 	}
@@ -209,6 +218,11 @@ func (f *Framework) RenderTemplates(templates []string) (outs []string, ports ma
 	}
 
 	for _, t := range templates {
+		if f.mockServers != nil {
+			if err := f.mockServers.addTemplateParams(t, params); err != nil {
+				return nil, nil, err
+			}
+		}
 		tmpl, err := template.New("frp-e2e").Parse(t)
 		if err != nil {
 			return nil, nil, err
@@ -223,6 +237,17 @@ func (f *Framework) RenderTemplates(templates []string) (outs []string, ports ma
 }
 
 func (f *Framework) PortByName(name string) int {
+	if f.mockServers != nil {
+		switch name {
+		case TCPEchoServerPort, UDPEchoServerPort, HTTPSimpleServerPort:
+			s, err := f.mockServers.start(name)
+			if err != nil {
+				ExpectNoError(err)
+				return 0
+			}
+			return s.BindPort()
+		}
+	}
 	return f.usedPorts[name]
 }
 
