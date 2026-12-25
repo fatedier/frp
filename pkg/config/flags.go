@@ -254,7 +254,8 @@ func RegisterServerConfigFlags(cmd *cobra.Command, c *v1.ServerConfig, opts ...R
 	webServerTLS := v1.TLSConfig{}
 	cmd.PersistentFlags().StringVarP(&webServerTLS.CertFile, "dashboard_tls_cert_file", "", "", "dashboard tls cert file")
 	cmd.PersistentFlags().StringVarP(&webServerTLS.KeyFile, "dashboard_tls_key_file", "", "", "dashboard tls key file")
-	cmd.PersistentFlags().VarP(&BoolFuncFlag{
-		TrueFunc: func() { c.WebServer.TLS = &webServerTLS },
-	}, "dashboard_tls_mode", "", "if enable dashboard tls mode")
+	cmd.PersistentFlags().VarPF(&BoolFuncFlag{
+		TrueFunc:  func() { c.WebServer.TLS = &webServerTLS },
+		FalseFunc: func() { c.WebServer.TLS = nil },
+	}, "dashboard_tls_mode", "", "if enable dashboard tls mode").NoOptDefVal = "true"
 }
