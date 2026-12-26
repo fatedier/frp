@@ -24,8 +24,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fatedier/golib/errors"
-
 	"github.com/fatedier/frp/client/event"
 	"github.com/fatedier/frp/client/health"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -177,7 +175,6 @@ func (pw *Wrapper) Stop() {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 	close(pw.closeCh)
-	close(pw.healthNotifyCh)
 	pw.pxy.Close()
 	if pw.monitor != nil {
 		pw.monitor.Stop()
@@ -243,22 +240,18 @@ func (pw *Wrapper) checkWorker() {
 
 func (pw *Wrapper) statusNormalCallback() {
 	atomic.StoreUint32(&pw.health, 0)
-	_ = errors.PanicToError(func() {
-		select {
-		case pw.healthNotifyCh <- struct{}{}:
-		default:
-		}
-	})
+	select {
+	case pw.healthNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (pw *Wrapper) statusFailedCallback() {
 	atomic.StoreUint32(&pw.health, 1)
-	_ = errors.PanicToError(func() {
-		select {
-		case pw.healthNotifyCh <- struct{}{}:
-		default:
-		}
-	})
+	select {
+	case pw.healthNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (pw *Wrapper) InWorkConn(workConn net.Conn, m *msg.StartWorkConn) {
