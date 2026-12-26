@@ -1,7 +1,7 @@
 package features
 
 import (
-	"crypto/tls"
+	"crypto/ed25519"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	cryptossh "golang.org/x/crypto/ssh"
 
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/test/e2e/framework"
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/mock/server/httpserver"
 	"github.com/fatedier/frp/test/e2e/mock/server/streamserver"
+	"github.com/fatedier/frp/test/e2e/pkg/process"
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 	"github.com/fatedier/frp/test/e2e/pkg/ssh"
 )
@@ -48,6 +51,69 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", ginkgo.Label("v1"), func() {
 
 		framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
 		framework.NewRequestExpect(f).Port(remotePort).Ensure()
+	})
+
+	ginkgo.Context("with sshTunnelGateway.authorizedKeysFile", func() {
+		var (
+			authorized    cryptossh.Signer
+			serverProcess *process.Process
+			sshAddr       string
+			remotePort    int
+		)
+
+		newSigner := func() cryptossh.Signer {
+			ginkgo.GinkgoHelper()
+			_, key, err := ed25519.GenerateKey(nil)
+			framework.ExpectNoError(err)
+			signer, err := cryptossh.NewSignerFromKey(key)
+			framework.ExpectNoError(err)
+			return signer
+		}
+
+		ginkgo.BeforeEach(func() {
+			authorized = newSigner()
+			keysFile := f.WriteTempFile("authorized_keys", string(cryptossh.MarshalAuthorizedKey(authorized.PublicKey())))
+			hostKeyPath := filepath.Join(f.TempDirectory, "autogen_ssh_key")
+			sshPort := f.AllocPort()
+			sshAddr = fmt.Sprintf("127.0.0.1:%d", sshPort)
+			remotePort = f.AllocPort()
+			serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
+			sshTunnelGateway.bindPort = %d
+			sshTunnelGateway.autoGenPrivateKeyPath = %q
+			sshTunnelGateway.authorizedKeysFile = %q
+			`, sshPort, hostKeyPath, keysFile)
+
+			serverProcess, _ = f.RunProcesses(serverConf, nil)
+			framework.ExpectNoError(framework.WaitForTCPReady(sshAddr, 5*time.Second))
+			gomega.Expect(hostKeyPath).To(gomega.BeARegularFile())
+		})
+
+		newClient := func(opts ...ssh.TunnelClientOption) *ssh.TunnelClient {
+			return ssh.NewTunnelClient(
+				fmt.Sprintf("127.0.0.1:%d", f.PortByName(framework.TCPEchoServerPort)),
+				sshAddr, fmt.Sprintf("tcp --remote-port %d", remotePort), opts...,
+			)
+		}
+
+		ginkgo.It("forwards TCP traffic with an authorized key", func() {
+			tc := newClient(ssh.WithAuthMethods(cryptossh.PublicKeys(authorized)))
+			defer tc.Close()
+			framework.ExpectNoError(tc.Start())
+			framework.ExpectNoError(serverProcess.WaitForOutput(tunnelReady, 1, 5*time.Second))
+			framework.NewRequestExpect(f).Port(remotePort).Ensure()
+		})
+
+		ginkgo.It("rejects an unauthorized key", func() {
+			tc := newClient(ssh.WithAuthMethods(cryptossh.PublicKeys(newSigner())))
+			defer tc.Close()
+			gomega.Expect(tc.Start()).To(gomega.MatchError(gomega.ContainSubstring("unable to authenticate")))
+		})
+
+		ginkgo.It("rejects anonymous clients", func() {
+			tc := newClient()
+			defer tc.Close()
+			gomega.Expect(tc.Start()).To(gomega.MatchError(gomega.ContainSubstring("unable to authenticate")))
+		})
 	})
 
 	ginkgo.It("http", func() {
@@ -101,7 +167,8 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", ginkgo.Label("v1"), func() {
 		framework.ExpectNoError(tc.Start())
 		defer tc.Close()
 
-		tlsConfig, err := transport.NewServerTLSConfig("", "", "")
+		certFile, keyFile, clientTLS := setupServerTLS(f, testDomain)
+		tlsConfig, err := transport.NewServerTLSConfig(certFile, keyFile, "")
 		framework.ExpectNoError(err)
 		localServer := httpserver.New(
 			httpserver.WithBindPort(localPort),
@@ -114,10 +181,7 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", ginkgo.Label("v1"), func() {
 		framework.NewRequestExpect(f).
 			Port(vhostPort).
 			RequestModify(func(r *request.Request) {
-				r.HTTPS().HTTPHost(testDomain).TLSConfig(&tls.Config{
-					ServerName:         testDomain,
-					InsecureSkipVerify: true,
-				})
+				r.HTTPS().HTTPHost(testDomain).TLSConfig(clientTLS)
 			}).
 			ExpectResp([]byte("test")).
 			Ensure()

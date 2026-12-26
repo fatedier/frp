@@ -39,9 +39,9 @@ var _ = ginkgo.Describe("[Feature: Metrics Server]", ginkgo.Label("v1"), func() 
 	// A single connected client must produce exactly one event, including when
 	// both listeners expose /metrics. Checking names alone would also pass with
 	// registered collectors that never receive business events.
-	expectBusinessMetrics := func(port int) {
+	expectBusinessMetrics := func(r *request.Request) {
 		gomega.Eventually(func() bool {
-			resp, err := metricsRequest(port, "/metrics", true).Do()
+			resp, err := r.Do()
 			return err == nil && resp.Code == http.StatusOK &&
 				strings.Contains(string(resp.Content), "\nfrp_server_client_counts 1\n")
 		}, 5*time.Second, 50*time.Millisecond).Should(gomega.BeTrue())
@@ -49,10 +49,8 @@ var _ = ginkgo.Describe("[Feature: Metrics Server]", ginkgo.Label("v1"), func() 
 
 	// frpc serves Go runtime metrics only; no process, business or handler
 	// instrumentation metrics may appear there, on any platform.
-	expectRuntimeMetrics := func(port int) {
-		framework.NewRequestExpect(f).Request(metricsRequest(port, "/metrics", false)).
-			Ensure(framework.ExpectResponseCode(http.StatusUnauthorized))
-		framework.NewRequestExpect(f).Request(metricsRequest(port, "/metrics", true)).Ensure(func(resp *request.Response) bool {
+	expectRuntimeMetrics := func(r *request.Request) {
+		framework.NewRequestExpect(f).Request(r).Ensure(func(resp *request.Response) bool {
 			body := string(resp.Content)
 			return resp.Code == http.StatusOK &&
 				strings.Contains(body, "go_goroutines") &&
@@ -91,7 +89,7 @@ webServer.password = "admin-secret"
 		serverConf := consts.DefaultServerConfig + metricsServerConfig(port, false) + fmt.Sprintf("\nwebServer.port = %d\n", f.AllocPort())
 		f.RunProcesses(serverConf, []string{consts.DefaultClientConfig})
 		framework.NewRequestExpect(f).Request(metricsRequest(port, "/metrics", false)).Ensure(framework.ExpectResponseCode(http.StatusUnauthorized))
-		expectBusinessMetrics(port)
+		expectBusinessMetrics(metricsRequest(port, "/metrics", true))
 	})
 
 	ginkgo.It("requires opt-in and authentication for pprof and excludes cmdline", func() {
@@ -116,8 +114,27 @@ webServer.password = "admin-secret"
 		for _, port := range []int{serverPort, clientPort} {
 			framework.NewRequestExpect(f).Request(metricsRequest(port, "/healthz", false)).Ensure(framework.ExpectResponseCode(http.StatusOK))
 		}
-		expectBusinessMetrics(serverPort)
-		expectRuntimeMetrics(clientPort)
+		expectBusinessMetrics(metricsRequest(serverPort, "/metrics", true))
+		framework.NewRequestExpect(f).Request(metricsRequest(clientPort, "/metrics", false)).
+			Ensure(framework.ExpectResponseCode(http.StatusUnauthorized))
+		expectRuntimeMetrics(metricsRequest(clientPort, "/metrics", true))
+	})
+
+	ginkgo.It("serves frps and frpc metrics over authenticated HTTPS", func() {
+		serverPort, clientPort := f.AllocPort(), f.AllocPort()
+		certFile, keyFile, clientTLS := setupServerTLS(f, "127.0.0.1")
+		tlsConfig := fmt.Sprintf(`
+metricsServer.tls.certFile = %q
+metricsServer.tls.keyFile = %q
+`, certFile, keyFile)
+		f.RunProcesses(consts.DefaultServerConfig+metricsServerConfig(serverPort, false)+tlsConfig,
+			[]string{consts.DefaultClientConfig + metricsServerConfig(clientPort, false) + tlsConfig})
+
+		for _, port := range []int{serverPort, clientPort} {
+			expectTLSAndBasicAuth(port, "/metrics", clientTLS)
+		}
+		expectBusinessMetrics(metricsRequest(serverPort, "/metrics", true).HTTPS().TLSConfig(clientTLS).Body(nil))
+		expectRuntimeMetrics(metricsRequest(clientPort, "/metrics", true).HTTPS().TLSConfig(clientTLS).Body(nil))
 	})
 
 	ginkgo.It("collects once when both metrics endpoints are enabled", func() {
@@ -129,8 +146,8 @@ webServer.user = "monitor"
 webServer.password = "secret"
 `, webPort)
 		f.RunProcesses(serverConf, []string{consts.DefaultClientConfig})
-		expectBusinessMetrics(metricsPort)
-		expectBusinessMetrics(webPort)
+		expectBusinessMetrics(metricsRequest(metricsPort, "/metrics", true))
+		expectBusinessMetrics(metricsRequest(webPort, "/metrics", true))
 		framework.NewRequestExpect(f).Request(metricsRequest(webPort, "/api/serverinfo", true)).Ensure(func(resp *request.Response) bool {
 			var info model.ServerInfoResp
 			return resp.Code == http.StatusOK && json.Unmarshal(resp.Content, &info) == nil && info.ClientCounts == 1

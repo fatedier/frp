@@ -8,25 +8,39 @@ import (
 )
 
 type TunnelClient struct {
-	localAddr string
-	sshServer string
-	commands  string
+	localAddr   string
+	sshServer   string
+	commands    string
+	authMethods []ssh.AuthMethod
 
 	sshConn *ssh.Client
 	ln      net.Listener
 }
 
-func NewTunnelClient(localAddr string, sshServer string, commands string) *TunnelClient {
-	return &TunnelClient{
+type TunnelClientOption func(*TunnelClient)
+
+func WithAuthMethods(methods ...ssh.AuthMethod) TunnelClientOption {
+	return func(c *TunnelClient) {
+		c.authMethods = methods
+	}
+}
+
+func NewTunnelClient(localAddr, sshServer, commands string, opts ...TunnelClientOption) *TunnelClient {
+	c := &TunnelClient{
 		localAddr: localAddr,
 		sshServer: sshServer,
 		commands:  commands,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 func (c *TunnelClient) Start() error {
 	config := &ssh.ClientConfig{
 		User:            "v0",
+		Auth:            c.authMethods,
 		HostKeyCallback: func(string, net.Addr, ssh.PublicKey) error { return nil },
 	}
 
