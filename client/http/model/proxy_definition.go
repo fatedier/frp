@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"strings"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
@@ -22,35 +21,16 @@ type ProxyDefinition struct {
 }
 
 func (p *ProxyDefinition) Validate(pathName string, isUpdate bool) error {
-	if strings.TrimSpace(p.Name) == "" {
-		return fmt.Errorf("proxy name is required")
-	}
-	if !IsProxyType(p.Type) {
-		return fmt.Errorf("invalid proxy type: %s", p.Type)
-	}
-	if isUpdate && pathName != "" && pathName != p.Name {
-		return fmt.Errorf("proxy name in URL must match name in body")
-	}
-
-	_, blockType, blockCount := p.activeBlock()
-	if blockCount != 1 {
-		return fmt.Errorf("exactly one proxy type block is required")
-	}
-	if blockType != p.Type {
-		return fmt.Errorf("proxy type block %q does not match type %q", blockType, p.Type)
-	}
-	return nil
+	return validateDefinition("proxy", p.Name, p.Type, pathName, isUpdate, IsProxyType, p.activeBlock)
 }
 
 func (p *ProxyDefinition) ToConfigurer() (v1.ProxyConfigurer, error) {
-	block, _, _ := p.activeBlock()
-	if block == nil {
-		return nil, fmt.Errorf("exactly one proxy type block is required")
+	cfg := p.activeBlock().cfg
+	if cfg == nil {
+		return nil, blockCountError("proxy")
 	}
-
-	cfg := block
-	cfg.GetBaseConfig().Name = p.Name
-	cfg.GetBaseConfig().Type = p.Type
+	base := cfg.GetBaseConfig()
+	base.Name, base.Type = p.Name, p.Type
 	return cfg, nil
 }
 
@@ -60,11 +40,7 @@ func ProxyDefinitionFromConfigurer(cfg v1.ProxyConfigurer) (ProxyDefinition, err
 	}
 
 	base := cfg.GetBaseConfig()
-	payload := ProxyDefinition{
-		Name: base.Name,
-		Type: base.Type,
-	}
-
+	payload := ProxyDefinition{Name: base.Name, Type: base.Type}
 	switch c := cfg.(type) {
 	case *v1.TCPProxyConfig:
 		payload.TCP = c
@@ -89,53 +65,32 @@ func ProxyDefinitionFromConfigurer(cfg v1.ProxyConfigurer) (ProxyDefinition, err
 	return payload, nil
 }
 
-func (p *ProxyDefinition) activeBlock() (v1.ProxyConfigurer, string, int) {
-	count := 0
-	var block v1.ProxyConfigurer
-	var blockType string
-
+func (p *ProxyDefinition) activeBlock() (block definitionBlock[v1.ProxyConfigurer]) {
 	if p.TCP != nil {
-		count++
-		block = p.TCP
-		blockType = "tcp"
+		block.add("tcp", p.TCP)
 	}
 	if p.UDP != nil {
-		count++
-		block = p.UDP
-		blockType = "udp"
+		block.add("udp", p.UDP)
 	}
 	if p.HTTP != nil {
-		count++
-		block = p.HTTP
-		blockType = "http"
+		block.add("http", p.HTTP)
 	}
 	if p.HTTPS != nil {
-		count++
-		block = p.HTTPS
-		blockType = "https"
+		block.add("https", p.HTTPS)
 	}
 	if p.TCPMux != nil {
-		count++
-		block = p.TCPMux
-		blockType = "tcpmux"
+		block.add("tcpmux", p.TCPMux)
 	}
 	if p.STCP != nil {
-		count++
-		block = p.STCP
-		blockType = "stcp"
+		block.add("stcp", p.STCP)
 	}
 	if p.SUDP != nil {
-		count++
-		block = p.SUDP
-		blockType = "sudp"
+		block.add("sudp", p.SUDP)
 	}
 	if p.XTCP != nil {
-		count++
-		block = p.XTCP
-		blockType = "xtcp"
+		block.add("xtcp", p.XTCP)
 	}
-
-	return block, blockType, count
+	return block
 }
 
 func IsProxyType(typ string) bool {
