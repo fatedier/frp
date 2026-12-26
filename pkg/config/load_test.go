@@ -179,7 +179,7 @@ remotePort = 6000
 
 	proxyStr += `unknown = "unknown"`
 	err = LoadConfigure([]byte(proxyStr), &clientCfg, true)
-	require.Error(err)
+	require.ErrorContains(err, "decode proxy at index 0: unmarshal ProxyConfig error:")
 
 	visitorStr := `
 serverPort = 7000
@@ -195,7 +195,7 @@ serverName = "server"
 
 	visitorStr += `unknown = "unknown"`
 	err = LoadConfigure([]byte(visitorStr), &clientCfg, true)
-	require.Error(err)
+	require.ErrorContains(err, "decode visitor at index 0: unmarshal VisitorConfig error:")
 
 	pluginStr := `
 serverPort = 7000
@@ -323,6 +323,14 @@ proxies:
 	require.Len(clientCfg.Proxies, 1)
 	require.Equal("test", clientCfg.Proxies[0].ProxyConfigurer.GetBaseConfig().Name)
 	require.Equal("stcp", clientCfg.Proxies[0].ProxyConfigurer.GetBaseConfig().Type)
+}
+
+func TestClientConfigurersNilSlices(t *testing.T) {
+	require.Nil(t, CompleteProxyConfigurers(nil))
+	require.Nil(t, CompleteVisitorConfigurers(nil))
+	proxies, visitors := FilterClientConfigurers(nil, nil, nil)
+	require.Equal(t, []v1.ProxyConfigurer{}, proxies)
+	require.Equal(t, []v1.VisitorConfigurer{}, visitors)
 }
 
 func TestFilterClientConfigurers_PreserveRawNamesAndNoMutation(t *testing.T) {
@@ -475,24 +483,29 @@ func TestFilterClientConfigurers_FilterByStartAndEnabled(t *testing.T) {
 	proxyDropByEnabled.Enabled = &disabled
 
 	common := &v1.ClientCommonConfig{
-		Start: []string{"keep"},
+		Start: []string{"keep", "drop-by-enabled"},
 	}
 
+	visitorKeep := &v1.STCPVisitorConfig{}
+	visitorKeep.Name = "keep"
+	visitorDisabled := &v1.STCPVisitorConfig{}
+	visitorDisabled.Name = "drop-by-enabled"
+	visitorDisabled.Enabled = &disabled
 	proxies, visitors := FilterClientConfigurers(common, []v1.ProxyConfigurer{
 		proxyKeep,
 		proxyDropByStart,
 		proxyDropByEnabled,
-	}, nil)
-	require.Len(visitors, 0)
+	}, []v1.VisitorConfigurer{visitorKeep, &v1.STCPVisitorConfig{}, visitorDisabled})
+	require.Equal([]v1.VisitorConfigurer{visitorKeep}, visitors)
 	require.Len(proxies, 1)
 	require.Equal("keep", proxies[0].GetBaseConfig().Name)
 }
 
 func TestLoadClientConfigResult_DuplicateNames(t *testing.T) {
 	tests := []struct {
-		name      string
-		content   string
-		errSubstr string
+		name    string
+		content string
+		wantErr string
 	}{
 		{
 			name: "duplicate proxy names",
@@ -512,7 +525,7 @@ type = "tcp"
 localPort = 3306
 remotePort = 6001
 `,
-			errSubstr: "proxy name [dup] is duplicated",
+			wantErr: "proxy name [dup] is duplicated",
 		},
 		{
 			name: "duplicate visitor names",
@@ -534,7 +547,15 @@ serverName = "b"
 secretKey = "secret"
 bindPort = 9002
 `,
-			errSubstr: "visitor name [dup] is duplicated",
+			wantErr: "visitor name [dup] is duplicated",
+		},
+		{
+			name: "proxy duplicates take precedence",
+			content: `
+proxies = [{name = "p", type = "tcp"}, {name = "p", type = "tcp"}]
+visitors = [{name = "v", type = "stcp"}, {name = "v", type = "stcp"}]
+`,
+			wantErr: "proxy name [p] is duplicated",
 		},
 		{
 			name: "unique names",
@@ -584,10 +605,10 @@ bindPort = 9001
 			require.NoError(os.WriteFile(path, []byte(tc.content), 0o600))
 
 			_, err := LoadClientConfigResult(path, false)
-			if tc.errSubstr == "" {
+			if tc.wantErr == "" {
 				require.NoError(err)
 			} else {
-				require.ErrorContains(err, tc.errSubstr)
+				require.EqualError(err, tc.wantErr)
 			}
 		})
 	}

@@ -423,41 +423,40 @@ func LoadClientConfig(path string, strict bool) (
 // keyed by name in the config sources, so a duplicate would otherwise be silently
 // overwritten and never started, with no error or log.
 func validateNoDuplicateNames(proxies []v1.ProxyConfigurer, visitors []v1.VisitorConfigurer) error {
-	proxyNames := make(map[string]struct{}, len(proxies))
-	for _, p := range proxies {
-		name := p.GetBaseConfig().Name
-		if _, ok := proxyNames[name]; ok {
-			return fmt.Errorf("proxy name [%s] is duplicated", name)
-		}
-		proxyNames[name] = struct{}{}
+	if err := validateUniqueNames(proxies, "proxy", proxyName); err != nil {
+		return err
 	}
+	return validateUniqueNames(visitors, "visitor", visitorName)
+}
 
-	visitorNames := make(map[string]struct{}, len(visitors))
-	for _, v := range visitors {
-		name := v.GetBaseConfig().Name
-		if _, ok := visitorNames[name]; ok {
-			return fmt.Errorf("visitor name [%s] is duplicated", name)
+func proxyName(c v1.ProxyConfigurer) string     { return c.GetBaseConfig().Name }
+func visitorName(c v1.VisitorConfigurer) string { return c.GetBaseConfig().Name }
+
+func validateUniqueNames[T any](configs []T, kind string, nameOf func(T) string) error {
+	names := make(map[string]struct{}, len(configs))
+	for _, c := range configs {
+		name := nameOf(c)
+		if _, ok := names[name]; ok {
+			return fmt.Errorf("%s name [%s] is duplicated", kind, name)
 		}
-		visitorNames[name] = struct{}{}
+		names[name] = struct{}{}
 	}
-
 	return nil
 }
 
 func CompleteProxyConfigurers(proxies []v1.ProxyConfigurer) []v1.ProxyConfigurer {
-	proxyCfgs := proxies
-	for _, c := range proxyCfgs {
-		c.Complete()
-	}
-	return proxyCfgs
+	return completeConfigurers(proxies)
 }
 
 func CompleteVisitorConfigurers(visitors []v1.VisitorConfigurer) []v1.VisitorConfigurer {
-	visitorCfgs := visitors
-	for _, c := range visitorCfgs {
+	return completeConfigurers(visitors)
+}
+
+func completeConfigurers[T interface{ Complete() }](configs []T) []T {
+	for _, c := range configs {
 		c.Complete()
 	}
-	return visitorCfgs
+	return configs
 }
 
 func FilterClientConfigurers(
@@ -465,36 +464,30 @@ func FilterClientConfigurers(
 	proxies []v1.ProxyConfigurer,
 	visitors []v1.VisitorConfigurer,
 ) ([]v1.ProxyConfigurer, []v1.VisitorConfigurer) {
-	if common == nil {
-		common = &v1.ClientCommonConfig{}
-	}
-
-	proxyCfgs := proxies
-	visitorCfgs := visitors
-
 	// Filter by start across merged configurers from all sources.
 	// For example, store entries are also filtered by this set.
-	if len(common.Start) > 0 {
+	if common != nil && len(common.Start) > 0 {
 		startSet := sets.New(common.Start...)
-		proxyCfgs = lo.Filter(proxyCfgs, func(c v1.ProxyConfigurer, _ int) bool {
-			return startSet.Has(c.GetBaseConfig().Name)
-		})
-		visitorCfgs = lo.Filter(visitorCfgs, func(c v1.VisitorConfigurer, _ int) bool {
-			return startSet.Has(c.GetBaseConfig().Name)
-		})
+		proxies = filterByStart(proxies, startSet, proxyName)
+		visitors = filterByStart(visitors, startSet, visitorName)
 	}
 
-	// Filter by enabled field in each proxy
-	// nil or true means enabled, false means disabled
-	proxyCfgs = lo.Filter(proxyCfgs, func(c v1.ProxyConfigurer, _ int) bool {
-		enabled := c.GetBaseConfig().Enabled
+	proxies = filterEnabled(proxies, func(c v1.ProxyConfigurer) *bool { return c.GetBaseConfig().Enabled })
+	visitors = filterEnabled(visitors, func(c v1.VisitorConfigurer) *bool { return c.GetBaseConfig().Enabled })
+	return proxies, visitors
+}
+
+func filterByStart[T any](configs []T, start sets.Set[string], nameOf func(T) string) []T {
+	return lo.Filter(configs, func(c T, _ int) bool {
+		return start.Has(nameOf(c))
+	})
+}
+
+func filterEnabled[T any](configs []T, enabledOf func(T) *bool) []T {
+	return lo.Filter(configs, func(c T, _ int) bool {
+		enabled := enabledOf(c)
 		return enabled == nil || *enabled
 	})
-	visitorCfgs = lo.Filter(visitorCfgs, func(c v1.VisitorConfigurer, _ int) bool {
-		enabled := c.GetBaseConfig().Enabled
-		return enabled == nil || *enabled
-	})
-	return proxyCfgs, visitorCfgs
 }
 
 func LoadAdditionalClientConfigs(paths []string, isLegacyFormat bool, strict bool) ([]v1.ProxyConfigurer, []v1.VisitorConfigurer, error) {

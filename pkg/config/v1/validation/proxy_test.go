@@ -22,6 +22,30 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
 
+func TestValidateProxyConfigurerTypes(t *testing.T) {
+	for _, typ := range []v1.ProxyType{v1.ProxyTypeTCP, v1.ProxyTypeUDP, v1.ProxyTypeSTCP, v1.ProxyTypeXTCP, v1.ProxyTypeSUDP} {
+		cfg := v1.NewProxyConfigurerByType(typ)
+		cfg.Complete()
+		cfg.GetBaseConfig().Name = "test"
+		require.NoError(t, ValidateProxyConfigurerForClient(cfg), typ)
+		require.NoError(t, ValidateProxyConfigurerForServer(cfg, nil), typ)
+	}
+
+	for _, typ := range []v1.ProxyType{v1.ProxyTypeHTTP, v1.ProxyTypeHTTPS} {
+		cfg := v1.NewProxyConfigurerByType(typ)
+		cfg.Complete()
+		cfg.GetBaseConfig().Name = "test"
+		require.EqualError(t, ValidateProxyConfigurerForClient(cfg), "subdomain and custom domains should not be both empty", typ)
+	}
+
+	unknown := &struct{ v1.TCPProxyConfig }{}
+	unknown.Complete()
+	require.EqualError(t, ValidateProxyConfigurerForClient(unknown), "name should not be empty")
+	unknown.Name = "test"
+	require.EqualError(t, ValidateProxyConfigurerForClient(unknown), "unknown proxy config type")
+	require.EqualError(t, ValidateProxyConfigurerForServer(unknown, nil), "unknown proxy config type")
+}
+
 func TestValidateDomainConfigForServerRejectsSubdomainHostCaseInsensitively(t *testing.T) {
 	tests := []struct {
 		name          string
