@@ -17,6 +17,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/cipher"
 	"fmt"
 	"io"
@@ -35,6 +36,8 @@ import (
 	"github.com/fatedier/frp/pkg/transport"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
+
+var xtcpQUICAcceptMinTimeout = 30 * time.Second
 
 func init() {
 	RegisterProxyFactory(reflect.TypeFor[*v1.XTCPProxyConfig](), NewXTCPProxy)
@@ -197,6 +200,13 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 	}
 }
 
+func (pxy *XTCPProxy) quicAcceptTimeout() time.Duration {
+	if pxy.clientCfg == nil {
+		return xtcpQUICAcceptMinTimeout
+	}
+	return max(xtcpQUICAcceptMinTimeout, time.Duration(pxy.clientCfg.Transport.DialServerTimeout)*time.Second)
+}
+
 func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) error {
 	xl := pxy.xl
 	defer listenConn.Close()
@@ -207,19 +217,24 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 		return err
 	}
 	tlsConfig.NextProtos = []string{"frp"}
-	quicListener, err := quic.Listen(listenConn, tlsConfig,
-		&quic.Config{
-			MaxIdleTimeout:     time.Duration(pxy.clientCfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-			MaxIncomingStreams: int64(pxy.clientCfg.Transport.QUIC.MaxIncomingStreams),
-			KeepAlivePeriod:    time.Duration(pxy.clientCfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-		},
-	)
+	quicCfg := &quic.Config{}
+	if pxy.clientCfg != nil {
+		opts := pxy.clientCfg.Transport.QUIC
+		quicCfg.MaxIdleTimeout = time.Duration(opts.MaxIdleTimeout) * time.Second
+		quicCfg.MaxIncomingStreams = int64(opts.MaxIncomingStreams)
+		quicCfg.KeepAlivePeriod = time.Duration(opts.KeepalivePeriod) * time.Second
+	}
+	quicListener, err := quic.Listen(listenConn, tlsConfig, quicCfg)
 	if err != nil {
 		xl.Warnf("listen quic error: %v", err)
 		return err
 	}
+	defer quicListener.Close()
+
 	// only accept one connection from raddr
-	c, err := quicListener.Accept(pxy.ctx)
+	acceptCtx, cancel := context.WithTimeout(pxy.ctx, pxy.quicAcceptTimeout())
+	c, err := quicListener.Accept(acceptCtx)
+	cancel()
 	if err != nil {
 		xl.Errorf("quic accept connection error: %v", err)
 		return err

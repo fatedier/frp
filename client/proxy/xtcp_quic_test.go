@@ -107,6 +107,136 @@ func TestListenByQUICAcceptsOnlyExpectedRemoteAddr(t *testing.T) {
 	})
 }
 
+func TestXTCPQUICAcceptTimeout(t *testing.T) {
+	tests := []struct {
+		name      string
+		clientCfg *v1.ClientCommonConfig
+		expected  time.Duration
+	}{
+		{
+			name:      "nil client config falls back to minimum",
+			clientCfg: nil,
+			expected:  30 * time.Second,
+		},
+		{
+			name:      "zero dial timeout falls back to minimum",
+			clientCfg: &v1.ClientCommonConfig{},
+			expected:  30 * time.Second,
+		},
+		{
+			name: "negative dial timeout falls back to minimum",
+			clientCfg: &v1.ClientCommonConfig{
+				Transport: v1.ClientTransportConfig{DialServerTimeout: -5},
+			},
+			expected: 30 * time.Second,
+		},
+		{
+			name: "shorter dial timeout uses minimum",
+			clientCfg: &v1.ClientCommonConfig{
+				Transport: v1.ClientTransportConfig{DialServerTimeout: 10},
+			},
+			expected: 30 * time.Second,
+		},
+		{
+			name: "longer dial timeout overrides minimum",
+			clientCfg: &v1.ClientCommonConfig{
+				Transport: v1.ClientTransportConfig{DialServerTimeout: 45},
+			},
+			expected: 45 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pxy := &XTCPProxy{BaseProxy: &BaseProxy{clientCfg: tc.clientCfg}}
+			require.Equal(t, tc.expected, pxy.quicAcceptTimeout())
+		})
+	}
+}
+
+func TestListenByQUICAcceptTimeoutAndEstablishedSession(t *testing.T) {
+	t.Run("returns deadline exceeded and closes socket when peer never dials", func(t *testing.T) {
+		origTimeout := xtcpQUICAcceptMinTimeout
+		xtcpQUICAcceptMinTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { xtcpQUICAcceptMinTimeout = origTimeout })
+
+		pxy, cancel := newQUICTestProxy(t, 0)
+		defer cancel()
+
+		listenConn := listenUDP4(t)
+		expectedPeer := listenUDP4(t)
+		raddr := expectedPeer.LocalAddr().(*net.UDPAddr)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- pxy.listenByQUIC(listenConn, raddr, &msg.StartWorkConn{})
+		}()
+
+		select {
+		case err := <-errCh:
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenByQUIC did not return after accept timeout")
+		}
+
+		_, err := listenConn.WriteToUDP([]byte("probe"), raddr)
+		require.ErrorIs(t, err, net.ErrClosed)
+	})
+
+	t.Run("established connection survives past initial accept timeout", func(t *testing.T) {
+		origTimeout := xtcpQUICAcceptMinTimeout
+		xtcpQUICAcceptMinTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { xtcpQUICAcceptMinTimeout = origTimeout })
+
+		echoAddr := startTCPEchoServer(t)
+		pxy, cancel := newQUICTestProxy(t, echoAddr.Port)
+		defer cancel()
+
+		listenConn := listenUDP4(t)
+		visitorConn := listenUDP4(t)
+		raddr := visitorConn.LocalAddr().(*net.UDPAddr)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- pxy.listenByQUIC(listenConn, raddr, &msg.StartWorkConn{})
+		}()
+
+		clientConn := dialQUICTest(pxy.ctx, t, visitorConn, listenConn.LocalAddr())
+
+		// Wait past the initial accept timeout; the accepted session must stay alive.
+		select {
+		case err := <-errCh:
+			t.Fatalf("listenByQUIC exited prematurely after accept timeout: %v", err)
+		case <-time.After(400 * time.Millisecond):
+		}
+
+		streamCtx, streamCancel := context.WithTimeout(pxy.ctx, 5*time.Second)
+		defer streamCancel()
+		stream, err := clientConn.OpenStreamSync(streamCtx)
+		require.NoError(t, err)
+		payload := []byte("after-accept-timeout")
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+
+		buf := make([]byte, len(payload))
+		_, err = io.ReadFull(stream, buf)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf)
+		require.NoError(t, stream.Close())
+
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenByQUIC did not return after context cancellation")
+		}
+
+		_, err = listenConn.WriteToUDP([]byte("probe"), raddr)
+		require.ErrorIs(t, err, net.ErrClosed)
+	})
+}
+
 func newQUICTestProxy(t *testing.T, localPort int) (*XTCPProxy, context.CancelFunc) {
 	t.Helper()
 
