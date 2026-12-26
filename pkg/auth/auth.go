@@ -16,11 +16,29 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 )
+
+var tokenSourceResolveTimeout = 10 * time.Second
+
+func resolveTokenSource(source *v1.ValueSource) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), tokenSourceResolveTimeout)
+	defer cancel()
+
+	token, err := source.Resolve(ctx)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
+		return "", err
+	}
+	return token, nil
+}
 
 type Setter interface {
 	SetLogin(*msg.Login) error
@@ -45,7 +63,7 @@ func BuildClientAuth(cfg *v1.AuthClientConfig) (*ClientAuth, error) {
 	}
 	resolved := *cfg
 	if resolved.Method == v1.AuthMethodToken && resolved.TokenSource != nil {
-		token, err := resolved.TokenSource.Resolve(context.Background())
+		token, err := resolveTokenSource(resolved.TokenSource)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve auth.tokenSource: %w", err)
 		}
@@ -109,7 +127,7 @@ func BuildServerAuth(cfg *v1.AuthServerConfig) (*ServerAuth, error) {
 	}
 	resolved := *cfg
 	if resolved.Method == v1.AuthMethodToken && resolved.TokenSource != nil {
-		token, err := resolved.TokenSource.Resolve(context.Background())
+		token, err := resolveTokenSource(resolved.TokenSource)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve auth.tokenSource: %w", err)
 		}
