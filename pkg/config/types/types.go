@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -83,8 +84,13 @@ func (q *BandwidthQuantity) UnmarshalString(s string) error {
 		return err
 	}
 
+	byteCount := f * float64(base)
+	if math.IsNaN(byteCount) || byteCount < math.MinInt64 || byteCount >= 1<<63 {
+		return fmt.Errorf("bandwidth %q is out of range", s)
+	}
+
 	q.s = s
-	q.i = int64(f * float64(base))
+	q.i = int64(byteCount)
 	return nil
 }
 
