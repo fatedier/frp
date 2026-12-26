@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"io"
 	stdnet "net"
+	"runtime/pprof"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -405,4 +407,204 @@ func TestStatsConnConcurrentReadWriteCloseNoRace(t *testing.T) {
 		require.Equal(t, actualRead.Load(), reportedRead.Load())
 		require.Equal(t, actualWrite.Load(), reportedWrite.Load())
 	}
+}
+
+func countCoarseClockGoroutines(t *testing.T) int {
+	t.Helper()
+	var profile bytes.Buffer
+	require.NoError(t, pprof.Lookup("goroutine").WriteTo(&profile, 2))
+	count := 0
+	for stack := range strings.SplitSeq(profile.String(), "\n\n") {
+		if strings.Contains(stack, "github.com/fatedier/frp/pkg/util/net.(*CoarseClock).run") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestCoarseClockAdvancesAndStopsWithoutLeak(t *testing.T) {
+	// Nil receiver Stop must be a safe no-op.
+	var nilClock *CoarseClock
+	nilClock.Stop()
+
+	before := countCoarseClockGoroutines(t)
+	clock := NewCoarseClock(5 * time.Millisecond)
+	defer clock.Stop()
+
+	require.Eventually(t, func() bool {
+		return clock.NowNano() > 0
+	}, time.Second, 5*time.Millisecond)
+
+	clock.Stop()
+	clock.Stop() // idempotent
+
+	stoppedAt := clock.NowNano()
+	require.Positive(t, stoppedAt)
+	require.Equal(t, stoppedAt, clock.NowNano())
+	require.Equal(t, before, countCoarseClockGoroutines(t))
+}
+
+func TestStatsConnWithCoarseClockAndFallback(t *testing.T) {
+	t.Run("CoarseClockPeriodicAndCloseFlush", func(t *testing.T) {
+		clock := NewCoarseClock(5 * time.Millisecond)
+		defer clock.Stop()
+
+		c1, c2 := stdnet.Pipe()
+		defer c2.Close()
+
+		var (
+			calls         atomic.Int64
+			reportedRead  atomic.Int64
+			reportedWrite atomic.Int64
+			closeCnt      atomic.Int64
+		)
+		sc := WrapStatsConn(
+			c1,
+			func(readDelta, writeDelta int64) {
+				calls.Add(1)
+				reportedRead.Add(readDelta)
+				reportedWrite.Add(writeDelta)
+			},
+			WithStatsCoarseClock(clock),
+			WithStatsReportInterval(15*time.Millisecond),
+			WithStatsCloseFunc(func() { closeCnt.Add(1) }),
+		)
+
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			_, _ = io.Copy(io.Discard, c2)
+		}()
+
+		var totalWritten int64
+		payload := []byte("0123456789")
+		require.Eventually(t, func() bool {
+			n, err := sc.Write(payload)
+			require.NoError(t, err)
+			totalWritten += int64(n)
+			return calls.Load() >= 1 && reportedWrite.Load() > 0
+		}, time.Second, 5*time.Millisecond)
+
+		// Write one more trailing chunk and verify Close flushes the remainder.
+		n, err := sc.Write(payload)
+		require.NoError(t, err)
+		totalWritten += int64(n)
+
+		require.NoError(t, sc.Close())
+		<-peerDone
+		require.Equal(t, int64(1), closeCnt.Load())
+		require.Equal(t, int64(0), reportedRead.Load())
+		require.Equal(t, totalWritten, reportedWrite.Load())
+	})
+
+	t.Run("NilCoarseClockFallsBackToTimeNow", func(t *testing.T) {
+		c1, c2 := stdnet.Pipe()
+		defer c2.Close()
+
+		var (
+			calls         atomic.Int64
+			reportedWrite atomic.Int64
+		)
+		sc := WrapStatsConn(
+			c1,
+			func(_, writeDelta int64) {
+				calls.Add(1)
+				reportedWrite.Add(writeDelta)
+			},
+			WithStatsCoarseClock(nil),
+			WithStatsReportInterval(10*time.Millisecond),
+		)
+
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			_, _ = io.Copy(io.Discard, c2)
+		}()
+
+		var totalWritten int64
+		payload := []byte("fallback")
+		require.Eventually(t, func() bool {
+			n, err := sc.Write(payload)
+			require.NoError(t, err)
+			totalWritten += int64(n)
+			return calls.Load() >= 1
+		}, time.Second, 5*time.Millisecond)
+
+		require.NoError(t, sc.Close())
+		<-peerDone
+		require.Equal(t, totalWritten, reportedWrite.Load())
+	})
+
+	t.Run("ConcurrentReadWriteCloseWithCoarseClock", func(t *testing.T) {
+		clock := NewCoarseClock(2 * time.Millisecond)
+		defer clock.Stop()
+
+		for range 10 {
+			c1, c2 := stdnet.Pipe()
+			var (
+				reportedRead  atomic.Int64
+				reportedWrite atomic.Int64
+				closeCnt      atomic.Int64
+			)
+			sc := WrapStatsConn(
+				c1,
+				func(readDelta, writeDelta int64) {
+					reportedRead.Add(readDelta)
+					reportedWrite.Add(writeDelta)
+				},
+				WithStatsCoarseClock(clock),
+				WithStatsReportInterval(4*time.Millisecond),
+				WithStatsCloseFunc(func() { closeCnt.Add(1) }),
+			)
+
+			var actualRead, actualWrite atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				for range 64 {
+					if _, err := c2.Write([]byte("peer")); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = io.Copy(io.Discard, c2)
+			}()
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 16)
+				for {
+					n, err := sc.Read(buf)
+					actualRead.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := range 64 {
+					n, err := sc.Write([]byte("self"))
+					actualWrite.Add(int64(n))
+					if err != nil {
+						return
+					}
+					if i == 20 {
+						go func() { _ = sc.Close() }()
+					}
+				}
+				_ = sc.Close()
+			}()
+
+			wg.Wait()
+			_ = sc.Close()
+			_ = c2.Close()
+
+			require.Equal(t, int64(1), closeCnt.Load())
+			require.Equal(t, actualRead.Load(), reportedRead.Load())
+			require.Equal(t, actualWrite.Load(), reportedWrite.Load())
+		}
+	})
 }

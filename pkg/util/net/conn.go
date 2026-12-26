@@ -28,6 +28,7 @@ import (
 
 	libcrypto "github.com/fatedier/golib/crypto"
 	quic "github.com/quic-go/quic-go"
+	"golang.org/x/sys/cpu"
 
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
@@ -174,7 +175,71 @@ func (cc *CloseNotifyConn) CloseWithError(err error) error {
 	return nil
 }
 
-const DefaultStatsReportInterval = 5 * time.Second
+const (
+	DefaultStatsReportInterval   = 5 * time.Second
+	DefaultCoarseClockResolution = time.Second
+)
+
+// CoarseClock maintains a cached monotonic elapsed nanosecond counter updated
+// periodically by a single background goroutine. Call Stop when the owning
+// service shuts down to release its ticker and goroutine.
+type CoarseClock struct {
+	start time.Time
+
+	_       cpu.CacheLinePad
+	nowNano atomic.Int64 // monotonic elapsed nanoseconds since start
+
+	_        cpu.CacheLinePad
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	stopOnce sync.Once
+}
+
+// NewCoarseClock starts a shared coarse monotonic clock that refreshes at the
+// given resolution. A non-positive resolution defaults to DefaultCoarseClockResolution.
+func NewCoarseClock(resolution time.Duration) *CoarseClock {
+	if resolution <= 0 {
+		resolution = DefaultCoarseClockResolution
+	}
+	c := &CoarseClock{
+		start:  time.Now(),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	go c.run(resolution)
+	return c
+}
+
+func (c *CoarseClock) run(resolution time.Duration) {
+	defer close(c.doneCh)
+	ticker := time.NewTicker(resolution)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			c.nowNano.Store(int64(time.Since(c.start)))
+		case <-c.stopCh:
+			return
+		}
+	}
+}
+
+// NowNano returns monotonic elapsed nanoseconds since the clock was created.
+func (c *CoarseClock) NowNano() int64 {
+	return c.nowNano.Load()
+}
+
+// Stop stops the background ticker goroutine and waits for it to exit.
+// It is safe to call multiple times or on a nil receiver.
+func (c *CoarseClock) Stop() {
+	if c == nil {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+	})
+	<-c.doneCh
+}
 
 type StatsOption func(*StatsReadWriteCloser)
 
@@ -182,7 +247,7 @@ type StatsOption func(*StatsReadWriteCloser)
 // reported during Read and Write. A non-positive duration reports only on Close.
 func WithStatsReportInterval(d time.Duration) StatsOption {
 	return func(s *StatsReadWriteCloser) {
-		s.reportInterval = d
+		s.reportIntervalNs = d.Nanoseconds()
 	}
 }
 
@@ -193,9 +258,19 @@ func WithStatsCloseFunc(fn func()) StatsOption {
 	}
 }
 
+// WithStatsCoarseClock configures a shared coarse monotonic clock used to
+// throttle periodic traffic reports on Read and Write without calling time.Now
+// on every I/O operation. A nil clock falls back to time.Now.
+func WithStatsCoarseClock(clock *CoarseClock) StatsOption {
+	return func(s *StatsReadWriteCloser) {
+		s.coarseClock = clock
+	}
+}
+
 func withStatsNowFunc(fn func() time.Time) StatsOption {
 	return func(s *StatsReadWriteCloser) {
 		if fn != nil {
+			s.coarseClock = nil
 			s.now = fn
 		}
 	}
@@ -205,19 +280,52 @@ func withStatsNowFunc(fn func() time.Time) StatsOption {
 // reports them at most once per reportInterval during active I/O, flushing any
 // remainder on Close.
 type StatsReadWriteCloser struct {
+	// Read-only configuration fields (set once during construction).
 	io.ReadWriteCloser
+	onTraffic        func(readDelta, writeDelta int64)
+	onClose          func()
+	reportIntervalNs int64
+	coarseClock      *CoarseClock
+	now              func() time.Time
+	startTime        time.Time
 
-	onTraffic      func(readDelta, writeDelta int64)
-	onClose        func()
-	reportInterval time.Duration
-	now            func() time.Time
-	startTime      time.Time
+	// Isolate Read-side atomic writes from read-only config and Write-side writes.
+	_           cpu.CacheLinePad
+	pendingRead atomic.Int64
 
-	pendingRead  atomic.Int64
+	// Isolate Write-side atomic writes from Read-side writes and flush/close state.
+	_            cpu.CacheLinePad
 	pendingWrite atomic.Int64
-	lastReport   atomic.Int64 // monotonic elapsed nanoseconds since startTime
-	closed       atomic.Bool
-	closeOnce    sync.Once
+
+	// Infrequently mutated state (updated at most once per reportInterval or on Close).
+	_          cpu.CacheLinePad
+	lastReport atomic.Int64 // monotonic nanoseconds (coarseClock epoch or since startTime)
+	closed     atomic.Bool
+	closeOnce  sync.Once
+}
+
+func initStatsReadWriteCloser(
+	s *StatsReadWriteCloser,
+	rwc io.ReadWriteCloser,
+	onTraffic func(readDelta, writeDelta int64),
+	opts ...StatsOption,
+) {
+	s.ReadWriteCloser = rwc
+	s.onTraffic = onTraffic
+	s.reportIntervalNs = DefaultStatsReportInterval.Nanoseconds()
+	s.now = time.Now
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.reportIntervalNs > 0 {
+		if s.coarseClock != nil {
+			s.lastReport.Store(s.coarseClock.NowNano())
+		} else {
+			s.startTime = s.now()
+		}
+	}
 }
 
 func WrapStatsReadWriteCloser(
@@ -225,24 +333,14 @@ func WrapStatsReadWriteCloser(
 	onTraffic func(readDelta, writeDelta int64),
 	opts ...StatsOption,
 ) *StatsReadWriteCloser {
-	s := &StatsReadWriteCloser{
-		ReadWriteCloser: rwc,
-		onTraffic:       onTraffic,
-		reportInterval:  DefaultStatsReportInterval,
-		now:             time.Now,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	s.startTime = s.now()
+	s := &StatsReadWriteCloser{}
+	initStatsReadWriteCloser(s, rwc, onTraffic, opts...)
 	return s
 }
 
 func (s *StatsReadWriteCloser) Read(p []byte) (n int, err error) {
 	n, err = s.ReadWriteCloser.Read(p)
-	if n > 0 {
+	if n > 0 && s.onTraffic != nil {
 		s.pendingRead.Add(int64(n))
 		s.maybeFlush()
 	}
@@ -251,7 +349,7 @@ func (s *StatsReadWriteCloser) Read(p []byte) (n int, err error) {
 
 func (s *StatsReadWriteCloser) Write(p []byte) (n int, err error) {
 	n, err = s.ReadWriteCloser.Write(p)
-	if n > 0 {
+	if n > 0 && s.onTraffic != nil {
 		s.pendingWrite.Add(int64(n))
 		s.maybeFlush()
 	}
@@ -272,19 +370,21 @@ func (s *StatsReadWriteCloser) Close() error {
 }
 
 func (s *StatsReadWriteCloser) maybeFlush() {
-	if s.onTraffic == nil {
-		return
-	}
 	if s.closed.Load() {
 		s.flush()
 		return
 	}
-	if s.reportInterval <= 0 {
+	if s.reportIntervalNs <= 0 {
 		return
 	}
-	elapsed := int64(s.now().Sub(s.startTime))
+	var elapsed int64
+	if s.coarseClock != nil {
+		elapsed = s.coarseClock.NowNano()
+	} else {
+		elapsed = int64(s.now().Sub(s.startTime))
+	}
 	last := s.lastReport.Load()
-	if elapsed-last < s.reportInterval.Nanoseconds() {
+	if elapsed-last < s.reportIntervalNs {
 		return
 	}
 	if s.lastReport.CompareAndSwap(last, elapsed) {
@@ -305,7 +405,7 @@ func (s *StatsReadWriteCloser) flush() {
 
 type StatsConn struct {
 	net.Conn
-	stats *StatsReadWriteCloser
+	stats StatsReadWriteCloser
 }
 
 func WrapStatsConn(
@@ -313,10 +413,9 @@ func WrapStatsConn(
 	onTraffic func(readDelta, writeDelta int64),
 	opts ...StatsOption,
 ) *StatsConn {
-	return &StatsConn{
-		Conn:  conn,
-		stats: WrapStatsReadWriteCloser(conn, onTraffic, opts...),
-	}
+	c := &StatsConn{Conn: conn}
+	initStatsReadWriteCloser(&c.stats, conn, onTraffic, opts...)
+	return c
 }
 
 func (c *StatsConn) Read(p []byte) (int, error) {

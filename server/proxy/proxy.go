@@ -298,6 +298,10 @@ func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
 func (pxy *BaseProxy) wrapStatsConn(conn net.Conn) net.Conn {
 	name := pxy.GetName()
 	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
+	var statsClock *netpkg.CoarseClock
+	if pxy.rc != nil {
+		statsClock = pxy.rc.StatsClock
+	}
 	return netpkg.WrapStatsConn(
 		conn,
 		func(readDelta, writeDelta int64) {
@@ -308,6 +312,7 @@ func (pxy *BaseProxy) wrapStatsConn(conn net.Conn) net.Conn {
 				metrics.Server.AddTrafficOut(name, proxyType, readDelta)
 			}
 		},
+		netpkg.WithStatsCoarseClock(statsClock),
 		netpkg.WithStatsCloseFunc(func() {
 			metrics.Server.CloseConnection(name, proxyType)
 		}),

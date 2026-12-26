@@ -21,6 +21,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
@@ -305,13 +306,19 @@ func TestProxyStatsConnTrafficDirectionAndCloseCount(t *testing.T) {
 		serverMsgConn := msg.NewConn(workServer, msg.NewV2ReadWriter(workServer))
 		clientMsgConn := msg.NewConn(workClient, msg.NewV2ReadWriter(workClient))
 
+		statsClock := netpkg.NewCoarseClock(5 * time.Millisecond)
+		t.Cleanup(statsClock.Stop)
+
 		cfg := &v1.TCPProxyConfig{
 			ProxyBaseConfig: v1.ProxyBaseConfig{Name: "ssh", Type: string(v1.ProxyTypeTCP)},
 		}
 		pxy := &BaseProxy{
-			name:         cfg.Name,
-			configurer:   cfg,
-			rc:           &controller.ResourceController{PluginManager: plugin.NewManager()},
+			name:       cfg.Name,
+			configurer: cfg,
+			rc: &controller.ResourceController{
+				PluginManager: plugin.NewManager(),
+				StatsClock:    statsClock,
+			},
 			ctx:          xlog.NewContext(t.Context(), xlog.New()),
 			xl:           xlog.New(),
 			wireProtocol: wire.ProtocolV2,
