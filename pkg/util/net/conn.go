@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -173,43 +174,161 @@ func (cc *CloseNotifyConn) CloseWithError(err error) error {
 	return nil
 }
 
-type StatsConn struct {
-	net.Conn
+const DefaultStatsReportInterval = 5 * time.Second
 
-	closed     atomic.Int64 // 1 means closed
-	totalRead  int64
-	totalWrite int64
-	statsFunc  func(totalRead, totalWrite int64)
-}
+type StatsOption func(*StatsReadWriteCloser)
 
-func WrapStatsConn(conn net.Conn, statsFunc func(total, totalWrite int64)) *StatsConn {
-	return &StatsConn{
-		Conn:      conn,
-		statsFunc: statsFunc,
+// WithStatsReportInterval configures how often incremental traffic deltas are
+// reported during Read and Write. A non-positive duration reports only on Close.
+func WithStatsReportInterval(d time.Duration) StatsOption {
+	return func(s *StatsReadWriteCloser) {
+		s.reportInterval = d
 	}
 }
 
-func (statsConn *StatsConn) Read(p []byte) (n int, err error) {
-	n, err = statsConn.Conn.Read(p)
-	statsConn.totalRead += int64(n)
-	return
+// WithStatsCloseFunc configures a callback invoked at most once when Close runs.
+func WithStatsCloseFunc(fn func()) StatsOption {
+	return func(s *StatsReadWriteCloser) {
+		s.onClose = fn
+	}
 }
 
-func (statsConn *StatsConn) Write(p []byte) (n int, err error) {
-	n, err = statsConn.Conn.Write(p)
-	statsConn.totalWrite += int64(n)
-	return
-}
-
-func (statsConn *StatsConn) Close() (err error) {
-	old := statsConn.closed.Swap(1)
-	if old != 1 {
-		err = statsConn.Conn.Close()
-		if statsConn.statsFunc != nil {
-			statsConn.statsFunc(statsConn.totalRead, statsConn.totalWrite)
+func withStatsNowFunc(fn func() time.Time) StatsOption {
+	return func(s *StatsReadWriteCloser) {
+		if fn != nil {
+			s.now = fn
 		}
 	}
-	return
+}
+
+// StatsReadWriteCloser tracks Read/Write byte deltas with lock-free atomics and
+// reports them at most once per reportInterval during active I/O, flushing any
+// remainder on Close.
+type StatsReadWriteCloser struct {
+	io.ReadWriteCloser
+
+	onTraffic      func(readDelta, writeDelta int64)
+	onClose        func()
+	reportInterval time.Duration
+	now            func() time.Time
+	startTime      time.Time
+
+	pendingRead  atomic.Int64
+	pendingWrite atomic.Int64
+	lastReport   atomic.Int64 // monotonic elapsed nanoseconds since startTime
+	closed       atomic.Bool
+	closeOnce    sync.Once
+}
+
+func WrapStatsReadWriteCloser(
+	rwc io.ReadWriteCloser,
+	onTraffic func(readDelta, writeDelta int64),
+	opts ...StatsOption,
+) *StatsReadWriteCloser {
+	s := &StatsReadWriteCloser{
+		ReadWriteCloser: rwc,
+		onTraffic:       onTraffic,
+		reportInterval:  DefaultStatsReportInterval,
+		now:             time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	s.startTime = s.now()
+	return s
+}
+
+func (s *StatsReadWriteCloser) Read(p []byte) (n int, err error) {
+	n, err = s.ReadWriteCloser.Read(p)
+	if n > 0 {
+		s.pendingRead.Add(int64(n))
+		s.maybeFlush()
+	}
+	return n, err
+}
+
+func (s *StatsReadWriteCloser) Write(p []byte) (n int, err error) {
+	n, err = s.ReadWriteCloser.Write(p)
+	if n > 0 {
+		s.pendingWrite.Add(int64(n))
+		s.maybeFlush()
+	}
+	return n, err
+}
+
+func (s *StatsReadWriteCloser) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		err = s.ReadWriteCloser.Close()
+		s.flush()
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
+	return err
+}
+
+func (s *StatsReadWriteCloser) maybeFlush() {
+	if s.onTraffic == nil {
+		return
+	}
+	if s.closed.Load() {
+		s.flush()
+		return
+	}
+	if s.reportInterval <= 0 {
+		return
+	}
+	elapsed := int64(s.now().Sub(s.startTime))
+	last := s.lastReport.Load()
+	if elapsed-last < s.reportInterval.Nanoseconds() {
+		return
+	}
+	if s.lastReport.CompareAndSwap(last, elapsed) {
+		s.flush()
+	}
+}
+
+func (s *StatsReadWriteCloser) flush() {
+	if s.onTraffic == nil {
+		return
+	}
+	readDelta := s.pendingRead.Swap(0)
+	writeDelta := s.pendingWrite.Swap(0)
+	if readDelta > 0 || writeDelta > 0 {
+		s.onTraffic(readDelta, writeDelta)
+	}
+}
+
+type StatsConn struct {
+	net.Conn
+	stats *StatsReadWriteCloser
+}
+
+func WrapStatsConn(
+	conn net.Conn,
+	onTraffic func(readDelta, writeDelta int64),
+	opts ...StatsOption,
+) *StatsConn {
+	return &StatsConn{
+		Conn:  conn,
+		stats: WrapStatsReadWriteCloser(conn, onTraffic, opts...),
+	}
+}
+
+func (c *StatsConn) Read(p []byte) (int, error) {
+	return c.stats.Read(p)
+}
+
+func (c *StatsConn) Write(p []byte) (int, error) {
+	return c.stats.Write(p)
+}
+
+func (c *StatsConn) Close() error {
+	return c.stats.Close()
 }
 
 type wrapQuicStream struct {

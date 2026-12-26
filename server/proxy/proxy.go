@@ -295,6 +295,25 @@ func (pxy *BaseProxy) wrapWorkConn(conn net.Conn) (net.Conn, error) {
 	return limit.NewConn(conn, pxy.GetLimiter()), nil
 }
 
+func (pxy *BaseProxy) wrapStatsConn(conn net.Conn) net.Conn {
+	name := pxy.GetName()
+	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
+	return netpkg.WrapStatsConn(
+		conn,
+		func(readDelta, writeDelta int64) {
+			if writeDelta > 0 {
+				metrics.Server.AddTrafficIn(name, proxyType, writeDelta)
+			}
+			if readDelta > 0 {
+				metrics.Server.AddTrafficOut(name, proxyType, readDelta)
+			}
+		},
+		netpkg.WithStatsCloseFunc(func() {
+			metrics.Server.CloseConnection(name, proxyType)
+		}),
+	)
+}
+
 // HandleUserTCPConnection is used for incoming user TCP connections.
 func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.Conn) {
 	xl := xlog.FromContextSafe(pxy.Context())
@@ -328,7 +347,6 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 		xl.Errorf("wrap work connection: %v", err)
 		return
 	}
-	defer local.Close()
 
 	if xl.IsDebugEnabled() {
 		xl.Debugf("join connections, workConn(l[%s] r[%s]) userConn(l[%s] r[%s])", workConn.LocalAddr().String(),
@@ -337,21 +355,22 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 
 	name := pxy.GetName()
 	proxyType := cfg.Type
+	local = pxy.wrapStatsConn(local)
 	metrics.Server.OpenConnection(name, proxyType)
-	inCount, outCount, _ := pxy.joinUserConnection(local, userConn, proxyType, xl)
-	metrics.Server.CloseConnection(name, proxyType)
-	metrics.Server.AddTrafficIn(name, proxyType, inCount)
-	metrics.Server.AddTrafficOut(name, proxyType, outCount)
+	defer local.Close()
+
+	_ = pxy.joinUserConnection(local, userConn, proxyType, xl)
+	_ = local.Close()
 	xl.Debugf("join connections closed")
 }
 
-func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.Conn, proxyType string, xl *xlog.Logger) (int64, int64, []error) {
+func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.Conn, proxyType string, xl *xlog.Logger) []error {
 	visitorWireProtocol := wireProtocolFromConn(userConn)
 	visitorUDPPacketCodec := udpPacketCodecFromConn(userConn)
 	if proxyType == string(v1.ProxyTypeSUDP) {
 		mixed, err := isMixedSUDPPacketEncoding(pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec)
 		if err != nil {
-			return 0, 0, []error{err}
+			return []error{err}
 		}
 		if mixed {
 			xl.Debugf("bridge mixed SUDP payload codecs, proxy [%s/%s], visitor [%s/%s]",
@@ -360,7 +379,8 @@ func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.
 			return joinSUDPMessageBridge(local, userConn, pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec, xl)
 		}
 	}
-	return libio.Join(local, userConn)
+	_, _, errs := libio.Join(local, userConn)
+	return errs
 }
 
 type wireProtocolGetter interface {
@@ -433,16 +453,14 @@ func joinSUDPMessageBridge(
 	visitorWireProtocol string,
 	visitorUDPPacketCodec string,
 	xl *xlog.Logger,
-) (inCount int64, outCount int64, errs []error) {
-	// The mixed bridge decodes and re-encodes messages, so raw framed byte counts
-	// are not available. Count UDP payload bytes and ignore heartbeat traffic.
+) (errs []error) {
 	proxyRW, err := msg.NewUDPPacketReadWriter(proxyConn, proxyWireProtocol, proxyUDPPacketCodec)
 	if err != nil {
-		return 0, 0, []error{err}
+		return []error{err}
 	}
 	visitorRW, err := msg.NewUDPPacketReadWriter(visitorConn, visitorWireProtocol, visitorUDPPacketCodec)
 	if err != nil {
-		return 0, 0, []error{err}
+		return []error{err}
 	}
 
 	var (
@@ -459,12 +477,12 @@ func joinSUDPMessageBridge(
 	go func() {
 		defer wait.Done()
 		defer once.Do(closeBoth)
-		recordErrs[0] = bridgeSUDPProxyToVisitor(proxyRW, visitorRW, &outCount, xl)
+		recordErrs[0] = bridgeSUDPProxyToVisitor(proxyRW, visitorRW, xl)
 	}()
 	go func() {
 		defer wait.Done()
 		defer once.Do(closeBoth)
-		recordErrs[1] = bridgeSUDPVisitorToProxy(visitorRW, proxyRW, &inCount, xl)
+		recordErrs[1] = bridgeSUDPVisitorToProxy(visitorRW, proxyRW, xl)
 	}()
 	wait.Wait()
 
@@ -476,7 +494,7 @@ func joinSUDPMessageBridge(
 	return
 }
 
-func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, count *int64, xl *xlog.Logger) error {
+func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, xl *xlog.Logger) error {
 	for {
 		rawMsg, err := from.ReadMsg()
 		if err != nil {
@@ -488,7 +506,6 @@ func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, count *int
 			if err := to.WriteMsg(m); err != nil {
 				return normalizeSUDPBridgeError(err)
 			}
-			*count += int64(len(m.Content))
 		case *msg.Ping:
 			traceSUDPBridge(xl, "bridge SUDP ping from proxy to visitor")
 			if err := to.WriteMsg(m); err != nil {
@@ -500,7 +517,7 @@ func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, count *int
 	}
 }
 
-func bridgeSUDPVisitorToProxy(from msg.ReadWriter, to msg.ReadWriter, count *int64, xl *xlog.Logger) error {
+func bridgeSUDPVisitorToProxy(from msg.ReadWriter, to msg.ReadWriter, xl *xlog.Logger) error {
 	for {
 		rawMsg, err := from.ReadMsg()
 		if err != nil {
@@ -512,7 +529,6 @@ func bridgeSUDPVisitorToProxy(from msg.ReadWriter, to msg.ReadWriter, count *int
 			if err := to.WriteMsg(m); err != nil {
 				return normalizeSUDPBridgeError(err)
 			}
-			*count += int64(len(m.Content))
 		case *msg.Ping:
 			traceSUDPBridge(xl, "drop SUDP ping from visitor to proxy")
 			continue

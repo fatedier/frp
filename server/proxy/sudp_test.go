@@ -35,15 +35,12 @@ func TestSUDPBridgeTranscodesProxyV1ToVisitorV2(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV1, "", &msg.UDPPacket{Content: []byte("proxy-to-visitor")})
 
-	var count int64
 	err := bridgeSUDPProxyToVisitor(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV1, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV2, ""),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(len("proxy-to-visitor")), count)
 
 	frame, err := wire.NewConn(&out).ReadFrame()
 	require.NoError(t, err)
@@ -60,15 +57,12 @@ func TestSUDPBridgeTranscodesVisitorV2ToProxyV1(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, "", &msg.UDPPacket{Content: []byte("visitor-to-proxy")})
 
-	var count int64
 	err := bridgeSUDPVisitorToProxy(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV1, ""),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(len("visitor-to-proxy")), count)
 
 	reader := bufio.NewReader(&out)
 	typeByte, err := reader.ReadByte()
@@ -86,15 +80,12 @@ func TestSUDPBridgeTranscodesProxyV2BinaryToVisitorV2JSON(t *testing.T) {
 	packet := newSUDPBridgeUDPPacket("proxy-binary-to-json")
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, wire.UDPPacketCodecBinary, packet)
 
-	var count int64
 	err := bridgeSUDPProxyToVisitor(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, wire.UDPPacketCodecBinary),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV2, ""),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(len(packet.Content)), count)
 	requireV2UDPPacketFrame(t, &out, msg.V2TypeUDPPacket, packet)
 }
 
@@ -103,15 +94,12 @@ func TestSUDPBridgeTranscodesVisitorV2JSONToProxyV2Binary(t *testing.T) {
 	packet := newSUDPBridgeUDPPacket("visitor-json-to-binary")
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, "", packet)
 
-	var count int64
 	err := bridgeSUDPVisitorToProxy(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV2, wire.UDPPacketCodecBinary),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, int64(len(packet.Content)), count)
 	requireV2UDPPacketFrame(t, &out, msg.V2TypeUDPPacketBinary, packet)
 }
 
@@ -119,15 +107,12 @@ func TestSUDPBridgeForwardsProxyPing(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV1, "", &msg.Ping{})
 
-	var count int64
 	err := bridgeSUDPProxyToVisitor(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV1, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV2, ""),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Zero(t, count)
 
 	rawMsg, err := newSUDPBridgeRW(t, &out, wire.ProtocolV2, "").ReadMsg()
 	require.NoError(t, err)
@@ -138,15 +123,12 @@ func TestSUDPBridgeDropsVisitorPing(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, "", &msg.Ping{})
 
-	var count int64
 	err := bridgeSUDPVisitorToProxy(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV1, ""),
-		&count,
 		nil,
 	)
 	require.NoError(t, err)
-	require.Zero(t, count)
 	require.Empty(t, out.Bytes())
 }
 
@@ -154,15 +136,12 @@ func TestSUDPBridgeRejectsUnknownVisitorMessage(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, "", &msg.Pong{})
 
-	var count int64
 	err := bridgeSUDPVisitorToProxy(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, ""),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV1, ""),
-		&count,
 		nil,
 	)
 	require.ErrorContains(t, err, "unexpected SUDP visitor message *msg.Pong")
-	require.Zero(t, count)
 	require.Empty(t, out.Bytes())
 }
 
@@ -170,15 +149,12 @@ func TestSUDPBridgeRejectsMismatchedPacketCodecOnStream(t *testing.T) {
 	var in, out bytes.Buffer
 	writeSUDPBridgeMsg(t, &in, wire.ProtocolV2, "", newSUDPBridgeUDPPacket("json-on-binary-stream"))
 
-	var count int64
 	err := bridgeSUDPProxyToVisitor(
 		newSUDPBridgeRW(t, &in, wire.ProtocolV2, wire.UDPPacketCodecBinary),
 		newSUDPBridgeRW(t, &out, wire.ProtocolV2, ""),
-		&count,
 		nil,
 	)
 	require.ErrorContains(t, err, "received JSON UDP packet after binary codec negotiation")
-	require.Zero(t, count)
 	require.Empty(t, out.Bytes())
 }
 
@@ -287,7 +263,7 @@ func TestSUDPJoinUsesRawPathForSameEncodingState(t *testing.T) {
 	visitorConn := &metadataConn{Conn: visitorServer, wireProtocol: wire.ProtocolV2, udpPacketCodec: wire.UDPPacketCodecBinary}
 	joinDone := make(chan []error, 1)
 	go func() {
-		_, _, errs := pxy.joinUserConnection(proxyServer, visitorConn, string(v1.ProxyTypeSUDP), xlog.New())
+		errs := pxy.joinUserConnection(proxyServer, visitorConn, string(v1.ProxyTypeSUDP), xlog.New())
 		joinDone <- errs
 	}()
 
