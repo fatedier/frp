@@ -16,14 +16,55 @@ package http
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fatedier/frp/assets"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
+
+func TestServerPprofRequiresAuth(t *testing.T) {
+	assets.Load(t.TempDir())
+	t.Cleanup(func() { assets.Load("") })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	s, err := NewServer(v1.WebServerConfig{
+		Addr: "127.0.0.1", Port: port, User: "admin", Password: "secret", PprofEnable: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	for _, authed := range []bool{false, true} {
+		for _, path := range []string{
+			"/debug/pprof/", "/debug/pprof/goroutine", "/debug/pprof/cmdline", "/debug/pprof/unknown",
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			if authed {
+				req.SetBasicAuth("admin", "secret")
+			}
+			resp := httptest.NewRecorder()
+			s.router.ServeHTTP(resp, req)
+			expected := http.StatusNotFound
+			switch path {
+			case "/debug/pprof/", "/debug/pprof/goroutine":
+				expected = http.StatusUnauthorized
+				if authed {
+					expected = http.StatusOK
+				}
+			}
+			require.Equal(t, expected, resp.Code, "path=%s authenticated=%v", path, authed)
+		}
+	}
+}
 
 func TestNewServerDoesNotLeakListenerOnTLSFailure(t *testing.T) {
 	dir := t.TempDir()
