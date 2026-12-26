@@ -5,9 +5,16 @@ set -eu
 SCRIPT=$(readlink -f "$0")
 ROOT=$(unset CDPATH && cd "$(dirname "$SCRIPT")/.." && pwd)
 
-if ! command -v ginkgo >/dev/null 2>&1; then
-    echo "ginkgo not found, try to install..."
-    go install github.com/onsi/ginkgo/v2/ginkgo@v2.23.4
+concurrency=${CONCURRENCY:-4}
+case "${concurrency}" in
+    '' | *[!0-9]*)
+        echo "CONCURRENCY must be a positive integer: ${concurrency}" >&2
+        exit 1
+        ;;
+esac
+if [ "${concurrency}" -eq 0 ]; then
+    echo "CONCURRENCY must be greater than 0" >&2
+    exit 1
 fi
 
 debug=false
@@ -19,23 +26,26 @@ if [ "${LOG_LEVEL:-}" ]; then
     logLevel="${LOG_LEVEL}"
 fi
 
-currentFrpsPath=${CURRENT_FRPS_PATH:-${ROOT}/bin/frps}
-currentFrpcPath=${CURRENT_FRPC_PATH:-${ROOT}/bin/frpc}
 baselineCount=${FRP_COMPAT_BASELINE_COUNT:-8}
 targetOS=${TARGET_OS:-$(go env GOOS)}
 targetArch=${TARGET_ARCH:-$(go env GOARCH)}
 targetPlatform="${targetOS}_${targetArch}"
 cacheRoot=${FRP_COMPAT_CACHE_DIR:-${ROOT}/.cache/e2e-compat}
 
-check_file() {
+# Ginkgo runs the precompiled suite from its temporary directory.
+resolve_binary() {
     if [ ! -f "$2" ]; then
-        echo "$1 not found: $2"
+        echo "$1 not found: $2" >&2
         exit 1
     fi
+    case "$2" in
+        /*) printf '%s\n' "$2" ;;
+        *) printf '%s\n' "$PWD/$2" ;;
+    esac
 }
 
-check_file "current frps" "${currentFrpsPath}"
-check_file "current frpc" "${currentFrpcPath}"
+currentFrpsPath=$(resolve_binary "current frps" "${CURRENT_FRPS_PATH:-${ROOT}/bin/frps}")
+currentFrpcPath=$(resolve_binary "current frpc" "${CURRENT_FRPC_PATH:-${ROOT}/bin/frpc}")
 
 run_current_current=true
 
@@ -44,15 +54,12 @@ run_compatibility() {
     baselineFrpsPath=$2
     baselineFrpcPath=$3
 
-    check_file "baseline frps" "${baselineFrpsPath}"
-    check_file "baseline frpc" "${baselineFrpcPath}"
-
     echo "Running compatibility e2e with baseline ${baselineVersion}"
-    set -- "${ROOT}/test/e2e/compatibility"
+    set -- "${compatTestBin}"
     if [ "${debug}" = "true" ]; then
         set -- -v "$@"
     fi
-    ginkgo -nodes=1 --poll-progress-after=60s "$@" -- \
+    ginkgo -nodes="${concurrency}" --poll-progress-after=60s "$@" -- \
         -current-frps-path="${currentFrpsPath}" \
         -current-frpc-path="${currentFrpcPath}" \
         -baseline-frps-path="${baselineFrpsPath}" \
@@ -140,11 +147,29 @@ if [ "${BASELINE_FRPS_PATH:-}" ] || [ "${BASELINE_FRPC_PATH:-}" ]; then
         echo "BASELINE_FRPS_PATH and BASELINE_FRPC_PATH must be set together"
         exit 1
     fi
-    run_compatibility "${FRP_COMPAT_BASELINE_VERSION:-custom}" "${BASELINE_FRPS_PATH}" "${BASELINE_FRPC_PATH}"
+    customFrpsPath=$(resolve_binary "baseline frps" "${BASELINE_FRPS_PATH}")
+    customFrpcPath=$(resolve_binary "baseline frpc" "${BASELINE_FRPC_PATH}")
+else
+    versions=$(resolve_versions)
+fi
+
+if ! command -v ginkgo >/dev/null 2>&1; then
+    echo "ginkgo not found, try to install..."
+    go install github.com/onsi/ginkgo/v2/ginkgo@v2.23.4
+fi
+
+compatTestDir=$(mktemp -d "${TMPDIR:-/tmp}/frp-e2e-compat.XXXXXX")
+trap 'rm -rf "${compatTestDir}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+compatTestBin="${compatTestDir}/compatibility.test"
+(cd "${ROOT}" && go test -c -o "${compatTestBin}" ./test/e2e/compatibility)
+
+if [ "${BASELINE_FRPS_PATH:-}" ]; then
+    run_compatibility "${FRP_COMPAT_BASELINE_VERSION:-custom}" "${customFrpsPath}" "${customFrpcPath}"
     exit 0
 fi
 
-versions=$(resolve_versions)
 echo "Compatibility baseline versions: ${versions}"
 
 mkdir -p "${cacheRoot}"
@@ -162,5 +187,7 @@ for version in ${versions}; do
         mv "${tmpDir}" "${baselineDir}"
     fi
 
-    run_compatibility "${version}" "${baselineDir}/frps" "${baselineDir}/frpc"
+    baselineFrpsPath=$(resolve_binary "baseline frps" "${baselineDir}/frps")
+    baselineFrpcPath=$(resolve_binary "baseline frpc" "${baselineDir}/frpc")
+    run_compatibility "${version}" "${baselineFrpsPath}" "${baselineFrpcPath}"
 done
