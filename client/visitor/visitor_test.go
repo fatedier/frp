@@ -16,11 +16,13 @@ package visitor
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -251,4 +253,247 @@ func TestManagerClosePreventsUpdateAllAndRetry(t *testing.T) {
 			require.NoError(t, err, "visitor port %d remained bound after Manager.Close", port)
 		}
 	})
+}
+
+type trackingVisitorDoneContext struct {
+	context.Context
+	doneCh    chan struct{}
+	doneCalls atomic.Int32
+}
+
+func (c *trackingVisitorDoneContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.doneCh
+}
+
+func TestVisitorManagerStartFailureClosesVisitorAndCancelsChildContext(t *testing.T) {
+	// Inside synctest, an uncanceled context.WithCancel attached to a non-cancelCtx
+	// parent leaves a live propagateCancel goroutine and fails the test immediately.
+	synctest.Test(t, func(t *testing.T) {
+		parent := &trackingVisitorDoneContext{
+			Context: context.Background(),
+			doneCh:  make(chan struct{}),
+		}
+		clientCfg := &v1.ClientCommonConfig{}
+		clientCfg.UDPPacketSize = 1500
+		vm := NewManager(parent, "", clientCfg, nil, nil, nil)
+		defer vm.Close()
+
+		for _, cfg := range []v1.VisitorConfigurer{
+			&v1.STCPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v-stcp-badport",
+					Type:       "stcp",
+					BindAddr:   "127.0.0.1",
+					BindPort:   70000,
+					ServerName: "target",
+					Plugin: v1.TypedVisitorPluginOptions{
+						Type: v1.VisitorPluginVirtualNet,
+						VisitorPluginOptions: &v1.VirtualNetVisitorPluginOptions{
+							Type:          v1.VisitorPluginVirtualNet,
+							DestinationIP: "10.0.0.2",
+						},
+					},
+				},
+			},
+			&v1.XTCPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v-xtcp-badport",
+					Type:       "xtcp",
+					BindAddr:   "127.0.0.1",
+					BindPort:   70000,
+					ServerName: "target",
+					Plugin: v1.TypedVisitorPluginOptions{
+						Type: v1.VisitorPluginVirtualNet,
+						VisitorPluginOptions: &v1.VirtualNetVisitorPluginOptions{
+							Type:          v1.VisitorPluginVirtualNet,
+							DestinationIP: "10.0.0.3",
+						},
+					},
+				},
+				Protocol: "quic",
+			},
+			&v1.SUDPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v-sudp-badport",
+					Type:       "sudp",
+					BindAddr:   "127.0.0.1",
+					BindPort:   70000,
+					ServerName: "target",
+				},
+			},
+		} {
+			vm.mu.Lock()
+			err := vm.startVisitor(cfg)
+			vm.mu.Unlock()
+			require.Error(t, err)
+		}
+
+		vm.mu.RLock()
+		require.Empty(t, vm.visitors)
+		vm.mu.RUnlock()
+		// Both VirtualNetPlugin instances created a cancelable child context
+		// from parent and had it canceled by visitor.Close() on Run() failure.
+		require.GreaterOrEqual(t, parent.doneCalls.Load(), int32(2))
+		synctest.Wait()
+	})
+}
+
+func TestVisitorStartFailureCleansUpAndRecoversAfterPortRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		isUDP   bool
+		makeCfg func(port int) v1.VisitorConfigurer
+	}{
+		{
+			name: "stcp",
+			makeCfg: func(port int) v1.VisitorConfigurer {
+				return &v1.STCPVisitorConfig{
+					VisitorBaseConfig: v1.VisitorBaseConfig{
+						Name:       "v-stcp-recover",
+						Type:       "stcp",
+						BindAddr:   "127.0.0.1",
+						BindPort:   port,
+						ServerName: "target",
+						Plugin: v1.TypedVisitorPluginOptions{
+							Type: v1.VisitorPluginVirtualNet,
+							VisitorPluginOptions: &v1.VirtualNetVisitorPluginOptions{
+								Type:          v1.VisitorPluginVirtualNet,
+								DestinationIP: "10.0.0.2",
+							},
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "xtcp",
+			makeCfg: func(port int) v1.VisitorConfigurer {
+				return &v1.XTCPVisitorConfig{
+					VisitorBaseConfig: v1.VisitorBaseConfig{
+						Name:       "v-xtcp-recover",
+						Type:       "xtcp",
+						BindAddr:   "127.0.0.1",
+						BindPort:   port,
+						ServerName: "target",
+						Plugin: v1.TypedVisitorPluginOptions{
+							Type: v1.VisitorPluginVirtualNet,
+							VisitorPluginOptions: &v1.VirtualNetVisitorPluginOptions{
+								Type:          v1.VisitorPluginVirtualNet,
+								DestinationIP: "10.0.0.3",
+							},
+						},
+					},
+					Protocol: "quic",
+				}
+			},
+		},
+		{
+			name:  "sudp",
+			isUDP: true,
+			makeCfg: func(port int) v1.VisitorConfigurer {
+				return &v1.SUDPVisitorConfig{
+					VisitorBaseConfig: v1.VisitorBaseConfig{
+						Name:       "v-sudp-recover",
+						Type:       "sudp",
+						BindAddr:   "127.0.0.1",
+						BindPort:   port,
+						ServerName: "target",
+					},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				blocker io.Closer
+				port    int
+			)
+			if tc.isUDP {
+				pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+				require.NoError(t, err)
+				blocker = pc
+				port = pc.LocalAddr().(*net.UDPAddr).Port
+			} else {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				blocker = ln
+				port = ln.Addr().(*net.TCPAddr).Port
+			}
+			t.Cleanup(func() { _ = blocker.Close() })
+
+			cfg := tc.makeCfg(port)
+			clientCfg := &v1.ClientCommonConfig{}
+			clientCfg.UDPPacketSize = 1500
+
+			// Direct Run() failure + Close() must be nil-safe, idempotent, and close internalLn.
+			v, err := NewVisitor(t.Context(), cfg, clientCfg, &visitorHelperImpl{})
+			require.NoError(t, err)
+			require.Error(t, v.Run())
+			v.Close()
+			v.Close() // idempotent
+
+			// XTCPVisitor without a plugin must not fork a child context on bind failure.
+			if tc.name == "xtcp" {
+				noPluginCtx := &trackingVisitorDoneContext{
+					Context: t.Context(),
+					doneCh:  make(chan struct{}),
+				}
+				t.Cleanup(func() { close(noPluginCtx.doneCh) })
+				noPluginCfg := &v1.XTCPVisitorConfig{
+					VisitorBaseConfig: v1.VisitorBaseConfig{
+						Name:       "v-xtcp-no-plugin",
+						Type:       "xtcp",
+						BindAddr:   "127.0.0.1",
+						BindPort:   port,
+						ServerName: "target",
+					},
+					Protocol: "quic",
+				}
+				xv, err := NewVisitor(noPluginCtx, noPluginCfg, clientCfg, &visitorHelperImpl{})
+				require.NoError(t, err)
+				require.Error(t, xv.Run())
+				require.Zero(t, noPluginCtx.doneCalls.Load(), "failed XTCPVisitor.Run must not allocate a child context")
+				xv.Close()
+			}
+
+			// Through Manager: initial start fails and cleans up without registering;
+			// releasing the port allows retry to succeed cleanly.
+			vm := NewManager(t.Context(), "", clientCfg, nil, nil, nil)
+			vm.checkInterval = 5 * time.Millisecond
+			t.Cleanup(vm.Close)
+
+			vm.UpdateAll([]v1.VisitorConfigurer{cfg})
+			vm.mu.RLock()
+			require.Empty(t, vm.visitors)
+			vm.mu.RUnlock()
+
+			require.NoError(t, blocker.Close())
+
+			name := cfg.GetBaseConfig().Name
+			require.Eventually(t, func() bool {
+				vm.mu.RLock()
+				_, ok := vm.visitors[name]
+				vm.mu.RUnlock()
+				return ok
+			}, 2*time.Second, 5*time.Millisecond)
+
+			vm.Close()
+			vm.mu.RLock()
+			require.Empty(t, vm.visitors)
+			vm.mu.RUnlock()
+
+			// Port must be released after Manager.Close.
+			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+			if tc.isUDP {
+				pc, err := net.ListenPacket("udp", addr)
+				require.NoError(t, err)
+				_ = pc.Close()
+			} else {
+				ln, err := net.Listen("tcp", addr)
+				require.NoError(t, err)
+				_ = ln.Close()
+			}
+		})
+	}
 }

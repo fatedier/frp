@@ -23,10 +23,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -242,4 +244,46 @@ func TestVirtualNetPluginOldConnectionCleanupKeepsReplacementRoute(t *testing.T)
 
 	require.Same(t, newControllerConn, controller.owner())
 	require.True(t, oldControllerConn.closed.Load())
+}
+
+type trackingDoneContext struct {
+	context.Context
+	doneCh    chan struct{}
+	doneCalls atomic.Int32
+}
+
+func (c *trackingDoneContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.doneCh
+}
+
+func TestNewVirtualNetPluginInvalidDestinationIPDoesNotLeakContext(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		destIP string
+		errSub string
+	}{
+		{name: "empty", destIP: "", errSub: "destinationIP is required"},
+		{name: "invalid", destIP: "not-an-ip", errSub: "invalid destination IP address"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := &trackingDoneContext{
+					Context: context.Background(),
+					doneCh:  make(chan struct{}),
+				}
+				p, err := NewVirtualNetPlugin(PluginContext{
+					Name: testVirtualNetVisitorName,
+					Ctx:  parent,
+				}, &v1.VirtualNetVisitorPluginOptions{
+					DestinationIP: tc.destIP,
+				})
+				require.ErrorContains(t, err, tc.errSub)
+				require.Nil(t, p)
+				// Validation must fail before context.WithCancel touches parent.Done()
+				// or spawns a cancel propagation goroutine.
+				require.Zero(t, parent.doneCalls.Load())
+			})
+		})
+	}
 }

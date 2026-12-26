@@ -52,6 +52,13 @@ type XTCPVisitor struct {
 }
 
 func (sv *XTCPVisitor) Run() (err error) {
+	if sv.cfg.BindPort > 0 {
+		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
+		if err != nil {
+			return
+		}
+	}
+
 	sv.ctx, sv.cancel = context.WithCancel(sv.ctx)
 
 	if sv.cfg.Protocol == "kcp" {
@@ -60,11 +67,7 @@ func (sv *XTCPVisitor) Run() (err error) {
 		sv.session = NewQUICTunnelSession(sv.clientCfg)
 	}
 
-	if sv.cfg.BindPort > 0 {
-		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
-		if err != nil {
-			return
-		}
+	if sv.l != nil {
 		go sv.acceptLoop(sv.l, "xtcp local", sv.handleConn)
 	}
 
