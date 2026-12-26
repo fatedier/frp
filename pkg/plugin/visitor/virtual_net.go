@@ -63,21 +63,11 @@ const (
 func NewVirtualNetPlugin(pluginCtx PluginContext, options v1.VisitorPluginOptions) (Plugin, error) {
 	opts := options.(*v1.VirtualNetVisitorPluginOptions)
 
-	p := &VirtualNetPlugin{
-		pluginCtx: pluginCtx,
-		routes:    make([]net.IPNet, 0),
-	}
-	if pluginCtx.VnetController != nil {
-		p.routeController = pluginCtx.VnetController
-	}
-
-	p.ctx, p.cancel = context.WithCancel(pluginCtx.Ctx)
-
 	if opts.DestinationIP == "" {
 		return nil, errors.New("destinationIP is required")
 	}
 
-	// Parse DestinationIP and create a host route.
+	// Parse DestinationIP and create a host route before creating a cancelable context.
 	ip := net.ParseIP(opts.DestinationIP)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid destination IP address [%s]", opts.DestinationIP)
@@ -89,7 +79,16 @@ func NewVirtualNetPlugin(pluginCtx PluginContext, options v1.VisitorPluginOption
 	} else {
 		mask = net.CIDRMask(128, 128) // /128 for IPv6
 	}
-	p.routes = append(p.routes, net.IPNet{IP: ip, Mask: mask})
+
+	p := &VirtualNetPlugin{
+		pluginCtx: pluginCtx,
+		routes:    []net.IPNet{{IP: ip, Mask: mask}},
+	}
+	if pluginCtx.VnetController != nil {
+		p.routeController = pluginCtx.VnetController
+	}
+
+	p.ctx, p.cancel = context.WithCancel(pluginCtx.Ctx)
 
 	return p, nil
 }
