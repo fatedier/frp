@@ -815,3 +815,68 @@ func TestXTCPProcessTunnelStartEvents(t *testing.T) {
 		time.Sleep(6 * time.Second) // one second into the second cooldown
 	})
 }
+
+func TestKCPTunnelSessionReusesListenConn(t *testing.T) {
+	t.Run("reuses original socket, filters unexpected peer, and closes on Close", func(t *testing.T) {
+		listenConn := listenXTCPUDP(t)
+		peerConn := listenXTCPUDP(t)
+		intruderConn := listenXTCPUDP(t)
+
+		ks := &KCPTunnelSession{}
+		require.NoError(t, ks.Init(t.Context(), listenConn, peerConn.LocalAddr().(*net.UDPAddr)))
+		defer ks.Close()
+
+		h, ok := ks.current.(*kcpTunnelHandle)
+		require.True(t, ok)
+		require.Same(t, listenConn, h.lConn)
+		require.NoError(t, listenConn.SetDeadline(time.Time{}))
+
+		// Unexpected UDP packets sent to listenConn must not corrupt the KCP session.
+		_, err := intruderConn.WriteToUDP([]byte("rogue-udp-payload"), listenConn.LocalAddr().(*net.UDPAddr))
+		require.NoError(t, err)
+
+		peerKCP, err := netpkg.NewKCPConnFromUDP(peerConn, false, listenConn.LocalAddr().String())
+		require.NoError(t, err)
+		defer peerKCP.Close()
+		peerSession, err := fmux.Server(peerKCP, newXTCPYamuxConfig())
+		require.NoError(t, err)
+		defer peerSession.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		stream, err := ks.OpenConn(ctx)
+		require.NoError(t, err)
+		defer stream.Close()
+		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+
+		payload := []byte("visitor-kcp-reuse")
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+
+		peerStream, err := peerSession.AcceptStreamWithContext(ctx)
+		require.NoError(t, err)
+		defer peerStream.Close()
+		require.NoError(t, peerStream.SetDeadline(time.Now().Add(5*time.Second)))
+
+		buf := make([]byte, len(payload))
+		_, err = io.ReadFull(peerStream, buf)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf)
+
+		ks.Close()
+		require.ErrorIs(t, listenConn.SetDeadline(time.Time{}), net.ErrClosed)
+	})
+
+	t.Run("closes listenConn when Init fails on canceled context", func(t *testing.T) {
+		listenConn := listenXTCPUDP(t)
+		peerConn := listenXTCPUDP(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		ks := &KCPTunnelSession{}
+		err := ks.Init(ctx, listenConn, peerConn.LocalAddr().(*net.UDPAddr))
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, listenConn.SetDeadline(time.Time{}), net.ErrClosed)
+	})
+}

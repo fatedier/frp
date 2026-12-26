@@ -129,3 +129,98 @@ func setPipeDeadline(t *testing.T, conns ...net.Conn) {
 		require.NoError(t, conn.SetDeadline(deadline))
 	}
 }
+
+func TestListenByKCPReusesListenConnAndFiltersRemoteAddr(t *testing.T) {
+	t.Run("reuses listenConn, filters unexpected remote address, and forwards streams", func(t *testing.T) {
+		echoAddr := startTCPEchoServer(t)
+		pxy, cancel := newQUICTestProxy(t, echoAddr.Port)
+		defer cancel()
+
+		listenConn := listenUDP4(t)
+		visitorConn := listenUDP4(t)
+		intruderConn := listenUDP4(t)
+		raddr := visitorConn.LocalAddr().(*net.UDPAddr)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pxy.listenByKCP(listenConn, raddr, &msg.StartWorkConn{})
+		}()
+
+		// Send traffic from an unexpected remote UDP address; kcp-go must drop it.
+		intruderKCP, err := netpkg.NewKCPConnFromUDP(intruderConn, false, listenConn.LocalAddr().String())
+		require.NoError(t, err)
+		defer intruderKCP.Close()
+		intruderSession, err := fmux.Client(intruderKCP, newXTCPYamuxConfig())
+		require.NoError(t, err)
+		defer intruderSession.Close()
+		intruderStream, err := intruderSession.Open()
+		require.NoError(t, err)
+		defer intruderStream.Close()
+		require.NoError(t, intruderStream.SetDeadline(time.Now().Add(150*time.Millisecond)))
+		_, err = intruderStream.Write([]byte("intruder"))
+		require.NoError(t, err)
+		_, err = io.ReadFull(intruderStream, make([]byte, len("intruder")))
+		require.Error(t, err)
+
+		// The expected peer connects over the original listenConn without close/rebind.
+		visitorKCP, err := netpkg.NewKCPConnFromUDP(visitorConn, false, listenConn.LocalAddr().String())
+		require.NoError(t, err)
+		defer visitorKCP.Close()
+		visitorSession, err := fmux.Client(visitorKCP, newXTCPYamuxConfig())
+		require.NoError(t, err)
+		defer visitorSession.Close()
+
+		stream, err := visitorSession.Open()
+		require.NoError(t, err)
+		require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+		payload := []byte("kcp-reuse-ping")
+		_, err = stream.Write(payload)
+		require.NoError(t, err)
+
+		buf := make([]byte, len(payload))
+		_, err = io.ReadFull(stream, buf)
+		require.NoError(t, err)
+		require.Equal(t, payload, buf)
+		require.NoError(t, stream.Close())
+
+		// The original UDPConn must still be open while the session is active.
+		require.NoError(t, listenConn.SetDeadline(time.Time{}))
+
+		require.NoError(t, listenConn.Close())
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenByKCP did not return after listenConn close")
+		}
+	})
+
+	t.Run("closes listenConn when yamux session exits", func(t *testing.T) {
+		pxy, cancel := newQUICTestProxy(t, 0)
+		defer cancel()
+
+		listenConn := listenUDP4(t)
+		visitorConn := listenUDP4(t)
+		raddr := visitorConn.LocalAddr().(*net.UDPAddr)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pxy.listenByKCP(listenConn, raddr, &msg.StartWorkConn{})
+		}()
+
+		// Send an invalid yamux header from the expected peer so session.Accept returns immediately.
+		visitorKCP, err := netpkg.NewKCPConnFromUDP(visitorConn, false, listenConn.LocalAddr().String())
+		require.NoError(t, err)
+		defer visitorKCP.Close()
+		_, err = visitorKCP.Write([]byte{0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+		require.NoError(t, err)
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("listenByKCP did not exit after invalid yamux frame")
+		}
+		require.ErrorIs(t, listenConn.SetDeadline(time.Time{}), net.ErrClosed)
+	})
+}
