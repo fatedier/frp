@@ -20,12 +20,16 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/transport"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
@@ -103,6 +107,92 @@ func TestHandleTCPWorkConnectionRejectsInvalidDestination(t *testing.T) {
 
 	_, err := peer.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
+}
+
+type countingMsgSender struct {
+	sent atomic.Int64
+}
+
+func (s *countingMsgSender) Send(msg.Message) error {
+	s.sent.Add(1)
+	return nil
+}
+
+func TestManagerClosePreventsUpdateAll(t *testing.T) {
+	sender := &countingMsgSender{}
+	pm := NewManager(t.Context(), &v1.ClientCommonConfig{}, nil, transport.NewMessageTransporter(sender), nil, "")
+
+	cfg := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{
+			Name: "p1",
+			Type: "tcp",
+		},
+		RemotePort: 18080,
+	}
+	pm.UpdateAll([]v1.ProxyConfigurer{cfg})
+	_, ok := pm.GetProxyStatus("p1")
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return sender.sent.Load() >= 1
+	}, time.Second, time.Millisecond)
+
+	pm.Close()
+	require.Empty(t, pm.GetAllProxyStatus())
+	sentAfterClose := sender.sent.Load()
+
+	// Repeated Close must be idempotent and emit no extra messages.
+	pm.Close()
+	require.Equal(t, sentAfterClose, sender.sent.Load())
+
+	// UpdateAll after Close must not register or start new proxies.
+	pluginCfg := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{
+			Name: "p2",
+			Type: "tcp",
+			ProxyBackend: v1.ProxyBackend{
+				Plugin: v1.TypedClientPluginOptions{
+					Type: v1.PluginStaticFile,
+					ClientPluginOptions: &v1.StaticFilePluginOptions{
+						Type:      v1.PluginStaticFile,
+						LocalPath: t.TempDir(),
+					},
+				},
+			},
+		},
+	}
+	pm.UpdateAll([]v1.ProxyConfigurer{cfg, pluginCfg})
+	require.Empty(t, pm.GetAllProxyStatus())
+	_, ok = pm.GetProxyStatus("p2")
+	require.False(t, ok)
+	require.Equal(t, sentAfterClose, sender.sent.Load())
+	require.Error(t, pm.StartProxy("p2", "", ""))
+
+	// Concurrent Close and UpdateAll must never leave proxies behind.
+	for range 20 {
+		s := &countingMsgSender{}
+		m := NewManager(t.Context(), &v1.ClientCommonConfig{}, nil, transport.NewMessageTransporter(s), nil, "")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			m.UpdateAll([]v1.ProxyConfigurer{cfg})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			m.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			m.Close()
+		}()
+		close(start)
+		wg.Wait()
+		require.Empty(t, m.GetAllProxyStatus())
+	}
 }
 
 func BenchmarkResolveWorkConnTCPAddr(b *testing.B) {

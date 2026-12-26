@@ -19,6 +19,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -136,4 +138,117 @@ func TestVisitorEncryptionBlockReload(t *testing.T) {
 		require.Equal(t, "visitor response", string(got))
 		require.NoError(t, conn.Close())
 	}
+}
+
+func TestManagerClosePreventsUpdateAllAndRetry(t *testing.T) {
+	t.Run("close blocks UpdateAll and is idempotent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vm := NewManager(t.Context(), "", &v1.ClientCommonConfig{}, nil, nil, nil)
+			vm.Close()
+			vm.Close()
+
+			cfg := &v1.STCPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v1",
+					Type:       "stcp",
+					BindPort:   -1,
+					ServerName: "target",
+				},
+			}
+			vm.UpdateAll([]v1.VisitorConfigurer{cfg})
+			_, ok := vm.GetVisitorCfg("v1")
+			require.False(t, ok)
+
+			vm.mu.RLock()
+			require.Empty(t, vm.cfgs)
+			require.Empty(t, vm.visitors)
+			vm.mu.RUnlock()
+		})
+	})
+
+	t.Run("keepVisitorsRunning exits cleanly on Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vm := NewManager(t.Context(), "", &v1.ClientCommonConfig{}, nil, nil, nil)
+			vm.checkInterval = 10 * time.Millisecond
+
+			// Out-of-range port fails net.Listen synchronously without DNS so keepVisitorsRunning retries inside synctest.
+			cfg := &v1.STCPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v-retry",
+					Type:       "stcp",
+					BindAddr:   "127.0.0.1",
+					BindPort:   70000,
+					ServerName: "target",
+				},
+			}
+			vm.UpdateAll([]v1.VisitorConfigurer{cfg})
+			time.Sleep(15 * time.Millisecond)
+			synctest.Wait()
+
+			vm.Close()
+			vm.Close()
+			synctest.Wait()
+
+			_, ok := vm.GetVisitorCfg("v-retry")
+			require.False(t, ok)
+		})
+	})
+
+	t.Run("retry tick racing with Close never rebinds port", func(t *testing.T) {
+		for range 20 {
+			blocker, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			port := blocker.Addr().(*net.TCPAddr).Port
+
+			vm := NewManager(t.Context(), "", &v1.ClientCommonConfig{}, nil, nil, nil)
+			vm.checkInterval = time.Millisecond
+
+			cfg := &v1.STCPVisitorConfig{
+				VisitorBaseConfig: v1.VisitorBaseConfig{
+					Name:       "v-port",
+					Type:       "stcp",
+					BindAddr:   "127.0.0.1",
+					BindPort:   port,
+					ServerName: "target",
+				},
+			}
+			// Initial start fails while blocker holds the port, starting keepVisitorsRunning.
+			vm.UpdateAll([]v1.VisitorConfigurer{cfg})
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = blocker.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				vm.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				vm.UpdateAll([]v1.VisitorConfigurer{cfg})
+			}()
+			close(start)
+			wg.Wait()
+
+			_, ok := vm.GetVisitorCfg("v-port")
+			require.False(t, ok)
+			vm.mu.RLock()
+			require.Empty(t, vm.visitors)
+			vm.mu.RUnlock()
+
+			// Give any in-flight tick goroutine a chance to run and verify port stays free.
+			time.Sleep(3 * time.Millisecond)
+			ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			if ln != nil {
+				_ = ln.Close()
+			}
+			require.NoError(t, err, "visitor port %d remained bound after Manager.Close", port)
+		}
+	})
 }

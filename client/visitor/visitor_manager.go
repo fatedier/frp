@@ -40,8 +40,9 @@ type Manager struct {
 	checkInterval           time.Duration
 	keepVisitorsRunningOnce sync.Once
 
-	mu  sync.RWMutex
-	ctx context.Context
+	closed bool
+	mu     sync.RWMutex
+	ctx    context.Context
 
 	stopCh chan struct{}
 }
@@ -93,6 +94,10 @@ func (vm *Manager) keepVisitorsRunning() {
 			return
 		case <-ticker.C:
 			vm.mu.Lock()
+			if vm.closed {
+				vm.mu.Unlock()
+				return
+			}
 			for _, cfg := range vm.cfgs {
 				name := cfg.GetBaseConfig().Name
 				if _, exist := vm.visitors[name]; !exist {
@@ -108,14 +113,16 @@ func (vm *Manager) keepVisitorsRunning() {
 func (vm *Manager) Close() {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
+	if vm.closed {
+		return
+	}
+	vm.closed = true
 	for _, v := range vm.visitors {
 		v.Close()
 	}
-	select {
-	case <-vm.stopCh:
-	default:
-		close(vm.stopCh)
-	}
+	vm.visitors = make(map[string]Visitor)
+	vm.cfgs = make(map[string]v1.VisitorConfigurer)
+	close(vm.stopCh)
 }
 
 // Hold lock before calling this function.
@@ -138,6 +145,12 @@ func (vm *Manager) startVisitor(cfg v1.VisitorConfigurer) (err error) {
 }
 
 func (vm *Manager) UpdateAll(cfgs []v1.VisitorConfigurer) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.closed {
+		return
+	}
+
 	if len(cfgs) > 0 {
 		// Only start keepVisitorsRunning goroutine once and only when there is at least one visitor.
 		vm.keepVisitorsRunningOnce.Do(func() {
@@ -149,8 +162,6 @@ func (vm *Manager) UpdateAll(cfgs []v1.VisitorConfigurer) {
 	cfgsMap := lo.KeyBy(cfgs, func(c v1.VisitorConfigurer) string {
 		return c.GetBaseConfig().Name
 	})
-	vm.mu.Lock()
-	defer vm.mu.Unlock()
 
 	delNames := make([]string, 0)
 	for name, oldCfg := range vm.cfgs {
