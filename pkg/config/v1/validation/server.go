@@ -16,6 +16,7 @@ package validation
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/samber/lo"
@@ -23,6 +24,8 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
 
+// ValidateServerConfig checks a completed frps configuration and collects
+// errors so the operator can correct them in one pass.
 func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, error) {
 	var (
 		warnings Warning
@@ -52,6 +55,7 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
 	}
 
 	errs = AppendError(errs, ValidatePort(c.BindPort, "bindPort"))
+	errs = AppendError(errs, validateSSHPassthroughAddr(c))
 	errs = AppendError(errs, ValidatePort(c.KCPBindPort, "kcpBindPort"))
 	errs = AppendError(errs, ValidatePort(c.QUICBindPort, "quicBindPort"))
 	errs = AppendError(errs, ValidatePort(c.VhostHTTPPort, "vhostHTTPPort"))
@@ -70,4 +74,28 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
 		}
 	}
 	return warnings, errs
+}
+
+// validateSSHPassthroughAddr requires a fixed TCP destination and rejects
+// forwarding loops that can be identified from the configured addresses.
+func validateSSHPassthroughAddr(c *v1.ServerConfig) error {
+	if c.SSHPassthroughAddr == "" {
+		return nil
+	}
+	dst, err := netip.ParseAddrPort(c.SSHPassthroughAddr)
+	bind, _ := netip.ParseAddr(c.BindAddr)
+	bind, ip := bind.Unmap(), dst.Addr().Unmap()
+	// An interface zone distinguishes link-local addresses, but adding one
+	// to a loopback address must not hide a forwarding loop.
+	if !ip.IsLinkLocalUnicast() {
+		bind, ip = bind.WithZone(""), ip.WithZone("")
+	}
+	unicast := ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsGlobalUnicast()
+	if err != nil || dst.Port() == 0 || !unicast {
+		return fmt.Errorf("sshPassthroughAddr must specify a unicast IP and port (1-65535)")
+	}
+	if int(dst.Port()) == c.BindPort && (bind == ip || (bind.IsUnspecified() && ip.IsLoopback())) {
+		return fmt.Errorf("sshPassthroughAddr must not point back to bindPort")
+	}
+	return nil
 }

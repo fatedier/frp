@@ -23,6 +23,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -160,6 +161,118 @@ func TestServiceAcceptConnectionTracksClientHelloPresence(t *testing.T) {
 			require.Equal(t, tc.expectedCodec, acceptedConn.udpPacketCodec)
 			require.IsType(t, &msg.NewWorkConn{}, acceptedConn.firstMsg)
 			require.NoError(t, acceptedConn.conn.Close())
+		})
+	}
+}
+
+// TestSSHPassthrough checks bidirectional forwarding, a failed backend dial
+// and shutdown with an active session.
+func TestSSHPassthrough(t *testing.T) {
+	target, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer target.Close()
+
+	cfg := &v1.ServerConfig{BindAddr: "127.0.0.1", SSHPassthroughAddr: target.Addr().String()}
+	require.NoError(t, cfg.Complete())
+	cfg.BindPort = 0
+	cfg.Transport.TLS.Force = true
+	svr, err := NewService(cfg)
+	require.NoError(t, err)
+	defer svr.Close()
+
+	// Write the greeting in pieces so it can span multiple TCP reads.
+	connect := func(parts ...string) net.Conn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", svr.listener.Addr().String(), 3*time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+		for _, part := range parts {
+			_, err = io.WriteString(c, part)
+			require.NoError(t, err)
+		}
+		return c
+	}
+
+	// A partial greeting must not hold up the next connection.
+	connect("SS")
+
+	go svr.Run(t.Context())
+	client := connect("SS", "H-2.0-test\r\n", "\x00payload")
+	require.NoError(t, target.SetDeadline(time.Now().Add(3*time.Second)))
+	backend, err := target.Accept()
+	require.NoError(t, err)
+	defer backend.Close()
+	require.NoError(t, backend.SetDeadline(time.Now().Add(3*time.Second)))
+	// The sniffed bytes and everything after them must arrive exactly once.
+	const greeting = "SSH-2.0-test\r\n\x00payload"
+	buf := make([]byte, len(greeting))
+	_, err = io.ReadFull(backend, buf)
+	require.NoError(t, err)
+	require.Equal(t, greeting, string(buf))
+	_, err = backend.Write(buf)
+	require.NoError(t, err)
+	_, err = io.ReadFull(client, buf)
+	require.NoError(t, err)
+	require.Equal(t, greeting, string(buf))
+
+	// A failed backend dial must not interrupt an established session.
+	require.NoError(t, target.Close())
+	_, err = connect("SSH-2.0-test\r\n").Read(buf)
+	// Closing with unread bytes can cause a TCP reset instead of EOF.
+	require.Error(t, err)
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	_, err = client.Write([]byte("!"))
+	require.NoError(t, err)
+	_, err = io.ReadFull(backend, buf[:1])
+	require.NoError(t, err)
+	require.Equal(t, byte('!'), buf[0])
+
+	// Shutdown must interrupt both sides of the active relay.
+	require.NoError(t, svr.Close())
+	for _, conn := range []net.Conn{client, backend} {
+		_, err = conn.Read(buf)
+		require.ErrorIs(t, err, io.EOF)
+	}
+}
+
+// TestSSHPassthroughDefaultListener checks that the original frp listener
+// receives all bytes when passthrough is disabled or the prefix differs.
+func TestSSHPassthroughDefaultListener(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, greeting string
+	}{
+		{"disabled", "", "SSH-2.0-test\r\n"},
+		{"different prefix", "127.0.0.1:2222", "SSHx2.0-test\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &v1.ServerConfig{BindAddr: "127.0.0.1", SSHPassthroughAddr: tc.target}
+			require.NoError(t, cfg.Complete())
+			cfg.BindPort = 0
+			svr, err := NewService(cfg)
+			require.NoError(t, err)
+			defer svr.Close()
+
+			client, err := net.DialTimeout("tcp", svr.listener.Addr().String(), 3*time.Second)
+			require.NoError(t, err)
+			defer client.Close()
+			_, err = io.WriteString(client, tc.greeting)
+			require.NoError(t, err)
+
+			// Inspect the stream before Run takes over the default listener.
+			accepted := make(chan net.Conn, 1)
+			go func() {
+				conn, _ := svr.listener.Accept()
+				accepted <- conn
+			}()
+			conn := waitForResult(t, accepted, "greeting on default listener")
+			require.NotNil(t, conn)
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			buf := make([]byte, len(tc.greeting))
+			_, err = io.ReadFull(conn, buf)
+			require.NoError(t, err)
+			require.Equal(t, tc.greeting, string(buf))
 		})
 	}
 }
