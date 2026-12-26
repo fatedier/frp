@@ -152,7 +152,7 @@ func (pm *Manager) PreparePluginReload() func() {
 	targets := make([]target, 0, len(pm.proxies))
 	for _, pw := range pm.proxies {
 		pw.mu.RLock()
-		if pw.Phase == ProxyPhaseRunning {
+		if pw.Phase != ProxyPhaseClosed {
 			if p := pw.reloadablePluginLocked(); p != nil {
 				targets = append(targets, target{pw: pw, p: p})
 			}
@@ -163,7 +163,7 @@ func (pm *Manager) PreparePluginReload() func() {
 	return func() {
 		for _, t := range targets {
 			t.pw.mu.RLock()
-			current := t.pw.Phase == ProxyPhaseRunning && t.pw.reloadablePluginLocked() == t.p
+			current := t.pw.Phase != ProxyPhaseClosed && t.pw.reloadablePluginLocked() == t.p
 			t.pw.mu.RUnlock()
 			if !current {
 				continue
