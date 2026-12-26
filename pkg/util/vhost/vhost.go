@@ -49,6 +49,37 @@ type (
 	failHookFunc    func(net.Conn)
 )
 
+// MuxerOption configures a Muxer during construction.
+type MuxerOption func(*Muxer)
+
+func WithCheckAuthFunc(f func(conn net.Conn, username, password string, reqInfoMap map[string]string) (bool, error)) MuxerOption {
+	return func(v *Muxer) {
+		v.checkAuth = f
+	}
+}
+
+func WithSuccessHookFunc(f func(net.Conn, map[string]string) error) MuxerOption {
+	return func(v *Muxer) {
+		v.successHook = f
+	}
+}
+
+func WithFailHookFunc(f func(net.Conn)) MuxerOption {
+	return func(v *Muxer) {
+		v.failHook = f
+	}
+}
+
+func WithRewriteHostFunc(f func(net.Conn, string) (net.Conn, error)) MuxerOption {
+	return func(v *Muxer) {
+		v.rewriteHost = f
+	}
+}
+
+func defaultFailHook(c net.Conn) {
+	_ = c.Close()
+}
+
 // Muxer is a functional component used for https and tcpmux proxies.
 // It accepts connections and extracts vhost information from the beginning of the connection data.
 // It then routes the connection to its appropriate listener.
@@ -68,35 +99,24 @@ func NewMuxer(
 	listener net.Listener,
 	vhostFunc muxFunc,
 	timeout time.Duration,
+	opts ...MuxerOption,
 ) (mux *Muxer, err error) {
 	mux = &Muxer{
 		listener:       listener,
 		timeout:        timeout,
 		vhostFunc:      vhostFunc,
+		failHook:       defaultFailHook,
 		registryRouter: NewRouters(),
 	}
-	go mux.run()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(mux)
+		}
+	}
+	if mux.failHook == nil {
+		mux.failHook = defaultFailHook
+	}
 	return mux, nil
-}
-
-func (v *Muxer) SetCheckAuthFunc(f authFunc) *Muxer {
-	v.checkAuth = f
-	return v
-}
-
-func (v *Muxer) SetSuccessHookFunc(f successHookFunc) *Muxer {
-	v.successHook = f
-	return v
-}
-
-func (v *Muxer) SetFailHookFunc(f failHookFunc) *Muxer {
-	v.failHook = f
-	return v
-}
-
-func (v *Muxer) SetRewriteHostFunc(f hostRewriteFunc) *Muxer {
-	v.rewriteHost = f
-	return v
 }
 
 func (v *Muxer) Close() error {
@@ -157,7 +177,9 @@ func (v *Muxer) getListener(name, path, httpUser string) (*Listener, bool) {
 	return nil, false
 }
 
-func (v *Muxer) run() {
+// Run accepts incoming connections from the underlying listener and dispatches
+// them until the listener is closed.
+func (v *Muxer) Run() {
 	for {
 		conn, err := v.listener.Accept()
 		if err != nil {
@@ -186,7 +208,11 @@ func (v *Muxer) handle(c net.Conn) {
 	l, ok := v.getListener(name, path, httpUser)
 	if !ok {
 		log.Debugf("http request for host [%s] path [%s] httpUser [%s] not found", name, path, httpUser)
-		v.failHook(sConn)
+		if v.failHook != nil {
+			v.failHook(sConn)
+		} else {
+			_ = sConn.Close()
+		}
 		return
 	}
 

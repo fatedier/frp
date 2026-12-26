@@ -22,27 +22,32 @@ import (
 	"time"
 )
 
-func newCloseTestMuxer() *Muxer {
-	return &Muxer{
-		timeout:        time.Second,
-		registryRouter: NewRouters(),
-		vhostFunc: func(c net.Conn) (net.Conn, map[string]string, error) {
+func newCloseTestMuxer(t *testing.T, opts ...MuxerOption) *Muxer {
+	t.Helper()
+	m, err := NewMuxer(
+		nil,
+		func(c net.Conn) (net.Conn, map[string]string, error) {
 			return c, map[string]string{"Host": "example.com"}, nil
 		},
+		time.Second,
+		opts...,
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return m
 }
 
 func testPendingHandoffIsClosed(t *testing.T, client, server net.Conn) {
 	t.Helper()
 
-	m := newCloseTestMuxer()
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	m.SetSuccessHookFunc(func(net.Conn, map[string]string) error {
+	m := newCloseTestMuxer(t, WithSuccessHookFunc(func(net.Conn, map[string]string) error {
 		close(entered)
 		<-release
 		return nil
-	})
+	}))
 	l, err := m.Listen(context.Background(), &RouteConfig{Domain: "example.com"})
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +105,7 @@ func TestListenerCloseReleasesPendingTCPConn(t *testing.T) {
 }
 
 func TestListenerCloseIsIdempotent(t *testing.T) {
-	m := newCloseTestMuxer()
+	m := newCloseTestMuxer(t)
 	l, err := m.Listen(context.Background(), &RouteConfig{Domain: "example.com"})
 	if err != nil {
 		t.Fatal(err)

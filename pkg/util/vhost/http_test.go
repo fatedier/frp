@@ -11,7 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -659,7 +662,7 @@ func TestHTTPUnroutedRequestDoesNotReusePooledConn(t *testing.T) {
 			if recorder.Code != http.StatusNotFound {
 				t.Errorf("unrouted request status = %d, want %d", recorder.Code, http.StatusNotFound)
 			}
-			if !bytes.Equal(recorder.Body.Bytes(), getNotFoundPageContent()) {
+			if !bytes.Equal(recorder.Body.Bytes(), rp.notFoundPage.Content()) {
 				t.Errorf("unrouted response body does not match the not-found page")
 			}
 			if got := backendRequests.Load(); got != 1 {
@@ -670,6 +673,42 @@ func TestHTTPUnroutedRequestDoesNotReusePooledConn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPReverseProxyCustomNotFoundPageIsolated(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "404-a.html")
+	pathB := filepath.Join(dir, "404-b.html")
+	require.NoError(t, os.WriteFile(pathA, []byte("http-404-a"), 0o600))
+	require.NoError(t, os.WriteFile(pathB, []byte("http-404-b"), 0o600))
+
+	rpA := NewHTTPReverseProxy(HTTPReverseProxyOptions{NotFoundPagePath: pathA}, NewRouters())
+	rpB := NewHTTPReverseProxy(HTTPReverseProxyOptions{NotFoundPagePath: pathB}, NewRouters())
+	rpDefault := NewHTTPReverseProxy(HTTPReverseProxyOptions{}, NewRouters())
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Go(func() {
+			for range 50 {
+				for _, tc := range []struct {
+					rp   *HTTPReverseProxy
+					want string
+				}{
+					{rpA, "http-404-a"},
+					{rpB, "http-404-b"},
+					{rpDefault, NotFound},
+				} {
+					req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+					req.Host = "missing.example.com"
+					rec := httptest.NewRecorder()
+					tc.rp.ServeHTTP(rec, req)
+					require.Equal(t, http.StatusNotFound, rec.Code)
+					require.Equal(t, tc.want, rec.Body.String())
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func newUnroutedTestRequest(proxyStyle bool, host, path string, withAuth bool) *http.Request {

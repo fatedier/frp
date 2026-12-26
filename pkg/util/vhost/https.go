@@ -28,11 +28,10 @@ type HTTPSMuxer struct {
 }
 
 func NewHTTPSMuxer(listener net.Listener, timeout time.Duration) (*HTTPSMuxer, error) {
-	mux, err := NewMuxer(listener, GetHTTPSHostname, timeout)
+	mux, err := NewMuxer(listener, GetHTTPSHostname, timeout, WithFailHookFunc(vhostFailed))
 	if err != nil {
 		return nil, err
 	}
-	mux.SetFailHookFunc(vhostFailed)
 	return &HTTPSMuxer{mux}, nil
 }
 

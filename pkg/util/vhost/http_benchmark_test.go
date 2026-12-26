@@ -66,8 +66,6 @@ func BenchmarkHTTPReverseProxyInjectAndRewrite(b *testing.B) {
 var notFoundPageBenchmarkSink []byte
 
 func BenchmarkGetNotFoundPageContent(b *testing.B) {
-	original := NotFoundPagePath
-	b.Cleanup(func() { NotFoundPagePath = original })
 	for _, tc := range []struct {
 		name string
 		page []byte
@@ -76,14 +74,15 @@ func BenchmarkGetNotFoundPageContent(b *testing.B) {
 		{"custom", bytes.Repeat([]byte("page"), 1024)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			NotFoundPagePath = ""
+			path := ""
 			if tc.name == "custom" {
-				NotFoundPagePath = filepath.Join(b.TempDir(), "404.html")
-				if err := os.WriteFile(NotFoundPagePath, tc.page, 0o600); err != nil {
+				path = filepath.Join(b.TempDir(), "404.html")
+				if err := os.WriteFile(path, tc.page, 0o600); err != nil {
 					b.Fatal(err)
 				}
 			}
-			if !bytes.Equal(getNotFoundPageContent(), tc.page) {
+			notFound := NewNotFoundPage(path)
+			if !bytes.Equal(notFound.Content(), tc.page) {
 				b.Fatal("unexpected page content")
 			}
 
@@ -91,7 +90,7 @@ func BenchmarkGetNotFoundPageContent(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(tc.page)))
 			for b.Loop() {
-				page = getNotFoundPageContent()
+				page = notFound.Content()
 			}
 			notFoundPageBenchmarkSink = page
 		})

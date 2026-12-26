@@ -28,23 +28,52 @@ import (
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
+type HTTPConnectTCPMuxerOption func(*HTTPConnectTCPMuxer)
+
+func WithNotFoundPage(page *vhost.NotFoundPage) HTTPConnectTCPMuxerOption {
+	return func(m *HTTPConnectTCPMuxer) {
+		m.notFoundPage = page
+	}
+}
+
 type HTTPConnectTCPMuxer struct {
 	*vhost.Muxer
 
 	// If passthrough is set to true, the CONNECT request will be forwarded to the backend service.
 	// Otherwise, it will return an OK response to the client and forward the remaining content to the backend service.
-	passthrough bool
+	passthrough  bool
+	notFoundPage *vhost.NotFoundPage
 }
 
-func NewHTTPConnectTCPMuxer(listener net.Listener, passthrough bool, timeout time.Duration) (*HTTPConnectTCPMuxer, error) {
-	ret := &HTTPConnectTCPMuxer{passthrough: passthrough}
-	mux, err := vhost.NewMuxer(listener, ret.getHostFromHTTPConnect, timeout)
+func NewHTTPConnectTCPMuxer(
+	listener net.Listener,
+	passthrough bool,
+	timeout time.Duration,
+	opts ...HTTPConnectTCPMuxerOption,
+) (*HTTPConnectTCPMuxer, error) {
+	ret := &HTTPConnectTCPMuxer{
+		passthrough:  passthrough,
+		notFoundPage: vhost.NewNotFoundPage(""),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(ret)
+		}
+	}
+	if ret.notFoundPage == nil {
+		ret.notFoundPage = vhost.NewNotFoundPage("")
+	}
+	mux, err := vhost.NewMuxer(
+		listener,
+		ret.getHostFromHTTPConnect,
+		timeout,
+		vhost.WithCheckAuthFunc(ret.auth),
+		vhost.WithSuccessHookFunc(ret.sendConnectResponse),
+		vhost.WithFailHookFunc(ret.vhostFailed),
+	)
 	if err != nil {
 		return nil, err
 	}
-	mux.SetCheckAuthFunc(ret.auth).
-		SetSuccessHookFunc(ret.sendConnectResponse).
-		SetFailHookFunc(vhostFailed)
 	ret.Muxer = mux
 	return ret, nil
 }
@@ -96,8 +125,8 @@ func (muxer *HTTPConnectTCPMuxer) auth(c net.Conn, username, password string, re
 	return false, nil
 }
 
-func vhostFailed(c net.Conn) {
-	res := vhost.NotFoundResponse()
+func (muxer *HTTPConnectTCPMuxer) vhostFailed(c net.Conn) {
+	res := muxer.notFoundPage.Response()
 	if res.Body != nil {
 		defer res.Body.Close()
 	}

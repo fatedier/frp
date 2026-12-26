@@ -204,7 +204,12 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			return nil, fmt.Errorf("create server listener error, %v", err)
 		}
 
-		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(l, cfg.TCPMuxPassthrough, vhostReadWriteTimeout)
+		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(
+			l,
+			cfg.TCPMuxPassthrough,
+			vhostReadWriteTimeout,
+			tcpmux.WithNotFoundPage(vhost.NewNotFoundPage(cfg.Custom404Page)),
+		)
 		if err != nil {
 			_ = l.Close()
 			return nil, fmt.Errorf("create vhost tcpMuxer error, %v", err)
@@ -224,9 +229,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	// Init TCP mux group controller
 	svr.rc.TCPMuxGroupCtl = group.NewTCPMuxGroupCtl(svr.rc.TCPMuxHTTPConnectMuxer)
-
-	// Init 404 not found page
-	vhost.NotFoundPagePath = cfg.Custom404Page
 
 	var (
 		httpMuxOn  bool
@@ -304,6 +306,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if cfg.VhostHTTPPort > 0 {
 		rp := vhost.NewHTTPReverseProxy(vhost.HTTPReverseProxyOptions{
 			ResponseHeaderTimeoutS: cfg.VhostHTTPTimeout,
+			NotFoundPagePath:       cfg.Custom404Page,
 		}, svr.httpVhostRouter)
 		svr.rc.HTTPReverseProxy = rp
 
@@ -485,6 +488,13 @@ func (svr *Service) Run(ctx context.Context) {
 
 	if svr.sshTunnelGateway != nil {
 		go svr.sshTunnelGateway.Run()
+	}
+
+	if svr.rc.VhostHTTPSMuxer != nil {
+		go svr.rc.VhostHTTPSMuxer.Run()
+	}
+	if svr.rc.TCPMuxHTTPConnectMuxer != nil {
+		go svr.rc.TCPMuxHTTPConnectMuxer.Run()
 	}
 
 	svr.HandleListener(svr.listener, false)
