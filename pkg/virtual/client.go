@@ -51,8 +51,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		Common:                 options.Common,
 		ConfigSourceAggregator: aggregator,
 		ClientSpec:             options.Spec,
-		ConnectorCreator: func(context.Context, *v1.ClientCommonConfig) client.Connector {
+		ConnectorCreator: func(ctx context.Context, _ *v1.ClientCommonConfig) client.Connector {
 			return &pipeConnector{
+				ctx:          ctx,
 				peerListener: ln,
 			}
 		},
@@ -77,6 +78,7 @@ func (c *Client) UpdateProxyConfigurer(proxyCfgs []v1.ProxyConfigurer) {
 }
 
 func (c *Client) Run(ctx context.Context) error {
+	defer c.l.Close()
 	return c.svr.Run(ctx)
 }
 
@@ -90,6 +92,7 @@ func (c *Client) Close() {
 }
 
 type pipeConnector struct {
+	ctx          context.Context
 	peerListener *netpkg.InternalListener
 }
 
@@ -97,17 +100,37 @@ func (pc *pipeConnector) Open() error {
 	return nil
 }
 
+type ctxPipeConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *ctxPipeConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 func (pc *pipeConnector) Connect() (net.Conn, error) {
+	if pc.ctx != nil {
+		if err := pc.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	c1, c2 := net.Pipe()
 	if err := pc.peerListener.PutConn(c1); err != nil {
 		c1.Close()
 		c2.Close()
 		return nil, err
 	}
-	return c2, nil
+	if pc.ctx == nil {
+		return c2, nil
+	}
+	stop := context.AfterFunc(pc.ctx, func() {
+		_ = c2.Close()
+	})
+	return &ctxPipeConn{Conn: c2, stop: stop}, nil
 }
 
 func (pc *pipeConnector) Close() error {
-	pc.peerListener.Close()
 	return nil
 }

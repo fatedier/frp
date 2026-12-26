@@ -15,6 +15,7 @@
 package ssh
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,9 @@ import (
 )
 
 type Gateway struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	bindPort int
 	ln       net.Listener
 
@@ -90,7 +94,10 @@ func NewGateway(
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Gateway{
+		ctx:                ctx,
+		cancel:             cancel,
 		bindPort:           cfg.BindPort,
 		ln:                 ln,
 		peerServerListener: peerServerListener,
@@ -99,16 +106,23 @@ func NewGateway(
 }
 
 func (g *Gateway) Run() {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		conn, err := g.ln.Accept()
 		if err != nil {
 			return
 		}
-		go g.handleConn(conn)
+		wg.Go(func() {
+			g.handleConn(conn)
+		})
 	}
 }
 
 func (g *Gateway) Close() error {
+	if g.cancel != nil {
+		g.cancel()
+	}
 	return g.ln.Close()
 }
 
@@ -119,7 +133,7 @@ func (g *Gateway) handleConn(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	if err := ts.Run(); err != nil {
+	if err := ts.RunContext(g.ctx); err != nil {
 		if _, ok := errors.AsType[tunnelServerError](err); ok {
 			log.Errorf("ssh tunnel server run error: %v", err)
 		} else {
