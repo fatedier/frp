@@ -40,6 +40,58 @@ func TestInternalListenerAcceptAfterClose(t *testing.T) {
 	require.Nil(t, conn)
 }
 
+func TestInternalListenerReservationCapacityAndClose(t *testing.T) {
+	ln := NewInternalListener()
+	capacity := cap(ln.acceptCh)
+
+	// Reservations count toward capacity alongside queued connections.
+	reservations := make([]*InternalListenerReservation, 0, capacity)
+	for range capacity {
+		res, err := ln.Reserve()
+		require.NoError(t, err)
+		reservations = append(reservations, res)
+	}
+
+	_, err := ln.Reserve()
+	require.ErrorIs(t, err, errListenerFull)
+	c1, c2 := stdnet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	require.ErrorIs(t, ln.TryPutConn(c1), errListenerFull)
+
+	// Canceling one reservation frees exactly one slot; duplicate Cancel is a no-op.
+	require.True(t, reservations[0].Cancel())
+	require.False(t, reservations[0].Cancel())
+	require.ErrorIs(t, reservations[0].Commit(c1), errReservationFinished)
+	require.NoError(t, ln.TryPutConn(c1))
+	require.ErrorIs(t, ln.TryPutConn(c1), errListenerFull)
+
+	got, err := ln.Accept()
+	require.NoError(t, err)
+	require.Same(t, c1, got)
+
+	// Committing publishes the connection to Accept; subsequent Cancel is a no-op.
+	require.NoError(t, reservations[1].Commit(c2))
+	require.False(t, reservations[1].Cancel())
+	got, err = ln.Accept()
+	require.NoError(t, err)
+	require.Same(t, c2, got)
+
+	// Closing before Commit returns net.ErrClosed without panicking under -race.
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = ln.Close() })
+	for _, res := range reservations[2:] {
+		wg.Go(func() {
+			err := res.Commit(c1)
+			if err != nil {
+				require.ErrorIs(t, err, stdnet.ErrClosed)
+			}
+		})
+	}
+	wg.Wait()
+	require.NoError(t, ln.Close())
+}
+
 func TestEncryptionBlockCompatibility(t *testing.T) {
 	key := []byte("stream-key")
 	block, err := libcrypto.NewBlock(key)

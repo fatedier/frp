@@ -21,14 +21,25 @@ import (
 	"sync"
 )
 
-var errListenerFull = errors.New("put conn error: listener is full")
+var (
+	errListenerFull        = errors.New("put conn error: listener is full")
+	errReservationFinished = errors.New("internal listener reservation already finished")
+)
 
 // InternalListener is a listener that can be used to accept connections from
 // other goroutines.
 type InternalListener struct {
 	acceptCh chan net.Conn
+	reserved int
 	closed   bool
 	mu       sync.Mutex
+}
+
+// InternalListenerReservation holds a reserved queue slot on an InternalListener.
+// Call Commit to deliver a connection into the slot or Cancel to release it.
+type InternalListenerReservation struct {
+	l    *InternalListener
+	done bool
 }
 
 func NewInternalListener() *InternalListener {
@@ -61,12 +72,68 @@ func (l *InternalListener) TryPutConn(conn net.Conn) error {
 	if l.closed {
 		return fmt.Errorf("put conn error: listener is closed")
 	}
-	select {
-	case l.acceptCh <- conn:
-		return nil
-	default:
+	if len(l.acceptCh)+l.reserved >= cap(l.acceptCh) {
 		return errListenerFull
 	}
+	l.acceptCh <- conn
+	return nil
+}
+
+// Reserve reserves one queue slot without exposing a connection to Accept yet.
+// Call Commit to publish a connection into the slot, or Cancel to release it.
+func (l *InternalListener) Reserve() (*InternalListenerReservation, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, fmt.Errorf("put conn error: listener is closed")
+	}
+	if len(l.acceptCh)+l.reserved >= cap(l.acceptCh) {
+		return nil, errListenerFull
+	}
+	l.reserved++
+	return &InternalListenerReservation{l: l}, nil
+}
+
+// Commit publishes conn to Accept using the reserved slot.
+// If the listener was closed before Commit, Commit returns net.ErrClosed and
+// leaves ownership of conn with the caller.
+func (r *InternalListenerReservation) Commit(conn net.Conn) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	l := r.l
+	l.mu.Lock()
+	if r.done {
+		l.mu.Unlock()
+		return errReservationFinished
+	}
+	r.done = true
+	l.reserved--
+	if l.closed {
+		l.mu.Unlock()
+		return net.ErrClosed
+	}
+	l.acceptCh <- conn
+	l.mu.Unlock()
+	return nil
+}
+
+// Cancel releases the reserved slot if it has not already been committed or canceled.
+// It returns true if this call released an active reservation.
+func (r *InternalListenerReservation) Cancel() bool {
+	if r == nil {
+		return false
+	}
+	l := r.l
+	l.mu.Lock()
+	if r.done {
+		l.mu.Unlock()
+		return false
+	}
+	r.done = true
+	l.reserved--
+	l.mu.Unlock()
+	return true
 }
 
 func (l *InternalListener) Close() error {
