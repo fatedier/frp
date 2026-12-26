@@ -20,7 +20,6 @@ import (
 	"net"
 	"sync"
 
-	"github.com/fatedier/golib/errors"
 	pp "github.com/pires/go-proxyproto"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -70,39 +69,76 @@ type Plugin interface {
 }
 
 type Listener struct {
-	conns  chan net.Conn
-	closed bool
-	mu     sync.Mutex
+	conns   chan net.Conn
+	closeCh chan struct{}
+
+	mu        sync.Mutex
+	closed    bool
+	putWg     sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func NewProxyListener() *Listener {
 	return &Listener{
-		conns: make(chan net.Conn, 64),
+		conns:   make(chan net.Conn, 64),
+		closeCh: make(chan struct{}),
 	}
 }
 
 func (l *Listener) Accept() (net.Conn, error) {
-	conn, ok := <-l.conns
-	if !ok {
-		return nil, fmt.Errorf("listener closed")
+	select {
+	case <-l.closeCh:
+		return nil, net.ErrClosed
+	default:
 	}
-	return conn, nil
+
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closeCh:
+		return nil, net.ErrClosed
+	}
 }
 
+// PutConn hands conn to the listener for Accept to return. If PutConn returns
+// a non-nil error, the caller retains ownership of conn and must close it.
 func (l *Listener) PutConn(conn net.Conn) error {
-	err := errors.PanicToError(func() {
-		l.conns <- conn
-	})
-	return err
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return net.ErrClosed
+	}
+	l.putWg.Add(1)
+	l.mu.Unlock()
+	defer l.putWg.Done()
+
+	select {
+	case l.conns <- conn:
+		return nil
+	case <-l.closeCh:
+		return net.ErrClosed
+	}
 }
 
 func (l *Listener) Close() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.closed {
-		close(l.conns)
+	l.closeOnce.Do(func() {
+		l.mu.Lock()
 		l.closed = true
-	}
+		close(l.closeCh)
+		l.mu.Unlock()
+
+		l.putWg.Wait()
+		for {
+			select {
+			case conn := <-l.conns:
+				if conn != nil {
+					_ = conn.Close()
+				}
+			default:
+				return
+			}
+		}
+	})
 	return nil
 }
 
