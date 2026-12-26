@@ -90,6 +90,10 @@ func (pm *Manager) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn, 
 func (pm *Manager) Close() {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
+	if pm.closed {
+		return
+	}
+	pm.closed = true
 	for _, pxy := range pm.proxies {
 		pxy.Stop()
 	}
@@ -176,12 +180,16 @@ func (pm *Manager) PreparePluginReload() func() {
 }
 
 func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.closed {
+		return
+	}
+
 	xl := xlog.FromContextSafe(pm.ctx)
 	proxyCfgsMap := lo.KeyBy(proxyCfgs, func(c v1.ProxyConfigurer) string {
 		return c.GetBaseConfig().Name
 	})
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
 
 	delPxyNames := make([]string, 0)
 	for name, pxy := range pm.proxies {
