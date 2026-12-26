@@ -168,16 +168,9 @@ func newXTCPYamuxConfig() *fmux.Config {
 
 func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
-	listenConn.Close()
-	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
-	lConn, err := net.DialUDP("udp", laddr, raddr)
-	if err != nil {
-		xl.Warnf("dial udp error: %v", err)
-		return
-	}
-	defer lConn.Close()
+	defer listenConn.Close()
 
-	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String())
+	remote, err := netpkg.NewKCPConnFromUDP(listenConn, false, raddr.String())
 	if err != nil {
 		xl.Warnf("create kcp connection from udp connection error: %v", err)
 		return
@@ -185,6 +178,7 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 
 	session, err := fmux.Server(remote, newXTCPYamuxConfig())
 	if err != nil {
+		_ = remote.Close()
 		xl.Errorf("create mux session error: %v", err)
 		return
 	}
