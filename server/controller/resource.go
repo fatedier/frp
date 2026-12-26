@@ -64,6 +64,12 @@ type ResourceController struct {
 }
 
 func (rc *ResourceController) Close() error {
+	if rc.TCPPortManager != nil {
+		rc.TCPPortManager.Close()
+	}
+	if rc.UDPPortManager != nil {
+		rc.UDPPortManager.Close()
+	}
 	if rc.VhostHTTPSMuxer != nil {
 		rc.VhostHTTPSMuxer.Close()
 	}
