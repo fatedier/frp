@@ -19,6 +19,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	libcrypto "github.com/fatedier/golib/crypto"
@@ -28,10 +29,13 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/log"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
+	"github.com/fatedier/frp/server/controller"
+	"github.com/fatedier/frp/server/metrics"
 )
 
 func TestProxyWorkConnEncryptionBlock(t *testing.T) {
@@ -193,4 +197,172 @@ func getStartWorkConnFromPool(t *testing.T, cfg v1.ProxyConfigurer, wireProtocol
 	require.NoError(t, clientMsgConn.ReadMsgInto(&startMsg))
 	require.NoError(t, <-errCh)
 	return startMsg
+}
+
+type recordingServerMetrics struct {
+	openCount  atomic.Int64
+	closeCount atomic.Int64
+	trafficIn  atomic.Int64
+	trafficOut atomic.Int64
+}
+
+func (*recordingServerMetrics) NewClient()                              {}
+func (*recordingServerMetrics) CloseClient()                            {}
+func (*recordingServerMetrics) NewProxy(string, string, string, string) {}
+func (*recordingServerMetrics) CloseProxy(string, string)               {}
+func (m *recordingServerMetrics) OpenConnection(string, string)         { m.openCount.Add(1) }
+func (m *recordingServerMetrics) CloseConnection(string, string)        { m.closeCount.Add(1) }
+func (m *recordingServerMetrics) AddTrafficIn(_, _ string, n int64)     { m.trafficIn.Add(n) }
+func (m *recordingServerMetrics) AddTrafficOut(_, _ string, n int64)    { m.trafficOut.Add(n) }
+
+func TestProxyStatsConnTrafficDirectionAndCloseCount(t *testing.T) {
+	origMetrics := metrics.Server
+	t.Cleanup(func() { metrics.Server = origMetrics })
+
+	t.Run("HTTPProxy GetRealConn", func(t *testing.T) {
+		rec := &recordingServerMetrics{}
+		metrics.Server = rec
+
+		clientPipe, serverPipe := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientPipe.Close()
+			_ = serverPipe.Close()
+		})
+
+		serverMsgConn := msg.NewConn(serverPipe, msg.NewV2ReadWriter(serverPipe))
+		clientMsgConn := msg.NewConn(clientPipe, msg.NewV2ReadWriter(clientPipe))
+
+		cfg := &v1.HTTPProxyConfig{
+			ProxyBaseConfig: v1.ProxyBaseConfig{Name: "web", Type: string(v1.ProxyTypeHTTP)},
+		}
+		pxy := &HTTPProxy{
+			BaseProxy: &BaseProxy{
+				name:         cfg.Name,
+				configurer:   cfg,
+				ctx:          xlog.NewContext(t.Context(), xlog.New()),
+				xl:           xlog.New(),
+				wireProtocol: wire.ProtocolV2,
+				getWorkConnFn: func() (*WorkConn, error) {
+					return NewWorkConn(serverMsgConn), nil
+				},
+			},
+			cfg: cfg,
+		}
+
+		const reqBody = "http-request"
+		const respBody = "http-response-body"
+		peerDone := make(chan error, 1)
+		go func() {
+			var startMsg msg.StartWorkConn
+			if err := clientMsgConn.ReadMsgInto(&startMsg); err != nil {
+				peerDone <- err
+				return
+			}
+			buf := make([]byte, len(reqBody))
+			if _, err := io.ReadFull(clientPipe, buf); err != nil {
+				peerDone <- err
+				return
+			}
+			if _, err := clientPipe.Write([]byte(respBody)); err != nil {
+				peerDone <- err
+				return
+			}
+			peerDone <- nil
+		}()
+
+		conn, err := pxy.GetRealConn("127.0.0.1:8080")
+		require.NoError(t, err)
+		require.Equal(t, int64(1), rec.openCount.Load())
+
+		_, err = conn.Write([]byte(reqBody))
+		require.NoError(t, err)
+		got := make([]byte, len(respBody))
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		require.Equal(t, respBody, string(got))
+		require.NoError(t, <-peerDone)
+
+		require.NoError(t, conn.Close())
+		require.NoError(t, conn.Close())
+		require.Equal(t, int64(1), rec.closeCount.Load())
+		require.Equal(t, int64(len(reqBody)), rec.trafficIn.Load())
+		require.Equal(t, int64(len(respBody)), rec.trafficOut.Load())
+	})
+
+	t.Run("BaseProxy handleUserTCPConnection", func(t *testing.T) {
+		rec := &recordingServerMetrics{}
+		metrics.Server = rec
+
+		workClient, workServer := net.Pipe()
+		userClient, userServer := net.Pipe()
+		t.Cleanup(func() {
+			_ = workClient.Close()
+			_ = workServer.Close()
+			_ = userClient.Close()
+			_ = userServer.Close()
+		})
+
+		serverMsgConn := msg.NewConn(workServer, msg.NewV2ReadWriter(workServer))
+		clientMsgConn := msg.NewConn(workClient, msg.NewV2ReadWriter(workClient))
+
+		cfg := &v1.TCPProxyConfig{
+			ProxyBaseConfig: v1.ProxyBaseConfig{Name: "ssh", Type: string(v1.ProxyTypeTCP)},
+		}
+		pxy := &BaseProxy{
+			name:         cfg.Name,
+			configurer:   cfg,
+			rc:           &controller.ResourceController{PluginManager: plugin.NewManager()},
+			ctx:          xlog.NewContext(t.Context(), xlog.New()),
+			xl:           xlog.New(),
+			wireProtocol: wire.ProtocolV2,
+			getWorkConnFn: func() (*WorkConn, error) {
+				return NewWorkConn(serverMsgConn), nil
+			},
+		}
+
+		const fromUser = "user-bytes"
+		const fromBackend = "backend-response-bytes"
+
+		handleDone := make(chan struct{})
+		go func() {
+			defer close(handleDone)
+			pxy.handleUserTCPConnection(t.Context(), userServer)
+		}()
+
+		workDone := make(chan error, 1)
+		go func() {
+			var startMsg msg.StartWorkConn
+			if err := clientMsgConn.ReadMsgInto(&startMsg); err != nil {
+				workDone <- err
+				return
+			}
+			buf := make([]byte, len(fromUser))
+			if _, err := io.ReadFull(workClient, buf); err != nil {
+				workDone <- err
+				return
+			}
+			if _, err := workClient.Write([]byte(fromBackend)); err != nil {
+				workDone <- err
+				return
+			}
+			_ = workClient.Close()
+			workDone <- nil
+		}()
+
+		_, err := userClient.Write([]byte(fromUser))
+		require.NoError(t, err)
+		got := make([]byte, len(fromBackend))
+		_, err = io.ReadFull(userClient, got)
+		require.NoError(t, err)
+		require.Equal(t, fromBackend, string(got))
+		require.NoError(t, userClient.Close())
+
+		require.NoError(t, <-workDone)
+		<-handleDone
+
+		require.Equal(t, int64(1), rec.openCount.Load())
+		require.Equal(t, int64(1), rec.closeCount.Load())
+		require.Equal(t, int64(len(fromUser)), rec.trafficIn.Load())
+		require.Equal(t, int64(len(fromBackend)), rec.trafficOut.Load())
+	})
 }
