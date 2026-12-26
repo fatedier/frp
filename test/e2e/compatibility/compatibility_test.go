@@ -68,11 +68,6 @@ func TestMain(m *testing.M) {
 	registerFlags(flag.CommandLine)
 	flag.Parse()
 
-	if err := validateCompatContext(&compatCtx); err != nil {
-		fmt.Println(err)
-		os.Exit(1)
-	}
-
 	framework.TestContext.Debug = compatCtx.Debug
 	framework.TestContext.LogLevel = compatCtx.LogLevel
 	log.InitLogger("console", compatCtx.LogLevel, 0, true)
@@ -80,6 +75,10 @@ func TestMain(m *testing.M) {
 }
 
 func TestCompatibilityE2E(t *testing.T) {
+	if err := validateCompatContext(&compatCtx); err != nil {
+		t.Fatal(err)
+	}
+
 	gomega.RegisterFailHandler(framework.Fail)
 
 	suiteConfig, reporterConfig := ginkgo.GinkgoConfiguration()
