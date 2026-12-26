@@ -28,18 +28,42 @@ const (
 	defaultMTU     = 1420
 )
 
-func openTun(_ context.Context, addr string) (tun.Device, error) {
-	dev, err := tun.CreateTUN(defaultTunName, defaultMTU)
+type darwinTunOps struct {
+	createTUN   func(name string, mtu int) (tun.Device, error)
+	configureIf func(name string, ip, peerIP net.IP, mtu int) error
+	addRoutes   func(ifName string, routes []net.IPNet) error
+}
+
+var defaultDarwinTunOps = darwinTunOps{
+	createTUN: tun.CreateTUN,
+	configureIf: func(name string, ip, peerIP net.IP, mtu int) error {
+		return exec.Command("ifconfig", name, "inet", ip.String(), peerIP.String(), "mtu", fmt.Sprint(mtu), "up").Run()
+	},
+	addRoutes: addRoutes,
+}
+
+func openTun(ctx context.Context, addr string) (tun.Device, error) {
+	return openTunWithOps(ctx, addr, defaultDarwinTunOps)
+}
+
+func openTunWithOps(_ context.Context, addr string, ops darwinTunOps) (tun.Device, error) {
+	ip, ipNet, err := net.ParseCIDR(addr)
 	if err != nil {
 		return nil, err
 	}
+
+	dev, err := ops.createTUN(defaultTunName, defaultMTU)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = dev.Close()
+		}
+	}()
 
 	name, err := dev.Name()
-	if err != nil {
-		return nil, err
-	}
-
-	ip, ipNet, err := net.ParseCIDR(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -48,15 +72,17 @@ func openTun(_ context.Context, addr string) (tun.Device, error) {
 	peerIP := generatePeerIP(ip)
 
 	// Configure the interface with proper point-to-point addressing
-	if err = exec.Command("ifconfig", name, "inet", ip.String(), peerIP.String(), "mtu", fmt.Sprint(defaultMTU), "up").Run(); err != nil {
+	if err = ops.configureIf(name, ip, peerIP, defaultMTU); err != nil {
 		return nil, err
 	}
 
 	// Add default route for the tunnel subnet
 	routes := []net.IPNet{*ipNet}
-	if err = addRoutes(name, routes); err != nil {
+	if err = ops.addRoutes(name, routes); err != nil {
 		return nil, err
 	}
+
+	ok = true
 	return dev, nil
 }
 
