@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -70,7 +71,8 @@ type Control struct {
 	// manage all visitors
 	vm *visitor.Manager
 
-	doneCh chan struct{}
+	doneCh           chan struct{}
+	closeSessionOnce sync.Once
 
 	// of time.Time, last time got the Pong message
 	lastPong atomic.Value
@@ -217,10 +219,15 @@ func (ctl *Control) handlePong(m msg.Message) {
 	xl.Debugf("receive heartbeat from server")
 }
 
-// closeSession closes the control connection.
+// closeSession stops the control dispatcher and closes the control connection and connector.
 func (ctl *Control) closeSession() {
-	ctl.sessionCtx.Conn.Close()
-	ctl.sessionCtx.Connector.Close()
+	ctl.closeSessionOnce.Do(func() {
+		if ctl.msgDispatcher != nil {
+			ctl.msgDispatcher.Stop()
+		}
+		ctl.sessionCtx.Conn.Close()
+		ctl.sessionCtx.Connector.Close()
+	})
 }
 
 func (ctl *Control) Close() error {
@@ -228,10 +235,34 @@ func (ctl *Control) Close() error {
 }
 
 func (ctl *Control) GracefulClose(d time.Duration) error {
+	if d <= 0 {
+		ctl.closeSession()
+		ctl.pm.Close()
+		ctl.vm.Close()
+		return nil
+	}
+
+	deadline := time.Now().Add(d)
+	timeoutTimer := time.AfterFunc(d, ctl.closeSession)
+	defer timeoutTimer.Stop()
 	ctl.pm.Close()
 	ctl.vm.Close()
 
-	time.Sleep(d)
+	if timeoutTimer.Stop() {
+		var dispatcherDone <-chan struct{}
+		if ctl.msgDispatcher != nil {
+			dispatcherDone = ctl.msgDispatcher.Done()
+		}
+		if remaining := time.Until(deadline); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctl.doneCh:
+			case <-dispatcherDone:
+			}
+		}
+	}
 
 	ctl.closeSession()
 	return nil
