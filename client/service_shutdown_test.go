@@ -158,6 +158,15 @@ func TestGracefulCloseDoesNotBlockDuringStop(t *testing.T) {
 	}
 }
 
+func TestServiceGracefulClosePreservesFirstDuration(t *testing.T) {
+	const firstDuration = 150 * time.Millisecond
+
+	svr := newGracefulCloseTestService()
+	svr.GracefulClose(firstDuration)
+	svr.Close()
+	require.Equal(t, firstDuration, time.Duration(svr.gracefulShutdownDuration.Load()))
+}
+
 func TestServiceRejectsLateReconnectAfterStop(t *testing.T) {
 	visitorPort := getFreeTCPPort(t)
 	cfgSource := source.NewConfigSource()

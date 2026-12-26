@@ -18,7 +18,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // Preserve the original exported constructor function type.
@@ -27,7 +30,7 @@ var _ func(ReadWriter) *Dispatcher = NewDispatcher
 func TestDispatcherEnqueueRejectsStoppedDispatcher(t *testing.T) {
 	c := newRegressionControl(t)
 	d := NewDispatcher(c)
-	d.stop()
+	d.Stop()
 
 	// Model shutdown after Send's initial check: the stop and buffered send
 	// cases are both ready. A send selected here must still return EOF.
@@ -78,5 +81,66 @@ func TestDispatcherAcceptsReadWriterWithoutClose(t *testing.T) {
 			t.Fatal("Done closed before the non-closable reader returned")
 		default:
 		}
+	})
+}
+
+func TestDispatcherStopIdempotentAndUnblocksFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newRegressionControl(t)
+		regressionWarm(t, c)
+		defer c.transport.close()
+		entered, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+		c.beforeWrite = func() { close(entered); <-release }
+
+		d := NewDispatcher(c)
+		if err := d.Send(&ReqWorkConn{}); err != nil {
+			t.Fatal(err)
+		}
+		d.Run()
+		regressionAwait(t, entered, "blocked transport write")
+
+		for range cap(d.sendCh) {
+			if err := d.Send(&ReqWorkConn{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		sent := make(chan error, 1)
+		go func() { sent <- d.Send(&ReqWorkConn{}) }()
+		synctest.Wait()
+		select {
+		case err := <-sent:
+			t.Fatalf("Send did not block on full queue: %v", err)
+		default:
+		}
+
+		// Concurrent Stop calls must be idempotent, unblock senders, and close rw once.
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				d.Stop()
+			})
+		}
+		wg.Wait()
+
+		select {
+		case err := <-sent:
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("blocked Send after Stop: %v, want EOF", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Stop did not unblock full-queue sender")
+		}
+		if err := d.Send(&ReqWorkConn{}); !errors.Is(err, io.EOF) {
+			t.Fatalf("Send after Stop: %v, want EOF", err)
+		}
+		if got := c.closeCalls.Load(); got != 1 {
+			t.Fatalf("Stop close calls = %d, want 1", got)
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		regressionAwait(t, d.Done(), "dispatcher cleanup after Stop")
 	})
 }

@@ -529,13 +529,13 @@ func (svr *Service) Close() {
 }
 
 func (svr *Service) GracefulClose(d time.Duration) {
-	svr.gracefulShutdownDuration.Store(int64(d))
 	svr.lifecycleMu.Lock()
 	if svr.closed {
 		svr.lifecycleMu.Unlock()
 		return
 	}
 	svr.closed = true
+	svr.gracefulShutdownDuration.Store(int64(d))
 	cancel := svr.cancel
 	svr.lifecycleMu.Unlock()
 	if cancel != nil {
