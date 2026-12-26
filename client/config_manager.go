@@ -49,6 +49,9 @@ func (m *serviceConfigManager) ReloadFromFile(strict bool) error {
 	err = func() error {
 		m.svr.reloadMu.Lock()
 		defer m.svr.reloadMu.Unlock()
+		if m.svr.stopped {
+			return errServiceStopped
+		}
 
 		// Snapshot plugins and apply config in the same transaction as control handoff.
 		m.svr.ctlMu.RLock()
@@ -327,6 +330,9 @@ func (s storeKind[T]) mutateAndReload(
 	var zero T
 	m.svr.reloadMu.Lock()
 	defer m.svr.reloadMu.Unlock()
+	if m.svr.stopped {
+		return zero, fmt.Errorf("%w: %v", configmgmt.ErrApplyConfig, errServiceStopped)
+	}
 
 	storeSource := m.svr.storeSource
 	if storeSource == nil {

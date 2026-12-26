@@ -64,6 +64,8 @@ func (e cancelErr) Error() string {
 	return e.Err.Error()
 }
 
+var errServiceStopped = errors.New("service is stopped")
+
 // ServiceOptions contains options for creating a new client service.
 type ServiceOptions struct {
 	Common *v1.ClientCommonConfig
@@ -113,8 +115,8 @@ func setServiceOptionsDefault(options *ServiceOptions) error {
 // Service is the client service that connects to frps and provides proxy services.
 type Service struct {
 	ctlMu sync.RWMutex
-	// Stores gracefulShutdownDuration independently from ctlMu, because the
-	// graceful shutdown wait may hold ctlMu for an arbitrary duration.
+	// Stores gracefulShutdownDuration independently so GracefulClose and stop
+	// synchronize without holding ctlMu during the graceful shutdown wait.
 	gracefulShutdownDuration atomic.Int64
 	// manager control connection with server
 	ctl *Control
@@ -129,12 +131,14 @@ type Service struct {
 	webServer     *httppkg.Server
 	metricsServer *httppkg.Server
 
+	// Immutable after NewService; stop calls Stop at most once.
 	vnetController *vnet.Controller
 
 	cfgMu sync.RWMutex
-	// reloadMu serializes config updates with control startup and publication,
-	// keeping reloadCommon and applied config in sync across reloads and reconnects.
+	// reloadMu serializes config updates with control startup, publication, and
+	// shutdown, keeping reloadCommon, applied config, and stopped state in sync.
 	reloadMu sync.Mutex
+	stopped  bool
 	common   *v1.ClientCommonConfig
 	// reloadCommon is used for filtering/defaulting during config-source reloads.
 	// It can be updated by /api/reload without mutating startup-only common behavior.
@@ -315,7 +319,10 @@ func (svr *Service) Run(ctx context.Context) error {
 
 	// first login to frps
 	svr.loopLoginUntilSuccess(10*time.Second, lo.FromPtr(svr.common.LoginFailExit))
-	if svr.ctl == nil {
+	svr.ctlMu.RLock()
+	ctl := svr.ctl
+	svr.ctlMu.RUnlock()
+	if ctl == nil {
 		cancelCause := cancelErr{}
 		_ = errors.As(context.Cause(svr.ctx), &cancelCause)
 		return fmt.Errorf("login to the server failed: %v. With loginFailExit enabled, no additional retries will be attempted", cancelCause.Err)
@@ -336,7 +343,11 @@ func (svr *Service) keepControllerWorking() {
 	if ctl == nil {
 		return
 	}
-	<-ctl.Done()
+	select {
+	case <-ctl.Done():
+	case <-svr.ctx.Done():
+		return
+	}
 
 	// There is a situation where the login is successful but due to certain reasons,
 	// the control immediately exits. It is necessary to limit the frequency of reconnection in this case.
@@ -350,11 +361,15 @@ func (svr *Service) keepControllerWorking() {
 		ctl := svr.ctl
 		svr.ctlMu.RUnlock()
 		if ctl != nil {
-			<-ctl.Done()
+			select {
+			case <-ctl.Done():
+			case <-svr.ctx.Done():
+				return true, nil
+			}
 			return false, errors.New("control is closed and try another loop")
 		}
 		// If the control is nil, it means that the login failed and the service is also closed.
-		return false, nil
+		return true, nil
 	}, wait.NewFastBackoffManager(
 		wait.FastBackoffOptions{
 			Duration:        time.Second,
@@ -405,10 +420,15 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		}
 		ctl.SetInWorkConnCallback(svr.handleWorkConnCb)
 
-		// An update must either precede this snapshot or apply to the published
-		// control. Keep dialing and login outside the reload transaction.
+		// An update or stop must either precede this snapshot or apply to the
+		// published control. Keep dialing and login outside the reload transaction.
 		svr.reloadMu.Lock()
-		defer svr.reloadMu.Unlock()
+		if svr.stopped || svr.ctx.Err() != nil {
+			svr.reloadMu.Unlock()
+			sessionCtx.Conn.Close()
+			sessionCtx.Connector.Close()
+			return true, nil
+		}
 		svr.cfgMu.RLock()
 		proxyCfgs := svr.proxyCfgs
 		visitorCfgs := svr.visitorCfgs
@@ -417,11 +437,13 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		ctl.Run(proxyCfgs, visitorCfgs)
 		// close and replace previous control
 		svr.ctlMu.Lock()
-		if svr.ctl != nil {
-			svr.ctl.Close()
-		}
+		prevCtl := svr.ctl
 		svr.ctl = ctl
 		svr.ctlMu.Unlock()
+		svr.reloadMu.Unlock()
+		if prevCtl != nil {
+			prevCtl.Close()
+		}
 		return true, nil
 	}
 
@@ -443,6 +465,9 @@ func (svr *Service) UpdateAllConfigurer(proxyCfgs []v1.ProxyConfigurer, visitorC
 
 // Caller must hold reloadMu.
 func (svr *Service) updateAllConfigurerLocked(proxyCfgs []v1.ProxyConfigurer, visitorCfgs []v1.VisitorConfigurer) error {
+	if svr.stopped {
+		return errServiceStopped
+	}
 	svr.cfgMu.Lock()
 	svr.proxyCfgs = proxyCfgs
 	svr.visitorCfgs = visitorCfgs
@@ -475,6 +500,9 @@ func (svr *Service) updateConfigSourceLocked(
 	proxyCfgs []v1.ProxyConfigurer,
 	visitorCfgs []v1.VisitorConfigurer,
 ) error {
+	if svr.stopped {
+		return errServiceStopped
+	}
 	cfgSource := svr.configSource
 	if cfgSource == nil {
 		return fmt.Errorf("config source is not available")
@@ -519,33 +547,40 @@ func (svr *Service) GracefulClose(d time.Duration) {
 }
 
 func (svr *Service) stop() {
-	// Coordinate shutdown with reload/update paths that read source pointers.
+	// Serialize shutdown with control publication and config reload using
+	// reloadMu -> ctlMu, then close detached resources without holding locks.
 	svr.reloadMu.Lock()
-	if svr.aggregator != nil {
-		svr.aggregator = nil
+	if svr.stopped {
+		svr.reloadMu.Unlock()
+		return
 	}
+	svr.stopped = true
+	svr.aggregator = nil
 	svr.configSource = nil
 	svr.storeSource = nil
-	svr.reloadMu.Unlock()
 
 	svr.ctlMu.Lock()
-	defer svr.ctlMu.Unlock()
-	if svr.ctl != nil {
+	ctl := svr.ctl
+	svr.ctl = nil
+	webServer := svr.webServer
+	svr.webServer = nil
+	metricsServer := svr.metricsServer
+	svr.metricsServer = nil
+	svr.ctlMu.Unlock()
+	svr.reloadMu.Unlock()
+
+	if ctl != nil {
 		d := time.Duration(svr.gracefulShutdownDuration.Load())
-		svr.ctl.GracefulClose(d)
-		svr.ctl = nil
+		ctl.GracefulClose(d)
 	}
-	if svr.webServer != nil {
-		svr.webServer.Close()
-		svr.webServer = nil
+	if webServer != nil {
+		webServer.Close()
 	}
-	if svr.metricsServer != nil {
-		svr.metricsServer.Close()
-		svr.metricsServer = nil
+	if metricsServer != nil {
+		metricsServer.Close()
 	}
 	if svr.vnetController != nil {
 		_ = svr.vnetController.Stop()
-		svr.vnetController = nil
 	}
 }
 
@@ -596,6 +631,9 @@ func (svr *Service) reloadConfigFromSources() error {
 }
 
 func (svr *Service) reloadConfigFromSourcesLocked() error {
+	if svr.stopped {
+		return errServiceStopped
+	}
 	aggregator := svr.aggregator
 	if aggregator == nil {
 		return errors.New("config aggregator is not initialized")
