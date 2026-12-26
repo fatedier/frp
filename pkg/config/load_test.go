@@ -501,6 +501,41 @@ func TestFilterClientConfigurers_FilterByStartAndEnabled(t *testing.T) {
 	require.Equal("keep", proxies[0].GetBaseConfig().Name)
 }
 
+func TestLoadClientConfigResult_IncludesInBracketedDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "frp[dev]")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	t.Chdir(dir)
+
+	for _, tc := range []struct {
+		ext   string
+		main  string
+		proxy string
+	}{
+		{
+			ext:   "toml",
+			main:  `includes = ["proxy-*.toml"]`,
+			proxy: "[[proxies]]\nname = \"web\"\ntype = \"tcp\"\nlocalPort = 80\nremotePort = 8080\n",
+		},
+		{
+			ext:   "ini",
+			main:  "[common]\nincludes = proxy-*.ini\n",
+			proxy: "[web]\ntype = tcp\nlocal_port = 80\nremote_port = 8080\n",
+		},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			require := require.New(t)
+			path := "frpc." + tc.ext
+			require.NoError(os.WriteFile(path, []byte(tc.main), 0o600))
+			require.NoError(os.WriteFile("proxy-web."+tc.ext, []byte(tc.proxy), 0o600))
+
+			result, err := LoadClientConfigResult(path, true)
+			require.NoError(err)
+			require.Len(result.Proxies, 1)
+			require.Equal("web", result.Proxies[0].GetBaseConfig().Name)
+		})
+	}
+}
+
 func TestLoadClientConfigResult_DuplicateNames(t *testing.T) {
 	tests := []struct {
 		name    string
