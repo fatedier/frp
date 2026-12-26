@@ -29,6 +29,39 @@ var _ = ginkgo.Describe("[Feature: SSH Tunnel]", ginkgo.Label("v1"), func() {
 	// unless supplied by the command, so match the client readiness suffix.
 	const tunnelReady = "] start proxy success"
 
+	// Exercise both routes over the same public port while frp requires TLS.
+	ginkgo.It("SSH passthrough shares bindPort with frpc", func() {
+		// Use the existing SSH gateway as a real SSH backend on a separate port.
+		backendPort, frpcProxyPort, sshProxyPort := f.AllocPort(), f.AllocPort(), f.AllocPort()
+		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`
+		bindAddr = "127.0.0.1"
+		sshPassthroughAddr = "127.0.0.1:%d"
+		transport.tls.force = true
+		sshTunnelGateway.bindPort = %d
+		sshTunnelGateway.autoGenPrivateKeyPath = %q
+		`, backendPort, backendPort, filepath.Join(f.TempDirectory, "autogen_ssh_key"))
+		clientConf := consts.DefaultClientConfig + fmt.Sprintf(`
+		[[proxies]]
+		name = "tcp"
+		type = "tcp"
+		localPort = {{ .%s }}
+		remotePort = %d
+		`, framework.TCPEchoServerPort, frpcProxyPort)
+		server, _ := f.RunProcesses(serverConf, []string{clientConf})
+
+		// Dial the same bindPort that frpc used to register its proxy.
+		tc := ssh.NewTunnelClient(
+			fmt.Sprintf("127.0.0.1:%d", f.PortByName(framework.TCPEchoServerPort)),
+			fmt.Sprintf("127.0.0.1:%d", f.PortByName(consts.PortServerName)),
+			fmt.Sprintf("tcp --remote-port %d", sshProxyPort),
+		)
+		defer tc.Close()
+		framework.ExpectNoError(tc.Start())
+		framework.ExpectNoError(server.WaitForOutput(tunnelReady, 1, 5*time.Second))
+		framework.NewRequestExpect(f).Port(sshProxyPort).Ensure()
+		framework.NewRequestExpect(f).Port(frpcProxyPort).Ensure()
+	})
+
 	ginkgo.It("tcp", func() {
 		sshPort := f.AllocPort()
 		serverConf := consts.DefaultServerConfig + fmt.Sprintf(`

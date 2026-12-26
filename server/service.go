@@ -106,6 +106,9 @@ type Service struct {
 	// Accept frp tls connections
 	tlsListener net.Listener
 
+	// Accept SSH connections on bindPort for a separate SSH server.
+	sshPassthroughListener net.Listener
+
 	// Accept pipe connections from ssh tunnel gateway
 	sshTunnelListener *netpkg.InternalListener
 
@@ -153,6 +156,8 @@ type Service struct {
 	closeOnce   sync.Once
 }
 
+// NewService initializes frps and binds its listeners. Call Run to serve
+// clients and Close to release the listeners and any active SSH relays.
 func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	tlsConfig, err := transport.NewServerTLSConfig(
 		cfg.Transport.TLS.CertFile,
@@ -295,6 +300,14 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		log.Infof("frps sshTunnelGateway listen on port %d", cfg.SSHTunnelGateway.BindPort)
 	}
 
+	// Reuse the mux's prefix buffer and read deadline for all protocols.
+	if cfg.SSHPassthroughAddr != "" {
+		sshPrefix := []byte("SSH-")
+		svr.sshPassthroughListener = svr.muxer.Listen(0, uint32(len(sshPrefix)), func(data []byte) bool {
+			return bytes.HasPrefix(data, sshPrefix)
+		})
+	}
+
 	// Listen for accepting connections from client using websocket protocol.
 	websocketPrefix := []byte("GET " + netpkg.FrpWebsocketPath)
 	websocketLn := svr.muxer.Listen(0, uint32(len(websocketPrefix)), func(data []byte) bool {
@@ -424,6 +437,7 @@ func metricsCollectors(cfg *v1.ServerConfig) (mem bool, prometheus bool) {
 	return mem, prometheus
 }
 
+// Run serves the configured listeners until the context is canceled or Close is called.
 func (svr *Service) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	svr.lifecycleMu.Lock()
@@ -486,6 +500,10 @@ func (svr *Service) Run(ctx context.Context) {
 		go svr.rc.NatHoleController.CleanWorker(svr.ctx)
 	}
 
+	if svr.sshPassthroughListener != nil {
+		go svr.serveSSHPassthrough()
+	}
+
 	if svr.sshTunnelGateway != nil {
 		go svr.sshTunnelGateway.Run()
 	}
@@ -514,6 +532,7 @@ func (svr *Service) Close() error {
 	return nil
 }
 
+// closeResources releases listeners and other resources owned by the service.
 func (svr *Service) closeResources() {
 	if svr.kcpListener != nil {
 		svr.kcpListener.Close()
@@ -526,6 +545,9 @@ func (svr *Service) closeResources() {
 	}
 	if svr.tlsListener != nil {
 		svr.tlsListener.Close()
+	}
+	if svr.sshPassthroughListener != nil {
+		svr.sshPassthroughListener.Close()
 	}
 	if svr.sshTunnelListener != nil {
 		svr.sshTunnelListener.Close()

@@ -31,6 +31,9 @@ type ServerConfig struct {
 	// BindPort specifies the port that the server listens on. By default, this
 	// value is 7000.
 	BindPort int `json:"bindPort,omitempty"`
+	// SSHPassthroughAddr forwards connections starting with "SSH-" on BindPort
+	// to a fixed IP:port before frp authentication. Empty disables passthrough.
+	SSHPassthroughAddr string `json:"sshPassthroughAddr,omitempty"`
 	// KCPBindPort specifies the KCP port that the server listens on. If this
 	// value is 0, the server will not listen for KCP connections.
 	KCPBindPort int `json:"kcpBindPort,omitempty"`

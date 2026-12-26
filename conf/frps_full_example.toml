@@ -6,6 +6,13 @@
 bindAddr = "0.0.0.0"
 bindPort = 7000
 
+# Share bindPort with SSH by setting a fixed IP:port. Disabled by default.
+# Only clients that send "SSH-" first are forwarded. Anyone who can reach
+# bindPort can reach this SSH service without frp credentials, even when
+# transport.tls.force is enabled. The SSH server authenticates the user
+# and sees the source IP of frps. Never point it back to the shared listener.
+# sshPassthroughAddr = "127.0.0.1:2222"
+
 # udp port used for kcp protocol, it can be same with 'bindPort'.
 # if not set, kcp is disabled in frps.
 kcpBindPort = 7000

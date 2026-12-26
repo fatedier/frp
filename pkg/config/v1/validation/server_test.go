@@ -42,6 +42,46 @@ func TestValidateServerHTTPPluginTimeout(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestValidateSSHPassthroughAddr covers the disabled default, valid SSH
+// destinations and addresses that cannot identify a separate TCP service.
+func TestValidateSSHPassthroughAddr(t *testing.T) {
+	cfg := &v1.ServerConfig{BindPort: 22}
+	require.NoError(t, cfg.Complete())
+	validator := NewConfigValidator(nil)
+
+	// A different host may use the same port as frps.
+	for _, addr := range []string{"", "127.0.0.1:2222", "[::1]:2222", "192.0.2.1:22", "[fe80::1%eth0]:2222"} {
+		cfg.SSHPassthroughAddr = addr
+		_, err := validator.ValidateServerConfig(cfg)
+		require.NoError(t, err, addr)
+	}
+	for _, addr := range []string{
+		"127.0.0.1", ":2222", "localhost:2222", "127.0.0.1:0", "[::1]:65536",
+		"0.0.0.0:2222", "[::]:2222", "[::%lo]:2222", "224.0.0.1:2222", "[ff02::1]:2222", "255.255.255.255:2222",
+		"127.0.0.1:22", "[::1]:22", "[::ffff:127.0.0.1]:22",
+	} {
+		cfg.SSHPassthroughAddr = addr
+		_, err := validator.ValidateServerConfig(cfg)
+		require.ErrorContains(t, err, "sshPassthroughAddr", addr)
+	}
+
+	// Only link-local IPv6 addresses can identify different hosts by zone.
+	cfg.BindAddr, cfg.SSHPassthroughAddr = "fe80::1%eth0", "[fe80::1%eth1]:22"
+	_, err := validator.ValidateServerConfig(cfg)
+	require.NoError(t, err)
+
+	for _, tc := range []struct{ bind, target string }{
+		{"192.0.2.1", "192.0.2.1:22"},
+		{"::1", "[::1%lo]:22"},
+		{"::1%lo", "[::1]:22"},
+		{"fe80::1%eth0", "[fe80::1%eth0]:22"},
+	} {
+		cfg.BindAddr, cfg.SSHPassthroughAddr = tc.bind, tc.target
+		_, err := validator.ValidateServerConfig(cfg)
+		require.ErrorContains(t, err, "sshPassthroughAddr", tc.target)
+	}
+}
+
 func TestValidateServerConfigMaxPoolCount(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
