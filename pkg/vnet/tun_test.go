@@ -16,11 +16,31 @@ package vnet
 
 import (
 	"io"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"golang.zx2c4.com/wireguard/tun"
 )
+
+type stubTunDevice struct {
+	tun.Device
+	name       string
+	nameErr    error
+	closeCount atomic.Int32
+}
+
+func (d *stubTunDevice) Name() (string, error) {
+	if d.nameErr != nil {
+		return "", d.nameErr
+	}
+	return d.name, nil
+}
+
+func (d *stubTunDevice) Close() error {
+	d.closeCount.Add(1)
+	return nil
+}
 
 type batchDevice struct {
 	tun.Device
