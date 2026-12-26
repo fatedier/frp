@@ -16,15 +16,19 @@ package tcpmux
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"time"
 
+	libio "github.com/fatedier/golib/io"
 	libnet "github.com/fatedier/golib/net"
 
 	httppkg "github.com/fatedier/frp/pkg/util/http"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
@@ -79,8 +83,10 @@ func NewHTTPConnectTCPMuxer(
 }
 
 func (muxer *HTTPConnectTCPMuxer) readHTTPConnectRequest(rd io.Reader) (host, httpUser, httpPwd string, err error) {
-	bufioReader := bufio.NewReader(rd)
+	return muxer.readHTTPConnectRequestBuf(bufio.NewReader(rd))
+}
 
+func (muxer *HTTPConnectTCPMuxer) readHTTPConnectRequestBuf(bufioReader *bufio.Reader) (host, httpUser, httpPwd string, err error) {
 	req, err := http.ReadRequest(bufioReader)
 	if err != nil {
 		return
@@ -113,7 +119,7 @@ func (muxer *HTTPConnectTCPMuxer) sendConnectResponse(c net.Conn, _ map[string]s
 func (muxer *HTTPConnectTCPMuxer) auth(c net.Conn, username, password string, reqInfo map[string]string) (bool, error) {
 	reqUsername := reqInfo["HTTPUser"]
 	reqPassword := reqInfo["HTTPPwd"]
-	if username == reqUsername && password == reqPassword {
+	if util.ConstantTimeEqString(username, reqUsername) && util.ConstantTimeEqString(password, reqPassword) {
 		return true, nil
 	}
 
@@ -136,9 +142,20 @@ func (muxer *HTTPConnectTCPMuxer) vhostFailed(c net.Conn) {
 
 func (muxer *HTTPConnectTCPMuxer) getHostFromHTTPConnect(c net.Conn) (net.Conn, map[string]string, error) {
 	reqInfoMap := make(map[string]string, 0)
-	sc, rd := libnet.NewSharedConn(c)
 
-	host, httpUser, httpPwd, err := muxer.readHTTPConnectRequest(rd)
+	var (
+		outConn net.Conn
+		bufRd   *bufio.Reader
+	)
+	if muxer.passthrough {
+		sc, rd := libnet.NewSharedConn(c)
+		outConn = sc
+		bufRd = bufio.NewReader(rd)
+	} else {
+		bufRd = bufio.NewReader(c)
+	}
+
+	host, httpUser, httpPwd, err := muxer.readHTTPConnectRequestBuf(bufRd)
 	if err != nil {
 		return nil, reqInfoMap, err
 	}
@@ -148,9 +165,20 @@ func (muxer *HTTPConnectTCPMuxer) getHostFromHTTPConnect(c net.Conn) (net.Conn, 
 	reqInfoMap["HTTPUser"] = httpUser
 	reqInfoMap["HTTPPwd"] = httpPwd
 
-	outConn := c
-	if muxer.passthrough {
-		outConn = sc
+	if !muxer.passthrough {
+		if n := bufRd.Buffered(); n > 0 {
+			buffered, err := bufRd.Peek(n)
+			if err != nil {
+				return nil, reqInfoMap, err
+			}
+			prefix := append([]byte(nil), buffered...)
+			outConn = netpkg.WrapReadWriteCloserToConn(
+				libio.WrapReadWriteCloser(io.MultiReader(bytes.NewReader(prefix), c), c, c.Close),
+				c,
+			)
+		} else {
+			outConn = c
+		}
 	}
 	return outConn, reqInfoMap, nil
 }
