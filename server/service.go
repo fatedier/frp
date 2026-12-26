@@ -98,7 +98,10 @@ type Service struct {
 	kcpListener net.Listener
 
 	// Accept connections using quic
-	quicListener *quic.Listener
+	quicListener  *quic.Listener
+	quicTransport *quic.Transport
+	quicConn      *net.UDPConn
+	quicSessionWG sync.WaitGroup
 
 	// Accept connections using websocket
 	websocketListener net.Listener
@@ -172,6 +175,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	}
 
 	clientRegistry := registry.NewClientRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
 	svr := &Service{
 		ctlManager:     NewControlManager(clientRegistry),
 		clientRegistry: clientRegistry,
@@ -187,7 +191,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		encBlock:          encBlock,
 		tlsConfig:         tlsConfig,
 		cfg:               cfg,
-		ctx:               context.Background(),
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 	initialized := false
 	defer func() {
@@ -274,16 +279,30 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	if cfg.QUICBindPort > 0 {
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.QUICBindPort))
+		udpAddr, err := net.ResolveUDPAddr("udp", address)
+		if err != nil {
+			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
+		}
+		udpConn, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
+		}
 		quicTLSCfg := tlsConfig.Clone()
 		quicTLSCfg.NextProtos = []string{"frp"}
-		svr.quicListener, err = quic.ListenAddr(address, quicTLSCfg, &quic.Config{
+		tr := &quic.Transport{Conn: udpConn}
+		ln, err := tr.Listen(quicTLSCfg, &quic.Config{
 			MaxIdleTimeout:     time.Duration(cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
 			MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 		})
 		if err != nil {
+			_ = tr.Close()
+			_ = udpConn.Close()
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
 		}
+		svr.quicConn = udpConn
+		svr.quicTransport = tr
+		svr.quicListener = ln
 		log.Infof("frps quic listen on %s", address)
 	}
 
@@ -426,15 +445,11 @@ func metricsCollectors(cfg *v1.ServerConfig) (mem bool, prometheus bool) {
 }
 
 func (svr *Service) Run(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
 	svr.lifecycleMu.Lock()
 	if svr.closed {
 		svr.lifecycleMu.Unlock()
-		cancel()
 		return
 	}
-	svr.ctx = ctx
-	svr.cancel = cancel
 	svr.lifecycleMu.Unlock()
 	defer svr.Close()
 	if ctx.Err() != nil {
@@ -520,7 +535,7 @@ func (svr *Service) closeResources() {
 		svr.kcpListener.Close()
 	}
 	if svr.quicListener != nil {
-		svr.quicListener.Close()
+		_ = svr.quicListener.Close()
 	}
 	if svr.websocketListener != nil {
 		svr.websocketListener.Close()
@@ -556,6 +571,13 @@ func (svr *Service) closeResources() {
 		svr.muxer.Close()
 	}
 	svr.ctlManager.Close()
+	svr.quicSessionWG.Wait()
+	if svr.quicTransport != nil {
+		_ = svr.quicTransport.Close()
+	}
+	if svr.quicConn != nil {
+		_ = svr.quicConn.Close()
+	}
 }
 
 func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool, session io.Closer, gate *preLoginGate) {
@@ -616,7 +638,11 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 				xl.Warnf("write login error response error: %v", writeErr)
 			}
 			if ctl != nil {
-				_ = ctl.Close()
+				if errors.Is(err, errControlReplaced) {
+					_ = ctl.Close()
+				} else {
+					_ = ctl.closeStream()
+				}
 			} else {
 				conn.Close()
 			}
@@ -902,37 +928,63 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 	}
 }
 
+type quicSessionCloser struct{ *quic.Conn }
+
+func (c quicSessionCloser) Close() error {
+	return c.CloseWithError(0, "")
+}
+
 func (svr *Service) HandleQUICListener(l *quic.Listener) {
+	svrCtx := svr.ctx
+	if svrCtx == nil {
+		svrCtx = context.Background()
+	}
 	// Listen for incoming connections from client.
 	for {
-		c, err := l.Accept(context.Background())
+		c, err := l.Accept(svrCtx)
 		if err != nil {
-			if errors.Is(err, quic.ErrServerClosed) {
+			if errors.Is(err, quic.ErrServerClosed) || svrCtx.Err() != nil {
 				log.Debugf("quic listener for incoming connections from client closed: %v", err)
 			} else {
 				log.Warnf("accept quic client connection error: %v", err)
 			}
 			return
 		}
+		svr.lifecycleMu.Lock()
+		if svr.closed {
+			svr.lifecycleMu.Unlock()
+			_ = c.CloseWithError(0, "")
+			return
+		}
+		tracked := svr.cancel != nil
+		if tracked {
+			svr.quicSessionWG.Add(1)
+		}
+		svr.lifecycleMu.Unlock()
+
 		// Start a new goroutine to handle connection.
 		go func(ctx context.Context, frpConn *quic.Conn) {
+			if tracked {
+				defer svr.quicSessionWG.Done()
+			}
+			session := quicSessionCloser{frpConn}
 			gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
-				_ = frpConn.CloseWithError(0, "")
+				_ = session.Close()
 			})
+			defer func() {
+				gate.close()
+				_ = session.Close()
+			}()
 			for {
-				stream, err := frpConn.AcceptStream(context.Background())
+				stream, err := frpConn.AcceptStream(svrCtx)
 				if err != nil {
 					log.Debugf("accept new quic mux stream error: %v", err)
-					gate.close()
-					_ = frpConn.CloseWithError(0, "")
 					return
 				}
 				if !gate.allowStream() {
 					continue
 				}
-				// The QUIC connection itself bounds the streams, so no yamux
-				// session is passed to handleConnection.
-				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
+				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, session, gate)
 			}
 		}(c.Context(), c)
 	}

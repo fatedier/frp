@@ -557,6 +557,17 @@ func (ctl *Control) stopRunningLocked() {
 }
 
 func (ctl *Control) Close() error {
+	return ctl.close(true)
+}
+
+// closeStream finishes an unstarted control and closes only its stream so a
+// rejection response written on multiplexed transports like QUIC can still be
+// delivered before the peer or pre-login gate closes the underlying session.
+func (ctl *Control) closeStream() error {
+	return ctl.close(false)
+}
+
+func (ctl *Control) close(closeSession bool) error {
 	ctl.lifecycleMu.Lock()
 	switch ctl.state {
 	case controlStateCreated, controlStatePending:
@@ -566,13 +577,13 @@ func (ctl *Control) Close() error {
 		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
-	return ctl.interruptReadAndClose()
+	return ctl.interruptReadAndClose(closeSession)
 }
 
 func (ctl *Control) Replaced(newCtl *Control) {
 	ctl.markReplaced()
 	ctl.xl.Infof("replaced by client [%s] (control ID %d)", newCtl.runID, newCtl.ID())
-	_ = ctl.interruptReadAndClose()
+	_ = ctl.interruptReadAndClose(true)
 }
 
 // markReplaced returns the transitive predecessor barrier. A pending control
@@ -602,11 +613,11 @@ func (ctl *Control) markReplaced() <-chan struct{} {
 	}
 }
 
-func (ctl *Control) interruptReadAndClose() error {
+func (ctl *Control) interruptReadAndClose(closeSession bool) error {
 	ctl.interruptOnce.Do(func() {
 		ctl.cancel()
 		_ = ctl.sessionCtx.Conn.SetReadDeadline(time.Now())
-		if ctl.sessionCtx.Session != nil {
+		if closeSession && ctl.sessionCtx.Session != nil {
 			ctl.interruptErr = ctl.sessionCtx.Session.Close()
 			return
 		}
@@ -819,7 +830,7 @@ func (ctl *Control) worker() {
 		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
-	_ = ctl.interruptReadAndClose()
+	_ = ctl.interruptReadAndClose(true)
 
 	ctl.mu.Lock()
 	close(ctl.workConnCh)
