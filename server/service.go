@@ -654,7 +654,8 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			conn.Close()
 		}
 	case *msg.NewVisitorConn:
-		if err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol); err != nil {
+		prepared, err := svr.prepareVisitorConn(conn, m, acceptedConn.wireProtocol)
+		if err != nil {
 			xl.Warnf("register visitor conn error: %v", err)
 			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
 				return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
@@ -665,11 +666,20 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 				xl.Warnf("write visitor conn error response error: %v", writeErr)
 			}
 			conn.Close()
-		} else {
-			_ = acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
+			return
+		}
+		if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+			return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
 				ProxyName: m.ProxyName,
 				Error:     "",
 			})
+		}); writeErr != nil {
+			xl.Warnf("write visitor conn response error: %v", writeErr)
+			prepared.Cancel()
+			return
+		}
+		if err := prepared.Commit(); err != nil {
+			xl.Warnf("commit visitor conn error: %v", err)
 		}
 	default:
 		log.Debugf("error message type for the new connection [%v]", conn.RemoteAddr())
@@ -1055,13 +1065,16 @@ func (svr *Service) RegisterWorkConn(
 	return svr.ctlManager.RegisterWorkConn(ctl, proxy.NewWorkConn(workConn))
 }
 
-func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) error {
+func (svr *Service) prepareVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) (*visitor.PreparedConn, error) {
+	var prepared *visitor.PreparedConn
 	admit := func(visitorUser, visitorWireProtocol, visitorUDPPacketCodec string) error {
 		if visitorWireProtocol == "" {
 			visitorWireProtocol = wireProtocol
 		}
-		return svr.rc.VisitorManager.NewConn(newMsg.ProxyName, visitorConn, newMsg.Timestamp, newMsg.SignKey,
+		var err error
+		prepared, err = svr.rc.VisitorManager.PrepareConn(newMsg.ProxyName, visitorConn, newMsg.Timestamp, newMsg.SignKey,
 			newMsg.UseEncryption, newMsg.UseCompression, visitorUser, visitorWireProtocol, visitorUDPPacketCodec)
+		return err
 	}
 	// TODO(deprecation): Compatible with old versions, can be without runID, user is empty. In later versions, it will be mandatory to include runID.
 	// If runID is required, it is not compatible with versions prior to v0.50.0.
@@ -1073,12 +1086,23 @@ func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVis
 			return admit(visitorUser, controlWireProtocol, controlUDPPacketCodec)
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !admitted {
-			return fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
+			return nil, fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
 		}
-		return nil
+		return prepared, nil
 	}
-	return admit("", wireProtocol, "")
+	if err := admit("", wireProtocol, ""); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) error {
+	prepared, err := svr.prepareVisitorConn(visitorConn, newMsg, wireProtocol)
+	if err != nil {
+		return err
+	}
+	return prepared.Commit()
 }

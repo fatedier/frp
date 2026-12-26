@@ -16,6 +16,7 @@ package visitor
 
 import (
 	"crypto/cipher"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -70,10 +71,45 @@ func (vm *Manager) Listen(name string, sk string, allowUsers []string) (*netpkg.
 	return l, nil
 }
 
-func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey string,
+// PreparedConn represents an admitted visitor connection whose listener slot
+// has been reserved without exposing the connection to Accept yet.
+type PreparedConn struct {
+	reservation *netpkg.InternalListenerReservation
+	conn        net.Conn
+}
+
+// Commit publishes the prepared connection to the listener's Accept.
+// If the listener was closed before Commit, Commit closes the prepared
+// connection (including any encryption/compression wrappers) and returns net.ErrClosed.
+func (p *PreparedConn) Commit() error {
+	if p == nil {
+		return net.ErrClosed
+	}
+	err := p.reservation.Commit(p.conn)
+	if errors.Is(err, net.ErrClosed) && p.conn != nil {
+		_ = p.conn.Close()
+	}
+	return err
+}
+
+// Cancel releases the reserved listener slot and closes the prepared connection
+// if it has not already been committed or canceled.
+func (p *PreparedConn) Cancel() {
+	if p == nil {
+		return
+	}
+	if p.reservation.Cancel() && p.conn != nil {
+		_ = p.conn.Close()
+	}
+}
+
+// PrepareConn validates visitor authorization, reserves a listener queue slot,
+// and wraps conn for delivery without exposing it to Accept until Commit is called.
+// On error, ownership of the original raw conn remains with the caller.
+func (vm *Manager) PrepareConn(name string, conn net.Conn, timestamp int64, signKey string,
 	useEncryption bool, useCompression bool, visitorUser string,
 	wireProtocol string, udpPacketCodecs ...string,
-) (err error) {
+) (*PreparedConn, error) {
 	udpPacketCodec := ""
 	if len(udpPacketCodecs) > 0 {
 		udpPacketCodec = udpPacketCodecs[0]
@@ -81,37 +117,54 @@ func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey 
 	vm.mu.RLock()
 	defer vm.mu.RUnlock()
 
-	if l, ok := vm.listeners[name]; ok {
-		if util.GetAuthKey(l.sk, timestamp) != signKey {
-			err = fmt.Errorf("visitor connection of [%s] auth failed", name)
-			return
-		}
+	l, ok := vm.listeners[name]
+	if !ok {
+		return nil, fmt.Errorf("custom listener for [%s] doesn't exist", name)
+	}
+	if util.GetAuthKey(l.sk, timestamp) != signKey {
+		return nil, fmt.Errorf("visitor connection of [%s] auth failed", name)
+	}
+	if !slices.Contains(l.allowUsers, visitorUser) && !slices.Contains(l.allowUsers, "*") {
+		return nil, fmt.Errorf("visitor connection of [%s] user [%s] not allowed", name, visitorUser)
+	}
 
-		if !slices.Contains(l.allowUsers, visitorUser) && !slices.Contains(l.allowUsers, "*") {
-			err = fmt.Errorf("visitor connection of [%s] user [%s] not allowed", name, visitorUser)
-			return
-		}
+	// Reserve the listener slot before wrapping conn so closed/full rejections
+	// leave the original raw conn untouched for error responses and avoid codec churn.
+	reservation, err := l.l.Reserve()
+	if err != nil {
+		return nil, err
+	}
 
-		// On failure the service still needs the raw connection to send NewVisitorConnResp.
-		if useEncryption {
-			if conn, err = netpkg.WithEncryptionBlockConn(conn, l.encBlock); err != nil {
-				err = fmt.Errorf("create encryption connection failed: %w", err)
-				return
-			}
+	wrapped := conn
+	if useEncryption {
+		if wrapped, err = netpkg.WithEncryptionBlockConn(wrapped, l.encBlock); err != nil {
+			reservation.Cancel()
+			return nil, fmt.Errorf("create encryption connection failed: %w", err)
 		}
-		if useCompression {
-			conn = netpkg.WithCompressionConn(conn)
-		}
-		err = l.l.TryPutConn(&wireProtocolConn{
-			Conn:           conn,
+	}
+	if useCompression {
+		wrapped = netpkg.WithCompressionConn(wrapped)
+	}
+	return &PreparedConn{
+		reservation: reservation,
+		conn: &wireProtocolConn{
+			Conn:           wrapped,
 			wireProtocol:   wireProtocol,
 			udpPacketCodec: udpPacketCodec,
-		})
-	} else {
-		err = fmt.Errorf("custom listener for [%s] doesn't exist", name)
-		return
+		},
+	}, nil
+}
+
+func (vm *Manager) NewConn(name string, conn net.Conn, timestamp int64, signKey string,
+	useEncryption bool, useCompression bool, visitorUser string,
+	wireProtocol string, udpPacketCodecs ...string,
+) error {
+	prepared, err := vm.PrepareConn(name, conn, timestamp, signKey,
+		useEncryption, useCompression, visitorUser, wireProtocol, udpPacketCodecs...)
+	if err != nil {
+		return err
 	}
-	return
+	return prepared.Commit()
 }
 
 type wireProtocolConn struct {

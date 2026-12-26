@@ -138,3 +138,55 @@ func TestManagerNewConnLeavesRawConnOpenOnRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerPrepareConnCommitCancelAndClose(t *testing.T) {
+	t.Run("CancelReleasesSlotAndClosesWrappedConn", func(t *testing.T) {
+		vm := NewManager()
+		listener, err := vm.Listen("stcp", "secret", []string{"*"})
+		require.NoError(t, err)
+		defer listener.Close()
+
+		client, server := net.Pipe()
+		defer client.Close()
+
+		now := time.Now().Unix()
+		prepared, err := vm.PrepareConn("stcp", server, now, util.GetAuthKey("secret", now), true, true, "user", wire.ProtocolV1)
+		require.NoError(t, err)
+
+		// Cancel releases the slot and closes the wrapped connection (unblocking client).
+		prepared.Cancel()
+		prepared.Cancel() // idempotent
+
+		_, err = client.Read(make([]byte, 1))
+		require.Error(t, err)
+
+		// All listener slots remain available.
+		filler, peer := net.Pipe()
+		defer filler.Close()
+		defer peer.Close()
+		queued := 0
+		for listener.TryPutConn(filler) == nil {
+			queued++
+		}
+		require.Equal(t, 128, queued)
+	})
+
+	t.Run("CommitAfterListenerCloseClosesWrappedConn", func(t *testing.T) {
+		vm := NewManager()
+		listener, err := vm.Listen("stcp", "secret", []string{"*"})
+		require.NoError(t, err)
+
+		client, server := net.Pipe()
+		defer client.Close()
+
+		now := time.Now().Unix()
+		prepared, err := vm.PrepareConn("stcp", server, now, util.GetAuthKey("secret", now), true, true, "user", wire.ProtocolV1)
+		require.NoError(t, err)
+
+		require.NoError(t, listener.Close())
+		require.ErrorIs(t, prepared.Commit(), net.ErrClosed)
+
+		_, err = client.Read(make([]byte, 1))
+		require.Error(t, err)
+	})
+}
