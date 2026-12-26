@@ -100,7 +100,3 @@ func (pxy *TCPMuxProxy) Run() (remoteAddr string, err error) {
 	}
 	return remoteAddr, err
 }
-
-func (pxy *TCPMuxProxy) Close() {
-	pxy.BaseProxy.Close()
-}

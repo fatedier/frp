@@ -70,35 +70,32 @@ func init() {
 	}
 }
 
+func exitOnError(err error) {
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func prepareClientConfigOrExit(clientCfg *v1.ClientCommonConfig) *security.UnsafeFeatures {
+	exitOnError(clientCfg.Complete())
+	unsafeFeatures := security.NewUnsafeFeatures(allowUnsafe)
+	validator := validation.NewConfigValidator(unsafeFeatures)
+	_, err := validator.ValidateClientCommonConfig(clientCfg)
+	exitOnError(err)
+	return unsafeFeatures
+}
+
 func NewProxyCommand(name string, c v1.ProxyConfigurer, clientCfg *v1.ClientCommonConfig) *cobra.Command {
 	return &cobra.Command{
 		Use:   name,
 		Short: fmt.Sprintf("Run frpc with a single %s proxy", name),
 		Run: func(cmd *cobra.Command, args []string) {
-			if err := clientCfg.Complete(); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-
-			unsafeFeatures := security.NewUnsafeFeatures(allowUnsafe)
-			validator := validation.NewConfigValidator(unsafeFeatures)
-			if _, err := validator.ValidateClientCommonConfig(clientCfg); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-
+			unsafeFeatures := prepareClientConfigOrExit(clientCfg)
 			c.GetBaseConfig().Type = name
 			c.Complete()
-			proxyCfg := c
-			if err := validation.ValidateProxyConfigurerForClient(proxyCfg); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			err := startService(clientCfg, []v1.ProxyConfigurer{proxyCfg}, nil, unsafeFeatures, "")
-			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
+			exitOnError(validation.ValidateProxyConfigurerForClient(c))
+			exitOnError(startService(clientCfg, []v1.ProxyConfigurer{c}, nil, unsafeFeatures, ""))
 		},
 	}
 }
@@ -108,29 +105,11 @@ func NewVisitorCommand(name string, c v1.VisitorConfigurer, clientCfg *v1.Client
 		Use:   "visitor",
 		Short: fmt.Sprintf("Run frpc with a single %s visitor", name),
 		Run: func(cmd *cobra.Command, args []string) {
-			if err := clientCfg.Complete(); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			unsafeFeatures := security.NewUnsafeFeatures(allowUnsafe)
-			validator := validation.NewConfigValidator(unsafeFeatures)
-			if _, err := validator.ValidateClientCommonConfig(clientCfg); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-
+			unsafeFeatures := prepareClientConfigOrExit(clientCfg)
 			c.GetBaseConfig().Type = name
 			c.Complete()
-			visitorCfg := c
-			if err := validation.ValidateVisitorConfigurer(visitorCfg); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			err := startService(clientCfg, nil, []v1.VisitorConfigurer{visitorCfg}, unsafeFeatures, "")
-			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
+			exitOnError(validation.ValidateVisitorConfigurer(c))
+			exitOnError(startService(clientCfg, nil, []v1.VisitorConfigurer{c}, unsafeFeatures, ""))
 		},
 	}
 }

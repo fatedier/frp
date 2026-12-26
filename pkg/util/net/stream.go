@@ -40,6 +40,11 @@ func NewYamuxConfig(keepAliveInterval time.Duration, logOutput io.Writer) *fmux.
 	return cfg
 }
 
+// NewXTCPYamuxConfig returns the shared yamux settings for XTCP proxies and visitors.
+func NewXTCPYamuxConfig() *fmux.Config {
+	return NewYamuxConfig(10*time.Second, io.Discard)
+}
+
 // WithEncryptionConn encrypts the stream and leaves deadlines and addresses on conn.
 func WithEncryptionConn(conn net.Conn, key []byte) (net.Conn, error) {
 	block, err := libcrypto.NewBlock(key)

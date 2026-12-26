@@ -84,7 +84,7 @@ func TestXTCPStreamUsesSecretBlock(t *testing.T) {
 }
 
 func TestXTCPProxyYamuxConfig(t *testing.T) {
-	cfg := newXTCPYamuxConfig()
+	cfg := netpkg.NewXTCPYamuxConfig()
 	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
 	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
 	require.Equal(t, 10*time.Second, cfg.KeepAliveInterval)

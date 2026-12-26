@@ -15,7 +15,7 @@
 package main
 
 import (
-	_ "github.com/fatedier/frp/pkg/metrics"
+	_ "github.com/fatedier/frp/pkg/metrics/aggregate"
 	"github.com/fatedier/frp/pkg/util/system"
 	_ "github.com/fatedier/frp/web/frps"
 )

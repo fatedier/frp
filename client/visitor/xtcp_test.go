@@ -35,7 +35,7 @@ import (
 )
 
 func TestXTCPVisitorYamuxConfig(t *testing.T) {
-	cfg := newXTCPYamuxConfig()
+	cfg := netpkg.NewXTCPYamuxConfig()
 	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
 	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
 	require.Equal(t, 10*time.Second, cfg.KeepAliveInterval)
@@ -219,7 +219,7 @@ func TestXTCPQUICStreamTimeout(t *testing.T) {
 func TestXTCPKCPCloseDuringOpen(t *testing.T) {
 	client, peer := net.Pipe()
 	defer peer.Close()
-	session, err := fmux.Client(client, newXTCPYamuxConfig())
+	session, err := fmux.Client(client, netpkg.NewXTCPYamuxConfig())
 	require.NoError(t, err)
 	ks := &KCPTunnelSession{}
 	require.NoError(t, ks.publish(t.Context(), &kcpTunnelHandle{session, listenXTCPUDP(t)}))
@@ -706,7 +706,7 @@ func (sv *xtcpTestVisitor) requireFirstStream(t *testing.T) {
 	} else {
 		remote, err := netpkg.NewKCPConnFromUDP(sv.socket, false, conn.LocalAddr().String())
 		require.NoError(t, err)
-		session, err := fmux.Server(remote, newXTCPYamuxConfig())
+		session, err := fmux.Server(remote, netpkg.NewXTCPYamuxConfig())
 		require.NoError(t, err)
 		defer session.Close()
 		peer, err = session.AcceptStreamWithContext(ctx)

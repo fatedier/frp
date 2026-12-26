@@ -377,7 +377,7 @@ func LoadClientConfigResult(path string, strict bool) (*ClientConfigLoadResult, 
 	// Load additional config from includes.
 	// legacy ini format already handle this in ParseClientConfig.
 	if len(result.Common.IncludeConfigFiles) > 0 && !result.IsLegacyFormat {
-		extProxyCfgs, extVisitorCfgs, err := LoadAdditionalClientConfigs(result.Common.IncludeConfigFiles, result.IsLegacyFormat, strict)
+		extProxyCfgs, extVisitorCfgs, err := LoadAdditionalClientConfigs(result.Common.IncludeConfigFiles, strict)
 		if err != nil {
 			return nil, err
 		}
@@ -490,7 +490,7 @@ func filterEnabled[T any](configs []T, enabledOf func(T) *bool) []T {
 	})
 }
 
-func LoadAdditionalClientConfigs(paths []string, isLegacyFormat bool, strict bool) ([]v1.ProxyConfigurer, []v1.VisitorConfigurer, error) {
+func LoadAdditionalClientConfigs(paths []string, strict bool) ([]v1.ProxyConfigurer, []v1.VisitorConfigurer, error) {
 	proxyCfgs := make([]v1.ProxyConfigurer, 0)
 	visitorCfgs := make([]v1.VisitorConfigurer, 0)
 	for _, path := range paths {

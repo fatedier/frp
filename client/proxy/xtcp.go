@@ -19,7 +19,6 @@ package proxy
 import (
 	"crypto/cipher"
 	"fmt"
-	"io"
 	"net"
 	"reflect"
 	"time"
@@ -159,10 +158,6 @@ func readNatHoleSid(conn net.Conn, wireProtocol string) (*msg.NatHoleSid, error)
 	return &natHoleSidMsg, nil
 }
 
-func newXTCPYamuxConfig() *fmux.Config {
-	return netpkg.NewYamuxConfig(10*time.Second, io.Discard)
-}
-
 func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
 	listenConn.Close()
@@ -180,7 +175,7 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 		return
 	}
 
-	session, err := fmux.Server(remote, newXTCPYamuxConfig())
+	session, err := fmux.Server(remote, netpkg.NewXTCPYamuxConfig())
 	if err != nil {
 		xl.Errorf("create mux session error: %v", err)
 		return

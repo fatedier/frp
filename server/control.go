@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"crypto/cipher"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -31,7 +32,6 @@ import (
 	"github.com/fatedier/frp/pkg/auth"
 	"github.com/fatedier/frp/pkg/config"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
-	pkgerr "github.com/fatedier/frp/pkg/errors"
 	"github.com/fatedier/frp/pkg/msg"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/transport"
@@ -45,7 +45,10 @@ import (
 
 type ControlID uint64
 
-var nextControlID atomic.Uint64
+var (
+	nextControlID    atomic.Uint64
+	errControlClosed = errors.New("control is closed")
+)
 
 const workConnPoolCapacityOffset = 10
 
@@ -647,7 +650,7 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 	select {
 	case workConn, ok = <-ctl.workConnCh:
 		if !ok {
-			err = pkgerr.ErrCtlClosed
+			err = errControlClosed
 			return
 		}
 		xl.Debugf("get work connection from pool")
@@ -666,7 +669,7 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 		select {
 		case workConn, ok = <-ctl.workConnCh:
 			if !ok {
-				err = pkgerr.ErrCtlClosed
+				err = errControlClosed
 				return
 			}
 

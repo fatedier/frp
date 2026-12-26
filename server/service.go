@@ -24,7 +24,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -39,7 +38,7 @@ import (
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
-	modelmetrics "github.com/fatedier/frp/pkg/metrics"
+	"github.com/fatedier/frp/pkg/metrics/aggregate"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/nathole"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
@@ -77,13 +76,7 @@ var (
 )
 
 func init() {
-	crypto.DefaultSalt = "frp"
-	// Disable quic-go's receive buffer warning.
-	os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
-	// Disable quic-go's ECN support by default. It may cause issues on certain operating systems.
-	if os.Getenv("QUIC_GO_DISABLE_ECN") == "" {
-		os.Setenv("QUIC_GO_DISABLE_ECN", "true")
-	}
+	netpkg.InitTransportDefaults()
 }
 
 // Server service
@@ -393,10 +386,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	// by the dashboard API, and Prometheus metrics need an endpoint to serve them.
 	enableMem, enablePrometheus := metricsCollectors(cfg)
 	if enableMem {
-		modelmetrics.EnableMem()
+		aggregate.EnableMem()
 	}
 	if enablePrometheus {
-		modelmetrics.EnablePrometheus()
+		aggregate.EnablePrometheus()
 	}
 
 	// Start port-manager cleanup workers only after all fallible steps have succeeded.

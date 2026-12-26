@@ -385,10 +385,6 @@ func udpPacketCodecFromConn(conn net.Conn) string {
 	return ""
 }
 
-func isMixedWireProtocol(left, right string) bool {
-	return normalizeWireProtocol(left) != normalizeWireProtocol(right)
-}
-
 func isMixedSUDPPacketEncoding(leftWire, leftCodec, rightWire, rightCodec string) (bool, error) {
 	leftCodec, err := normalizeUDPPacketCodec(leftWire, leftCodec)
 	if err != nil {

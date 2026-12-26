@@ -20,11 +20,9 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	mathrand "math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // RandID return a rand string used in frp.
@@ -115,20 +113,6 @@ func GenerateResponseErrorString(summary string, err error, detailed bool) strin
 		return err.Error()
 	}
 	return summary
-}
-
-func RandomSleep(duration time.Duration, minRatio, maxRatio float64) time.Duration {
-	minValue := int64(minRatio * 1000.0)
-	maxValue := int64(maxRatio * 1000.0)
-	var n int64
-	if maxValue <= minValue {
-		n = minValue
-	} else {
-		n = mathrand.Int64N(maxValue-minValue) + minValue
-	}
-	d := duration * time.Duration(n) / time.Duration(1000)
-	time.Sleep(d)
-	return d
 }
 
 func ConstantTimeEqString(a, b string) bool {

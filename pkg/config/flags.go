@@ -68,9 +68,9 @@ func RegisterProxyFlags(cmd *cobra.Command, c v1.ProxyConfigurer, opts ...Regist
 
 	switch cc := c.(type) {
 	case *v1.TCPProxyConfig:
-		cmd.Flags().IntVarP(&cc.RemotePort, "remote_port", "r", 0, "remote port")
+		registerProxyRemotePortFlag(cmd, &cc.RemotePort)
 	case *v1.UDPProxyConfig:
-		cmd.Flags().IntVarP(&cc.RemotePort, "remote_port", "r", 0, "remote port")
+		registerProxyRemotePortFlag(cmd, &cc.RemotePort)
 	case *v1.HTTPProxyConfig:
 		registerProxyDomainConfigFlags(cmd, &cc.DomainConfig)
 		cmd.Flags().StringSliceVarP(&cc.Locations, "locations", "", []string{}, "locations")
@@ -85,15 +85,21 @@ func RegisterProxyFlags(cmd *cobra.Command, c v1.ProxyConfigurer, opts ...Regist
 		cmd.Flags().StringVarP(&cc.HTTPUser, "http_user", "", "", "http auth user")
 		cmd.Flags().StringVarP(&cc.HTTPPassword, "http_pwd", "", "", "http auth password")
 	case *v1.STCPProxyConfig:
-		cmd.Flags().StringVarP(&cc.Secretkey, "sk", "", "", "secret key")
-		cmd.Flags().StringSliceVarP(&cc.AllowUsers, "allow_users", "", []string{}, "allow visitor users")
+		registerProxySecretFlags(cmd, &cc.Secretkey, &cc.AllowUsers)
 	case *v1.SUDPProxyConfig:
-		cmd.Flags().StringVarP(&cc.Secretkey, "sk", "", "", "secret key")
-		cmd.Flags().StringSliceVarP(&cc.AllowUsers, "allow_users", "", []string{}, "allow visitor users")
+		registerProxySecretFlags(cmd, &cc.Secretkey, &cc.AllowUsers)
 	case *v1.XTCPProxyConfig:
-		cmd.Flags().StringVarP(&cc.Secretkey, "sk", "", "", "secret key")
-		cmd.Flags().StringSliceVarP(&cc.AllowUsers, "allow_users", "", []string{}, "allow visitor users")
+		registerProxySecretFlags(cmd, &cc.Secretkey, &cc.AllowUsers)
 	}
+}
+
+func registerProxyRemotePortFlag(cmd *cobra.Command, port *int) {
+	cmd.Flags().IntVarP(port, "remote_port", "r", 0, "remote port")
+}
+
+func registerProxySecretFlags(cmd *cobra.Command, secretKey *string, allowUsers *[]string) {
+	cmd.Flags().StringVarP(secretKey, "sk", "", "", "secret key")
+	cmd.Flags().StringSliceVarP(allowUsers, "allow_users", "", []string{}, "allow visitor users")
 }
 
 func registerProxyBaseConfigFlags(cmd *cobra.Command, c *v1.ProxyBaseConfig, opts ...RegisterFlagOption) {

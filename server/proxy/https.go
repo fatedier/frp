@@ -71,10 +71,6 @@ func (pxy *HTTPSProxy) Run() (remoteAddr string, err error) {
 	return
 }
 
-func (pxy *HTTPSProxy) Close() {
-	pxy.BaseProxy.Close()
-}
-
 func (pxy *HTTPSProxy) listenForDomain(routeConfig *vhost.RouteConfig, domain string) (net.Listener, error) {
 	tmpRouteConfig := *routeConfig
 	tmpRouteConfig.Domain = domain

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -31,12 +32,19 @@ import (
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
-type ContextGetter interface {
-	Context() context.Context
+// InitTransportDefaults sets process-wide crypto and QUIC defaults during client and server initialization.
+func InitTransportDefaults() {
+	libcrypto.DefaultSalt = "frp"
+	// Disable quic-go's receive buffer warning.
+	os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+	// Disable quic-go's ECN support by default. It may cause issues on certain operating systems.
+	if os.Getenv("QUIC_GO_DISABLE_ECN") == "" {
+		os.Setenv("QUIC_GO_DISABLE_ECN", "true")
+	}
 }
 
-type ContextSetter interface {
-	WithContext(ctx context.Context)
+type ContextGetter interface {
+	Context() context.Context
 }
 
 func NewLogFromConn(conn net.Conn) *xlog.Logger {
@@ -149,15 +157,8 @@ func WrapCloseNotifyConn(c net.Conn, closeFn func(error)) *CloseNotifyConn {
 	}
 }
 
-func (cc *CloseNotifyConn) Close() (err error) {
-	pflag := cc.closeFlag.Swap(1)
-	if pflag == 0 {
-		err = cc.Conn.Close()
-		if cc.closeFn != nil {
-			cc.closeFn(nil)
-		}
-	}
-	return
+func (cc *CloseNotifyConn) Close() error {
+	return cc.CloseWithError(nil)
 }
 
 // CloseWithError closes the connection and passes the error to the close callback.

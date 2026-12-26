@@ -182,13 +182,6 @@ func TestSUDPBridgeRejectsMismatchedPacketCodecOnStream(t *testing.T) {
 	require.Empty(t, out.Bytes())
 }
 
-func TestSUDPBridgeDetectsMixedWireProtocol(t *testing.T) {
-	require.False(t, isMixedWireProtocol("", wire.ProtocolV1))
-	require.False(t, isMixedWireProtocol(wire.ProtocolV2, wire.ProtocolV2))
-	require.True(t, isMixedWireProtocol("", wire.ProtocolV2))
-	require.True(t, isMixedWireProtocol(wire.ProtocolV2, wire.ProtocolV1))
-}
-
 func TestSUDPBridgeDetectsMixedPacketEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

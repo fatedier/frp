@@ -38,8 +38,7 @@ type Manager struct {
 	inWorkConnCallback func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool
 	vnetController     *vnet.Controller
 
-	closed bool
-	mu     sync.RWMutex
+	mu sync.RWMutex
 
 	encryptionBlock cipher.Block
 	clientCfg       *v1.ClientCommonConfig
@@ -60,7 +59,6 @@ func NewManager(
 		proxies:         make(map[string]*Wrapper),
 		msgTransporter:  msgTransporter,
 		vnetController:  vnetController,
-		closed:          false,
 		encryptionBlock: encryptionBlock,
 		clientCfg:       clientCfg,
 		ctx:             ctx,
