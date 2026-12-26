@@ -423,3 +423,109 @@ func TestWrapperInWorkConnAndHealthRecoveryNoRace(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int64(1), stats.created.Load())
 }
+
+func TestWrapperStopAndHealthCallbackNoRace(t *testing.T) {
+	t.Run("concurrent Stop and health callbacks", func(t *testing.T) {
+		clientCfg := &v1.ClientCommonConfig{}
+		clientCfg.Complete()
+		proxyCfg := &v1.TCPProxyConfig{
+			ProxyBaseConfig: v1.ProxyBaseConfig{
+				Name: "stop-health-race",
+				Type: "tcp",
+			},
+			RemotePort: 18085,
+		}
+
+		for range 50 {
+			ctx := xlog.NewContext(t.Context(), xlog.New())
+			pw := NewWrapper(ctx, proxyCfg, clientCfg, nil, func(any) error { return nil }, nil, nil, "")
+			workerDone := make(chan struct{})
+			go func() {
+				defer close(workerDone)
+				pw.checkWorker()
+			}()
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				pw.statusNormalCallback()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				pw.statusFailedCallback()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				pw.Stop()
+			}()
+			close(start)
+			wg.Wait()
+
+			select {
+			case <-workerDone:
+			case <-time.After(time.Second):
+				t.Fatal("checkWorker did not exit after Stop")
+			}
+
+			// Late health callbacks after Stop must neither block nor panic.
+			pw.statusNormalCallback()
+			pw.statusFailedCallback()
+			require.Equal(t, ProxyPhaseClosed, pw.GetStatus().Phase)
+		}
+	})
+
+	t.Run("Stop exits checkWorker promptly without extra events", func(t *testing.T) {
+		clientCfg := &v1.ClientCommonConfig{}
+		clientCfg.Complete()
+		proxyCfg := &v1.TCPProxyConfig{
+			ProxyBaseConfig: v1.ProxyBaseConfig{
+				Name: "stop-clean-exit",
+				Type: "tcp",
+			},
+			RemotePort: 18086,
+		}
+
+		var starts, closes atomic.Int64
+		started := make(chan struct{}, 4)
+		handler := func(payload any) error {
+			switch payload.(type) {
+			case *event.StartProxyPayload:
+				starts.Add(1)
+				started <- struct{}{}
+			case *event.CloseProxyPayload:
+				closes.Add(1)
+			}
+			return nil
+		}
+
+		ctx := xlog.NewContext(t.Context(), xlog.New())
+		pw := NewWrapper(ctx, proxyCfg, clientCfg, nil, handler, nil, nil, "")
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			pw.checkWorker()
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for initial StartProxyPayload")
+		}
+		require.NoError(t, pw.SetRunningStatus("127.0.0.1:28086", ""))
+
+		pw.Stop()
+		select {
+		case <-workerDone:
+		case <-time.After(time.Second):
+			t.Fatal("checkWorker did not exit promptly after Stop")
+		}
+
+		require.Equal(t, int64(1), starts.Load())
+		require.Equal(t, int64(1), closes.Load())
+	})
+}
