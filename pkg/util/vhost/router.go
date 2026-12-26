@@ -3,6 +3,7 @@ package vhost
 import (
 	"cmp"
 	"errors"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -37,7 +38,18 @@ func NewRouters() *Routers {
 // A single trailing dot denotes the DNS root and does not identify a
 // different host, so "example.com." and "example.com" must match.
 func normalizeDomain(domain string) string {
-	return strings.TrimSuffix(strings.ToLower(domain), ".")
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	// A bracketed IPv6 literal ("[::1]") and the bare address ("::1")
+	// denote the same host; CanonicalHost returns the bare form.
+	if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+		// Only a valid IPv6 literal loses its brackets. A bracketed DNS
+		// or wildcard name (e.g. "[*.example.com]") must stay as-is so
+		// it cannot become an ordinary route and bypass domain checks.
+		if inner := domain[1 : len(domain)-1]; strings.Contains(inner, ":") && net.ParseIP(inner) != nil {
+			domain = inner
+		}
+	}
+	return domain
 }
 
 func (r *Routers) Add(domain, location, httpUser string, payload any) error {
