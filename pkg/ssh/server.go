@@ -76,6 +76,7 @@ type TunnelServer struct {
 	peerServerListener *netpkg.InternalListener
 	doneCh             chan struct{}
 	closeDoneChOnce    sync.Once
+	wg                 sync.WaitGroup
 }
 
 // tunnelServerError distinguishes local setup failures from client input and disconnects.
@@ -93,15 +94,45 @@ func NewTunnelServer(conn net.Conn, sc *ssh.ServerConfig, peerServerListener *ne
 	return s, nil
 }
 
+func (s *TunnelServer) closeConn() {
+	s.closeDoneChOnce.Do(func() {
+		if s.sshConn != nil {
+			_ = s.sshConn.Close()
+		}
+		if s.doneCh != nil {
+			close(s.doneCh)
+		}
+	})
+}
+
 func (s *TunnelServer) Run() error {
+	return s.RunContext(context.Background())
+}
+
+func (s *TunnelServer) RunContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() {
+		if s.underlyingConn != nil {
+			_ = s.underlyingConn.Close()
+		}
+	})
+	defer stopClose()
+
 	sshConn, channels, requests, err := ssh.NewServerConn(s.underlyingConn, s.sc)
 	if err != nil {
 		return err
 	}
 
 	s.sshConn = sshConn
+	defer s.wg.Wait()
+	defer s.closeConn()
 
-	addr, extraPayload, err := s.waitForwardAddrAndExtraPayload(channels, requests, 3*time.Second)
+	addr, extraPayload, err := s.waitForwardAddrAndExtraPayload(ctx, channels, requests, 3*time.Second)
 	if err != nil {
 		return err
 	}
@@ -148,51 +179,48 @@ func (s *TunnelServer) Run() error {
 		return tunnelServerError{err}
 	}
 	s.vc = vc
+	defer s.vc.Close()
 
 	// transfer connection from virtual client to server peer listener
-	go func() {
+	s.wg.Go(func() {
 		l := s.vc.PeerListener()
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
-			_ = s.peerServerListener.PutConn(conn)
+			if s.peerServerListener == nil || s.peerServerListener.PutConn(conn) != nil {
+				_ = conn.Close()
+			}
 		}
-	}()
+	})
 	xl := xlog.New().AddPrefix(xlog.LogPrefix{Name: "sshVirtualClient", Value: "sshVirtualClient", Priority: 100})
-	ctx := xlog.NewContext(context.Background(), xl)
-	go func() {
-		vcErr := s.vc.Run(ctx)
-		if vcErr != nil {
+	vcCtx := xlog.NewContext(ctx, xl)
+	s.wg.Go(func() {
+		vcErr := s.vc.Run(vcCtx)
+		if vcErr != nil && ctx.Err() == nil {
 			s.writeToClient(vcErr.Error())
 		}
 
 		// If vc.Run returns, it means that the virtual client has been closed, and the ssh tunnel connection should be closed.
 		// One scenario is that the virtual client exits due to login failure.
-		s.closeDoneChOnce.Do(func() {
-			_ = sshConn.Close()
-			close(s.doneCh)
-		})
-	}()
+		s.closeConn()
+	})
 
 	s.vc.UpdateProxyConfigurer([]v1.ProxyConfigurer{pc})
 
-	if ps, err := s.waitProxyStatusReady(pc.GetBaseConfig().Name, time.Second); err != nil {
-		s.writeToClient(err.Error())
-		log.Warnf("wait proxy status ready error: %v", err)
+	if ps, err := s.waitProxyStatusReady(ctx, pc.GetBaseConfig().Name, time.Second); err != nil {
+		if ctx.Err() == nil {
+			s.writeToClient(err.Error())
+			log.Warnf("wait proxy status ready error: %v", err)
+		}
 	} else {
 		// success
 		s.writeToClient(createSuccessInfo(clientCfg.User, pc, ps))
 		_ = sshConn.Wait()
 	}
 
-	s.vc.Close()
 	log.Tracef("ssh tunnel connection from %v closed", sshConn.RemoteAddr())
-	s.closeDoneChOnce.Do(func() {
-		_ = sshConn.Close()
-		close(s.doneCh)
-	})
 	return nil
 }
 
@@ -206,6 +234,7 @@ func (s *TunnelServer) writeToClient(data string) {
 }
 
 func (s *TunnelServer) waitForwardAddrAndExtraPayload(
+	ctx context.Context,
 	channels <-chan ssh.NewChannel,
 	requests <-chan *ssh.Request,
 	timeout time.Duration,
@@ -214,13 +243,16 @@ func (s *TunnelServer) waitForwardAddrAndExtraPayload(
 	extraPayloadCh := make(chan string, 1)
 
 	// get forward address
-	go func() {
+	s.wg.Go(func() {
 		addrGot := false
 		for req := range requests {
 			if req.Type == RequestTypeForward && !addrGot {
 				payload := tcpipForward{}
 				if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
-					return
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
+					continue
 				}
 				addrGot = true
 				addrCh <- &payload
@@ -229,20 +261,26 @@ func (s *TunnelServer) waitForwardAddrAndExtraPayload(
 				_ = req.Reply(true, nil)
 			}
 		}
-	}()
+	})
 
 	// get extra payload
-	go func() {
+	s.wg.Go(func() {
 		for newChannel := range channels {
 			// extraPayload will send to extraPayloadCh
-			go s.handleNewChannel(newChannel, extraPayloadCh)
+			s.wg.Go(func() {
+				s.handleNewChannel(newChannel, extraPayloadCh)
+			})
 		}
-	}()
+	})
 
 	var (
 		addr         *tcpipForward
 		extraPayload string
+		ctxDone      <-chan struct{}
 	)
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -252,6 +290,8 @@ func (s *TunnelServer) waitForwardAddrAndExtraPayload(
 			addr = v
 		case extra := <-extraPayloadCh:
 			extraPayload = extra
+		case <-ctxDone:
+			return nil, "", ctx.Err()
 		case <-timer.C:
 			return nil, "", fmt.Errorf("get addr and extra payload timeout")
 		}
@@ -317,7 +357,9 @@ func (s *TunnelServer) handleNewChannel(channel ssh.NewChannel, extraPayloadCh c
 		s.firstChannel = ch
 	}
 	s.firstChannelMu.Unlock()
-	go s.keepAlive(ch)
+	s.wg.Go(func() {
+		s.keepAlive(ch)
+	})
 
 	for req := range reqs {
 		if req.WantReply {
@@ -380,12 +422,17 @@ func (s *TunnelServer) openConn(addr *tcpipForward) (net.Conn, error) {
 	return conn, nil
 }
 
-func (s *TunnelServer) waitProxyStatusReady(name string, timeout time.Duration) (*proxy.WorkingStatus, error) {
+func (s *TunnelServer) waitProxyStatusReady(ctx context.Context, name string, timeout time.Duration) (*proxy.WorkingStatus, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
 	statusExporter := s.vc.Service().StatusExporter()
 
@@ -402,6 +449,8 @@ func (s *TunnelServer) waitProxyStatusReady(name string, timeout time.Duration) 
 			case proxy.ProxyPhaseStartErr, proxy.ProxyPhaseClosed:
 				return ps, errors.New(ps.Err)
 			}
+		case <-ctxDone:
+			return nil, ctx.Err()
 		case <-timer.C:
 			return nil, fmt.Errorf("wait proxy status ready timeout")
 		case <-s.doneCh:

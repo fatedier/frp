@@ -15,6 +15,7 @@
 package ssh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
@@ -71,7 +72,7 @@ func TestTunnelServerClientErrors(t *testing.T) {
 	requests := make(chan *cryptossh.Request)
 	close(channels)
 	close(requests)
-	_, _, err := s.waitForwardAddrAndExtraPayload(channels, requests, time.Millisecond)
+	_, _, err := s.waitForwardAddrAndExtraPayload(context.Background(), channels, requests, time.Millisecond)
 	checkClientError(err)
 }
 
