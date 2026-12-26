@@ -34,5 +34,22 @@ fi
 if [ -n "${LABEL_FILTER:-}" ]; then
     set -- "--label-filter=${LABEL_FILTER}" "$@"
 fi
+if [ "${debug}" = "true" ]; then
+    addVerbose=true
+    for arg in "$@"; do
+        if [ "$arg" = "--" ]; then
+            break
+        fi
+        case "${arg%%=*}" in
+            -v|--v|-vv|--vv|-succinct|--succinct|-very-verbose|--very-verbose|-verbose|--verbose)
+                addVerbose=false
+                break
+                ;;
+        esac
+    done
+    if [ "${addVerbose}" = "true" ]; then
+        set -- -v "$@"
+    fi
+fi
 ginkgo -nodes="${concurrency}" --poll-progress-after=60s "$@" "${ROOT}/test/e2e" -- \
     "-frpc-path=${frpcPath}" "-frps-path=${frpsPath}" "-log-level=${logLevel}" "-debug=${debug}"
