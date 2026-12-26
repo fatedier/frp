@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/fatedier/frp/pkg/config"
-	flog "github.com/fatedier/frp/pkg/util/log"
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 	"github.com/fatedier/frp/test/e2e/pkg/process"
 )
@@ -67,15 +67,11 @@ func (f *Framework) RunProcessesWithBinaries(
 
 	// Start frps.
 	serverPath := f.writeConfigFile("server", outs[0])
-
-	if TestContext.Debug {
-		flog.Debugf("[%s] %s", serverPath, outs[0])
-	}
-
-	serverProcess := process.NewWithEnvs(serverBinaryPath, []string{"-c", serverPath}, f.osEnvs)
 	f.serverConfPaths = append(f.serverConfPaths, serverPath)
-	f.serverProcesses = append(f.serverProcesses, serverProcess)
-	ExpectNoError(serverProcess.Start())
+	serverProcess, err := f.startProcess(processDiagnostic{
+		role: "frps", binaryPath: serverBinaryPath, configPath: serverPath, renderedConfig: outs[0],
+	})
+	ExpectNoError(err)
 
 	if port, ok := ports[consts.PortServerName]; ok {
 		ExpectNoError(WaitForTCPReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second))
@@ -123,16 +119,12 @@ func (f *Framework) startClients(clientBinaryPath string, configs []string, opts
 	clientProcesses := make([]*process.Process, 0, len(configs))
 	for _, clientConf := range configs {
 		path := f.writeConfigFile("client", clientConf)
-
-		if TestContext.Debug {
-			flog.Debugf("[%s] %s", path, clientConf)
-		}
-
-		p := process.NewWithEnvs(clientBinaryPath, []string{"-c", path}, f.osEnvs)
 		f.clientConfPaths = append(f.clientConfPaths, path)
-		f.clientProcesses = append(f.clientProcesses, p)
+		p, err := f.startProcess(processDiagnostic{
+			role: "frpc", binaryPath: clientBinaryPath, configPath: path, renderedConfig: clientConf,
+		})
 		clientProcesses = append(clientProcesses, p)
-		ExpectNoError(p.Start())
+		ExpectNoError(err)
 	}
 
 	allConfirmed := true
@@ -152,6 +144,30 @@ func (f *Framework) startClients(clientBinaryPath string, configs []string, opts
 	return clientProcesses
 }
 
+// Keep each launch with its own inputs, including failed starts and CLI calls
+// that have no corresponding entry in the template config path slices.
+func (f *Framework) startProcess(d processDiagnostic) (*process.Process, error) {
+	if d.configPath != "" {
+		d.args = []string{"-c", d.configPath}
+	} else {
+		d.args = slices.Clone(d.args)
+		d.configPath = configPathFromArgs(d.args)
+		d.renderedConfig = f.configSnapshot(d.configPath)
+	}
+
+	d.proc = process.NewWithEnvs(d.binaryPath, d.args, f.osEnvs)
+	if d.role == "frps" {
+		d.index = len(f.serverProcesses)
+		f.serverProcesses = append(f.serverProcesses, d.proc)
+	} else {
+		d.index = len(f.clientProcesses)
+		f.clientProcesses = append(f.clientProcesses, d.proc)
+	}
+	d.startErr = d.proc.Start()
+	f.processDiagnostics = append(f.processDiagnostics, d)
+	return d.proc, d.startErr
+}
+
 func (f *Framework) RunFrps(args ...string) (*process.Process, string, error) {
 	p, output, err := f.StartFrps(args...)
 	if err != nil {
@@ -167,13 +183,8 @@ func (f *Framework) RunFrps(args ...string) (*process.Process, string, error) {
 // StartFrps starts frps without an implicit sleep so tests can wait on an
 // explicit readiness event.
 func (f *Framework) StartFrps(args ...string) (*process.Process, string, error) {
-	p := process.NewWithEnvs(TestContext.FRPServerPath, args, f.osEnvs)
-	f.serverProcesses = append(f.serverProcesses, p)
-	err := p.Start()
-	if err != nil {
-		return p, p.Output(), err
-	}
-	return p, p.Output(), nil
+	p, err := f.startProcess(processDiagnostic{role: "frps", binaryPath: TestContext.FRPServerPath, args: args})
+	return p, p.Output(), err
 }
 
 // StartFrpsAndWait starts frps and waits for its TCP control listener.
@@ -199,13 +210,8 @@ func (f *Framework) RunFrpc(args ...string) (*process.Process, string, error) {
 // StartFrpc starts frpc without an implicit sleep so tests can wait on an
 // explicit login or proxy-readiness event.
 func (f *Framework) StartFrpc(args ...string) (*process.Process, string, error) {
-	p := process.NewWithEnvs(TestContext.FRPClientPath, args, f.osEnvs)
-	f.clientProcesses = append(f.clientProcesses, p)
-	err := p.Start()
-	if err != nil {
-		return p, p.Output(), err
-	}
-	return p, p.Output(), nil
+	p, err := f.startProcess(processDiagnostic{role: "frpc", binaryPath: TestContext.FRPClientPath, args: args})
+	return p, p.Output(), err
 }
 
 // StartFrpcAndWait starts frpc and waits for the named proxy to start.

@@ -296,7 +296,7 @@ func expectProcessExit(p *process.Process, timeout time.Duration) {
 	select {
 	case <-p.Done():
 	case <-time.After(timeout):
-		framework.Failf("process did not exit within %s; output:\n%s", timeout, p.Output())
+		framework.Failf("process did not exit within %s", timeout)
 	}
 }
 

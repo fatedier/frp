@@ -48,7 +48,11 @@ run_compatibility() {
     check_file "baseline frpc" "${baselineFrpcPath}"
 
     echo "Running compatibility e2e with baseline ${baselineVersion}"
-    ginkgo -nodes=1 --poll-progress-after=60s "${ROOT}/test/e2e/compatibility" -- \
+    set -- "${ROOT}/test/e2e/compatibility"
+    if [ "${debug}" = "true" ]; then
+        set -- -v "$@"
+    fi
+    ginkgo -nodes=1 --poll-progress-after=60s "$@" -- \
         -current-frps-path="${currentFrpsPath}" \
         -current-frpc-path="${currentFrpcPath}" \
         -baseline-frps-path="${baselineFrpsPath}" \

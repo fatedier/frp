@@ -3,6 +3,7 @@ package framework
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -65,6 +66,10 @@ type Framework struct {
 	clientConfPaths []string
 	clientProcesses []*process.Process
 
+	processDiagnostics []processDiagnostic
+	specFailed         func() bool
+	diagWriter         io.Writer
+
 	// Manual registered mock servers.
 	servers []server.Server
 
@@ -118,23 +123,19 @@ func (f *Framework) AfterEach() {
 	}
 	f.beforeEachStarted = false
 
-	// stop processor
+	// Stop all processes before collecting exit status and final output.
 	for _, p := range f.serverProcesses {
 		_ = p.Stop()
-		if TestContext.Debug || ginkgo.CurrentSpecReport().Failed() {
-			fmt.Println(p.ErrorOutput())
-			fmt.Println(p.StdOutput())
-		}
 	}
 	for _, p := range f.clientProcesses {
 		_ = p.Stop()
-		if TestContext.Debug || ginkgo.CurrentSpecReport().Failed() {
-			fmt.Println(p.ErrorOutput())
-			fmt.Println(p.StdOutput())
-		}
+	}
+	if failed := f.isSpecFailed(); TestContext.Debug || failed {
+		f.writeProcessDiagnostics(failed)
 	}
 	f.serverProcesses = nil
 	f.clientProcesses = nil
+	f.processDiagnostics = nil
 
 	// close default mock servers
 	if f.mockServers != nil {
