@@ -37,19 +37,24 @@ var ErrNoRouteFound = errors.New("no route found")
 
 type HTTPReverseProxyOptions struct {
 	ResponseHeaderTimeoutS int64
+	NotFoundPagePath       string
 }
 
 type HTTPReverseProxy struct {
-	proxy       http.Handler
-	transport   *http.Transport
-	vhostRouter *Routers
+	proxy        http.Handler
+	transport    *http.Transport
+	vhostRouter  *Routers
+	notFoundPage *NotFoundPage
 }
 
 func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *HTTPReverseProxy {
 	if option.ResponseHeaderTimeoutS <= 0 {
 		option.ResponseHeaderTimeoutS = 60
 	}
-	rp := &HTTPReverseProxy{vhostRouter: vhostRouter}
+	rp := &HTTPReverseProxy{
+		vhostRouter:  vhostRouter,
+		notFoundPage: NewNotFoundPage(option.NotFoundPagePath),
+	}
 	rp.transport = &http.Transport{
 		ResponseHeaderTimeout: time.Duration(option.ResponseHeaderTimeoutS) * time.Second,
 		IdleConnTimeout:       60 * time.Second,
@@ -140,7 +145,7 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 					return
 				}
 			}
-			writeNotFound(rw)
+			rp.writeNotFound(rw)
 		},
 	}
 	return rp
@@ -256,7 +261,11 @@ func (rp *HTTPReverseProxy) connectHandler(rw http.ResponseWriter, req *http.Req
 
 	remote, err := rp.CreateConnection(req.Context().Value(RouteInfoKey).(*RequestRouteInfo), false)
 	if err != nil {
-		_ = NotFoundResponse().Write(client)
+		res := rp.notFoundPage.Response()
+		if res.Body != nil {
+			defer res.Body.Close()
+		}
+		_ = res.Write(client)
 		client.Close()
 		return
 	}
@@ -305,9 +314,9 @@ func (rp *HTTPReverseProxy) injectRequestInfoToCtx(req *http.Request) *http.Requ
 	return req.WithContext(newctx)
 }
 
-func writeNotFound(rw http.ResponseWriter) {
+func (rp *HTTPReverseProxy) writeNotFound(rw http.ResponseWriter) {
 	rw.WriteHeader(http.StatusNotFound)
-	_, _ = rw.Write(getNotFoundPageContent())
+	_, _ = rw.Write(rp.notFoundPage.Content())
 }
 
 func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
@@ -315,7 +324,7 @@ func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	rc := newreq.Context().Value(RouteConfigKey).(*RouteConfig)
 	if rc == nil {
 		log.Debugf("no route found for http request [host: %s] path [%s]", req.Host, req.URL.Path)
-		writeNotFound(rw)
+		rp.writeNotFound(rw)
 		return
 	}
 	if !checkRouteAuthByRequest(req, rc) {

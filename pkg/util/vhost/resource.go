@@ -26,8 +26,6 @@ import (
 	"github.com/fatedier/frp/pkg/util/version"
 )
 
-var NotFoundPagePath = ""
-
 const (
 	NotFound = `<!DOCTYPE html>
 <html>
@@ -52,24 +50,18 @@ Please try again later.</p>
 `
 )
 
-type notFoundPage struct {
-	path    string
+type notFoundPageCache struct {
 	modTime time.Time
 	size    int64
 	content []byte
 	valid   bool
 }
 
-var (
-	notFoundPageMu     sync.RWMutex
-	cachedNotFoundPage notFoundPage
-)
-
-func (p *notFoundPage) matches(path string, info os.FileInfo) bool {
-	return p.valid && p.path == path && p.size == info.Size() && p.modTime.Equal(info.ModTime())
+func (c *notFoundPageCache) matches(info os.FileInfo) bool {
+	return c.valid && c.size == info.Size() && c.modTime.Equal(info.ModTime())
 }
 
-func (p *notFoundPage) load(path string) error {
+func (c *notFoundPageCache) load(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -85,38 +77,46 @@ func (p *notFoundPage) load(path string) error {
 	if err != nil {
 		return err
 	}
-	*p = notFoundPage{path: path, modTime: info.ModTime(), size: info.Size(), content: content, valid: true}
+	*c = notFoundPageCache{modTime: info.ModTime(), size: info.Size(), content: content, valid: true}
 	return nil
 }
 
-func getNotFoundPageContent() []byte {
-	path := NotFoundPagePath
-	if path == "" {
-		return []byte(NotFound)
-	}
-	return getCustomNotFoundPageContent(path)
+// NotFoundPage serves the built-in 404 page or a hot-reloaded custom file
+// cached by size and modification time.
+type NotFoundPage struct {
+	path  string
+	mu    sync.RWMutex
+	cache notFoundPageCache
 }
 
-func getCustomNotFoundPageContent(path string) []byte {
-	info, err := os.Stat(path)
+func NewNotFoundPage(path string) *NotFoundPage {
+	return &NotFoundPage{path: path}
+}
+
+func (p *NotFoundPage) Content() []byte {
+	if p == nil || p.path == "" {
+		return []byte(NotFound)
+	}
+
+	info, err := os.Stat(p.path)
 	if err == nil {
-		notFoundPageMu.RLock()
-		page := cachedNotFoundPage
-		notFoundPageMu.RUnlock()
-		if page.matches(path, info) {
-			return bytes.Clone(page.content)
+		p.mu.RLock()
+		cache := p.cache
+		p.mu.RUnlock()
+		if cache.matches(info) {
+			return bytes.Clone(cache.content)
 		}
 	}
 
-	notFoundPageMu.Lock()
-	if err == nil && !cachedNotFoundPage.matches(path, info) {
-		err = cachedNotFoundPage.load(path)
+	p.mu.Lock()
+	if err == nil && !p.cache.matches(info) {
+		err = p.cache.load(p.path)
 	}
-	if err != nil && cachedNotFoundPage.path == path {
-		cachedNotFoundPage = notFoundPage{}
+	if err != nil {
+		p.cache = notFoundPageCache{}
 	}
-	content := cachedNotFoundPage.content
-	notFoundPageMu.Unlock()
+	content := p.cache.content
+	p.mu.Unlock()
 
 	if err != nil {
 		log.Warnf("read custom 404 page error: %v", err)
@@ -125,13 +125,13 @@ func getCustomNotFoundPageContent(path string) []byte {
 	return bytes.Clone(content)
 }
 
-func NotFoundResponse() *http.Response {
+func (p *NotFoundPage) Response() *http.Response {
 	header := make(http.Header)
 	header.Set("server", "frp/"+version.Full())
 	header.Set("Content-Type", "text/html")
 
-	content := getNotFoundPageContent()
-	res := &http.Response{
+	content := p.Content()
+	return &http.Response{
 		Status:        "Not Found",
 		StatusCode:    404,
 		Proto:         "HTTP/1.1",
@@ -141,5 +141,4 @@ func NotFoundResponse() *http.Response {
 		Body:          io.NopCloser(bytes.NewReader(content)),
 		ContentLength: int64(len(content)),
 	}
-	return res
 }

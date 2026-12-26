@@ -21,6 +21,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,8 +45,14 @@ func newTestHTTPConnectMuxer(t *testing.T, passthrough bool) (string, net.Listen
 		_ = ln.Close()
 		require.NoError(t, err)
 	}
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		muxer.Run()
+	}()
 	t.Cleanup(func() {
 		_ = muxer.Close()
+		<-runDone
 	})
 
 	routeLn, err := muxer.Listen(context.Background(), &vhost.RouteConfig{
@@ -225,4 +235,117 @@ func TestHTTPConnectAuthResponses(t *testing.T) {
 		require.Equal(t, http.MethodConnect, forwardedReq.Method)
 		require.Equal(t, "secret.example.com:80", forwardedReq.Host)
 	})
+}
+
+type preloadedListener struct {
+	conns    chan net.Conn
+	accepted atomic.Int64
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func newPreloadedListener(conns ...net.Conn) *preloadedListener {
+	ch := make(chan net.Conn, len(conns))
+	for _, c := range conns {
+		ch <- c
+	}
+	return &preloadedListener{
+		conns:  ch,
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *preloadedListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		l.accepted.Add(1)
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *preloadedListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *preloadedListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func TestHTTPConnectTCPMuxerPreloadedListenerAndCustom404(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "404-a.html")
+	pathB := filepath.Join(dir, "404-b.html")
+	require.NoError(t, os.WriteFile(pathA, []byte("tcpmux-404-a"), 0o600))
+	require.NoError(t, os.WriteFile(pathB, []byte("tcpmux-404-b"), 0o600))
+
+	type instance struct {
+		wantBody string
+		ln       *preloadedListener
+		muxer    *HTTPConnectTCPMuxer
+		clients  []net.Conn
+	}
+
+	makeInstance := func(pagePath, wantBody string) *instance {
+		const numConns = 6
+		clients := make([]net.Conn, 0, numConns)
+		servers := make([]net.Conn, 0, numConns)
+		for range numConns {
+			c, s := net.Pipe()
+			t.Cleanup(func() { _ = c.Close(); _ = s.Close() })
+			clients = append(clients, c)
+			servers = append(servers, s)
+		}
+		ln := newPreloadedListener(servers...)
+		muxer, err := NewHTTPConnectTCPMuxer(ln, false, 2*time.Second, WithNotFoundPage(vhost.NewNotFoundPage(pagePath)))
+		require.NoError(t, err)
+		// Constructor must not accept connections before Run is called.
+		require.Zero(t, ln.accepted.Load())
+		return &instance{wantBody: wantBody, ln: ln, muxer: muxer, clients: clients}
+	}
+
+	insts := []*instance{
+		makeInstance(pathA, "tcpmux-404-a"),
+		makeInstance(pathB, "tcpmux-404-b"),
+		makeInstance("", vhost.NotFound),
+	}
+
+	var runWG sync.WaitGroup
+	for _, inst := range insts {
+		runWG.Go(inst.muxer.Run)
+	}
+	t.Cleanup(func() {
+		for _, inst := range insts {
+			_ = inst.muxer.Close()
+		}
+		runWG.Wait()
+	})
+
+	var clientWG sync.WaitGroup
+	for _, inst := range insts {
+		for _, c := range inst.clients {
+			clientWG.Go(func() {
+				require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+				_, err := io.WriteString(c, "CONNECT unknown.example.com:80 HTTP/1.1\r\nHost: unknown.example.com:80\r\n\r\n")
+				require.NoError(t, err)
+
+				raw, err := io.ReadAll(c)
+				require.NoError(t, err)
+
+				req, err := http.NewRequest(http.MethodConnect, "http://unknown.example.com:80", nil)
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+
+				require.Equal(t, http.StatusNotFound, resp.StatusCode)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, inst.wantBody, string(body))
+			})
+		}
+	}
+	clientWG.Wait()
 }

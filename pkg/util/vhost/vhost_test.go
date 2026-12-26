@@ -16,9 +16,12 @@ package vhost
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,19 +64,20 @@ func TestMuxerCheckAuthCalledWhenAnyCredentialConfigured(t *testing.T) {
 				gotUsername string
 				gotPassword string
 			)
-			m := &Muxer{
-				timeout:        time.Second,
-				registryRouter: NewRouters(),
-				vhostFunc: func(c net.Conn) (net.Conn, map[string]string, error) {
+			m, err := NewMuxer(
+				nil,
+				func(c net.Conn) (net.Conn, map[string]string, error) {
 					return c, map[string]string{"Host": "example.com", "Path": "", "HTTPUser": ""}, nil
 				},
-			}
-			m.SetCheckAuthFunc(func(_ net.Conn, username, password string, _ map[string]string) (bool, error) {
-				gotCalled = true
-				gotUsername = username
-				gotPassword = password
-				return true, nil
-			})
+				time.Second,
+				WithCheckAuthFunc(func(_ net.Conn, username, password string, _ map[string]string) (bool, error) {
+					gotCalled = true
+					gotUsername = username
+					gotPassword = password
+					return true, nil
+				}),
+			)
+			require.NoError(t, err)
 			l, err := m.Listen(context.Background(), &RouteConfig{
 				Domain:   "example.com",
 				Username: test.username,
@@ -177,21 +181,22 @@ func TestMuxerCheckAuthRunsBeforeSuccessHook(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []string
-			m := &Muxer{
-				timeout:        time.Second,
-				registryRouter: NewRouters(),
-				vhostFunc: func(c net.Conn) (net.Conn, map[string]string, error) {
+			m, err := NewMuxer(
+				nil,
+				func(c net.Conn) (net.Conn, map[string]string, error) {
 					return c, map[string]string{"Host": "example.com", "Path": "", "HTTPUser": ""}, nil
 				},
-			}
-			m.SetCheckAuthFunc(func(_ net.Conn, _, _ string, _ map[string]string) (bool, error) {
-				calls = append(calls, "checkAuth")
-				return tc.authOK, tc.authErr
-			})
-			m.SetSuccessHookFunc(func(_ net.Conn, _ map[string]string) error {
-				calls = append(calls, "successHook")
-				return tc.hookErr
-			})
+				time.Second,
+				WithCheckAuthFunc(func(_ net.Conn, _, _ string, _ map[string]string) (bool, error) {
+					calls = append(calls, "checkAuth")
+					return tc.authOK, tc.authErr
+				}),
+				WithSuccessHookFunc(func(_ net.Conn, _ map[string]string) error {
+					calls = append(calls, "successHook")
+					return tc.hookErr
+				}),
+			)
+			require.NoError(t, err)
 			l, err := m.Listen(context.Background(), &RouteConfig{
 				Domain:   "example.com",
 				Username: tc.username,
@@ -252,4 +257,127 @@ func TestMuxerCheckAuthRunsBeforeSuccessHook(t *testing.T) {
 			}
 		})
 	}
+}
+
+type preloadedListener struct {
+	conns    chan net.Conn
+	accepted atomic.Int64
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func newPreloadedListener(conns ...net.Conn) *preloadedListener {
+	ch := make(chan net.Conn, len(conns))
+	for _, c := range conns {
+		ch <- c
+	}
+	return &preloadedListener{
+		conns:  ch,
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *preloadedListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		l.accepted.Add(1)
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *preloadedListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *preloadedListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func TestMuxerDefaultFailHookAndExplicitRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []MuxerOption
+	}{
+		{name: "default failHook closes unmatched conn"},
+		{name: "nil failHook option falls back to default", opts: []MuxerOption{WithFailHookFunc(nil)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			require.NoError(t, client.SetDeadline(time.Now().Add(2*time.Second)))
+
+			ln := newPreloadedListener(server)
+			mux, err := NewMuxer(
+				ln,
+				func(c net.Conn) (net.Conn, map[string]string, error) {
+					return c, map[string]string{"Host": "missing.example.com"}, nil
+				},
+				time.Second,
+				tc.opts...,
+			)
+			require.NoError(t, err)
+			require.Zero(t, ln.accepted.Load(), "NewMuxer must not accept before Run")
+
+			runDone := make(chan struct{})
+			go func() {
+				defer close(runDone)
+				mux.Run()
+			}()
+			t.Cleanup(func() {
+				_ = mux.Close()
+				<-runDone
+			})
+
+			_, err = client.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, int64(1), ln.accepted.Load())
+		})
+	}
+}
+
+func TestHTTPSMuxerPreloadedListenerStartupNoRace(t *testing.T) {
+	const numConns = 8
+	clients := make([]net.Conn, 0, numConns)
+	servers := make([]net.Conn, 0, numConns)
+	for range numConns {
+		c, s := net.Pipe()
+		t.Cleanup(func() { _ = c.Close(); _ = s.Close() })
+		clients = append(clients, c)
+		servers = append(servers, s)
+	}
+
+	ln := newPreloadedListener(servers...)
+	muxer, err := NewHTTPSMuxer(ln, 2*time.Second)
+	require.NoError(t, err)
+	require.Zero(t, ln.accepted.Load(), "NewHTTPSMuxer must not accept before Run")
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		muxer.Run()
+	}()
+	t.Cleanup(func() {
+		_ = muxer.Close()
+		<-runDone
+	})
+
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Go(func() {
+			require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+			tlsConn := tls.Client(c, &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         "missing.example.com",
+			})
+			defer tlsConn.Close()
+			err := tlsConn.Handshake()
+			require.Error(t, err)
+		})
+	}
+	wg.Wait()
+	require.Equal(t, int64(numConns), ln.accepted.Load())
 }
