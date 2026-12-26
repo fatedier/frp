@@ -164,269 +164,197 @@ func (c *Controller) buildProxyStatusResp(status *proxy.WorkingStatus) model.Pro
 
 // GetProxyConfig handles GET /api/proxy/{name}/config
 func (c *Controller) GetProxyConfig(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
-	}
-
-	cfg, ok := c.manager.GetProxyConfig(name)
-	if !ok {
-		return nil, httppkg.NewError(http.StatusNotFound, fmt.Sprintf("proxy %q not found", name))
-	}
-
-	payload, err := model.ProxyDefinitionFromConfigurer(cfg)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-	return payload, nil
+	return getConfig(c, ctx, "proxy", configmgmt.ConfigManager.GetProxyConfig, model.ProxyDefinitionFromConfigurer)
 }
 
 // GetVisitorConfig handles GET /api/visitor/{name}/config
 func (c *Controller) GetVisitorConfig(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
-	}
-
-	cfg, ok := c.manager.GetVisitorConfig(name)
-	if !ok {
-		return nil, httppkg.NewError(http.StatusNotFound, fmt.Sprintf("visitor %q not found", name))
-	}
-
-	payload, err := model.VisitorDefinitionFromConfigurer(cfg)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-	return payload, nil
+	return getConfig(c, ctx, "visitor", configmgmt.ConfigManager.GetVisitorConfig, model.VisitorDefinitionFromConfigurer)
 }
 
 func (c *Controller) ListStoreProxies(ctx *httppkg.Context) (any, error) {
-	proxies, err := c.manager.ListStoreProxies()
+	proxies, err := listStoreDefinitions(c, configmgmt.ConfigManager.ListStoreProxies, model.ProxyDefinitionFromConfigurer,
+		func(p model.ProxyDefinition) string { return p.Name })
 	if err != nil {
-		return nil, c.toHTTPError(err)
+		return nil, err
 	}
-
-	resp := model.ProxyListResp{Proxies: make([]model.ProxyDefinition, 0, len(proxies))}
-	for _, p := range proxies {
-		payload, err := model.ProxyDefinitionFromConfigurer(p)
-		if err != nil {
-			return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-		}
-		resp.Proxies = append(resp.Proxies, payload)
-	}
-	slices.SortFunc(resp.Proxies, func(a, b model.ProxyDefinition) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
-	return resp, nil
+	return model.ProxyListResp{Proxies: proxies}, nil
 }
 
 func (c *Controller) GetStoreProxy(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
-	}
-
-	p, err := c.manager.GetStoreProxy(name)
-	if err != nil {
-		return nil, c.toHTTPError(err)
-	}
-
-	payload, err := model.ProxyDefinitionFromConfigurer(p)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-
-	return payload, nil
+	return getStoreEntry(c, ctx, "proxy", configmgmt.ConfigManager.GetStoreProxy, model.ProxyDefinitionFromConfigurer)
 }
 
 func (c *Controller) CreateStoreProxy(ctx *httppkg.Context) (any, error) {
-	body, err := ctx.Body()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("read body error: %v", err))
-	}
-
-	var payload model.ProxyDefinition
-	if err := jsonx.Unmarshal(body, &payload); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
-	}
-
-	if err := payload.Validate("", false); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	cfg, err := payload.ToConfigurer()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	created, err := c.manager.CreateStoreProxy(cfg)
-	if err != nil {
-		return nil, c.toHTTPError(err)
-	}
-
-	resp, err := model.ProxyDefinitionFromConfigurer(created)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-	return resp, nil
+	return createStoreEntry(c, ctx, &model.ProxyDefinition{},
+		configmgmt.ConfigManager.CreateStoreProxy, model.ProxyDefinitionFromConfigurer)
 }
 
 func (c *Controller) UpdateStoreProxy(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
-	}
-
-	body, err := ctx.Body()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("read body error: %v", err))
-	}
-
-	var payload model.ProxyDefinition
-	if err := jsonx.Unmarshal(body, &payload); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
-	}
-
-	if err := payload.Validate(name, true); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	cfg, err := payload.ToConfigurer()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	updated, err := c.manager.UpdateStoreProxy(name, cfg)
-	if err != nil {
-		return nil, c.toHTTPError(err)
-	}
-
-	resp, err := model.ProxyDefinitionFromConfigurer(updated)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-	return resp, nil
+	return updateStoreEntry(c, ctx, "proxy", &model.ProxyDefinition{},
+		configmgmt.ConfigManager.UpdateStoreProxy, model.ProxyDefinitionFromConfigurer)
 }
 
 func (c *Controller) DeleteStoreProxy(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
-	}
-
-	if err := c.manager.DeleteStoreProxy(name); err != nil {
-		return nil, c.toHTTPError(err)
-	}
-	return nil, nil
+	return c.deleteStoreEntry(ctx, "proxy", configmgmt.ConfigManager.DeleteStoreProxy)
 }
 
 func (c *Controller) ListStoreVisitors(ctx *httppkg.Context) (any, error) {
-	visitors, err := c.manager.ListStoreVisitors()
+	visitors, err := listStoreDefinitions(c, configmgmt.ConfigManager.ListStoreVisitors, model.VisitorDefinitionFromConfigurer,
+		func(v model.VisitorDefinition) string { return v.Name })
 	if err != nil {
-		return nil, c.toHTTPError(err)
+		return nil, err
 	}
-
-	resp := model.VisitorListResp{Visitors: make([]model.VisitorDefinition, 0, len(visitors))}
-	for _, v := range visitors {
-		payload, err := model.VisitorDefinitionFromConfigurer(v)
-		if err != nil {
-			return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-		}
-		resp.Visitors = append(resp.Visitors, payload)
-	}
-	slices.SortFunc(resp.Visitors, func(a, b model.VisitorDefinition) int {
-		return cmp.Compare(a.Name, b.Name)
-	})
-	return resp, nil
+	return model.VisitorListResp{Visitors: visitors}, nil
 }
 
 func (c *Controller) GetStoreVisitor(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
-	}
-
-	v, err := c.manager.GetStoreVisitor(name)
-	if err != nil {
-		return nil, c.toHTTPError(err)
-	}
-
-	payload, err := model.VisitorDefinitionFromConfigurer(v)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-
-	return payload, nil
+	return getStoreEntry(c, ctx, "visitor", configmgmt.ConfigManager.GetStoreVisitor, model.VisitorDefinitionFromConfigurer)
 }
 
 func (c *Controller) CreateStoreVisitor(ctx *httppkg.Context) (any, error) {
-	body, err := ctx.Body()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("read body error: %v", err))
-	}
-
-	var payload model.VisitorDefinition
-	if err := jsonx.Unmarshal(body, &payload); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
-	}
-
-	if err := payload.Validate("", false); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	cfg, err := payload.ToConfigurer()
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	created, err := c.manager.CreateStoreVisitor(cfg)
-	if err != nil {
-		return nil, c.toHTTPError(err)
-	}
-
-	resp, err := model.VisitorDefinitionFromConfigurer(created)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
-	}
-	return resp, nil
+	return createStoreEntry(c, ctx, &model.VisitorDefinition{},
+		configmgmt.ConfigManager.CreateStoreVisitor, model.VisitorDefinitionFromConfigurer)
 }
 
 func (c *Controller) UpdateStoreVisitor(ctx *httppkg.Context) (any, error) {
+	return updateStoreEntry(c, ctx, "visitor", &model.VisitorDefinition{},
+		configmgmt.ConfigManager.UpdateStoreVisitor, model.VisitorDefinitionFromConfigurer)
+}
+
+func (c *Controller) DeleteStoreVisitor(ctx *httppkg.Context) (any, error) {
+	return c.deleteStoreEntry(ctx, "visitor", configmgmt.ConfigManager.DeleteStoreVisitor)
+}
+
+func requiredConfigName(ctx *httppkg.Context, kind string) (string, error) {
 	name := ctx.Param("name")
 	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
+		return "", httppkg.NewError(http.StatusBadRequest, kind+" name is required")
 	}
+	return name, nil
+}
 
-	body, err := ctx.Body()
+func configResponse[T, D any](c *Controller, cfg T, err error, convert func(T) (D, error)) (any, error) {
 	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("read body error: %v", err))
+		return nil, c.toHTTPError(err)
 	}
-
-	var payload model.VisitorDefinition
-	if err := jsonx.Unmarshal(body, &payload); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
-	}
-
-	if err := payload.Validate(name, true); err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
-	}
-	cfg, err := payload.ToConfigurer()
+	payload, err := convert(cfg)
 	if err != nil {
-		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
+		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-	updated, err := c.manager.UpdateStoreVisitor(name, cfg)
+	return payload, nil
+}
+
+func getConfig[T, D any](
+	c *Controller, ctx *httppkg.Context, kind string,
+	get func(configmgmt.ConfigManager, string) (T, bool), convert func(T) (D, error),
+) (any, error) {
+	name, err := requiredConfigName(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+	cfg, ok := get(c.manager, name)
+	if !ok {
+		return nil, httppkg.NewError(http.StatusNotFound, fmt.Sprintf("%s %q not found", kind, name))
+	}
+	return configResponse(c, cfg, nil, convert)
+}
+
+func listStoreDefinitions[T, D any](
+	c *Controller, list func(configmgmt.ConfigManager) ([]T, error),
+	convert func(T) (D, error), name func(D) string,
+) ([]D, error) {
+	configs, err := list(c.manager)
 	if err != nil {
 		return nil, c.toHTTPError(err)
 	}
 
-	resp, err := model.VisitorDefinitionFromConfigurer(updated)
-	if err != nil {
-		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
+	definitions := make([]D, 0, len(configs))
+	for _, cfg := range configs {
+		payload, err := convert(cfg)
+		if err != nil {
+			return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
+		}
+		definitions = append(definitions, payload)
 	}
-	return resp, nil
+	slices.SortFunc(definitions, func(a, b D) int {
+		return cmp.Compare(name(a), name(b))
+	})
+	return definitions, nil
 }
 
-func (c *Controller) DeleteStoreVisitor(ctx *httppkg.Context) (any, error) {
-	name := ctx.Param("name")
-	if name == "" {
-		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
+func getStoreEntry[T, D any](
+	c *Controller, ctx *httppkg.Context, kind string,
+	get func(configmgmt.ConfigManager, string) (T, error), convert func(T) (D, error),
+) (any, error) {
+	name, err := requiredConfigName(ctx, kind)
+	if err != nil {
+		return nil, err
 	}
+	cfg, err := get(c.manager, name)
+	return configResponse(c, cfg, err, convert)
+}
 
-	if err := c.manager.DeleteStoreVisitor(name); err != nil {
+type storeDefinition[T any] interface {
+	Validate(pathName string, isUpdate bool) error
+	ToConfigurer() (T, error)
+}
+
+func readStoreConfig[T any](ctx *httppkg.Context, payload storeDefinition[T], name string, isUpdate bool) (T, error) {
+	var zero T
+	body, err := ctx.Body()
+	if err != nil {
+		return zero, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("read body error: %v", err))
+	}
+	if err := jsonx.Unmarshal(body, payload); err != nil {
+		return zero, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
+	}
+	if err := payload.Validate(name, isUpdate); err != nil {
+		return zero, httppkg.NewError(http.StatusBadRequest, err.Error())
+	}
+	cfg, err := payload.ToConfigurer()
+	if err != nil {
+		return zero, httppkg.NewError(http.StatusBadRequest, err.Error())
+	}
+	return cfg, nil
+}
+
+func createStoreEntry[T, D any](
+	c *Controller, ctx *httppkg.Context, payload storeDefinition[T],
+	create func(configmgmt.ConfigManager, T) (T, error), convert func(T) (D, error),
+) (any, error) {
+	cfg, err := readStoreConfig(ctx, payload, "", false)
+	if err != nil {
+		return nil, err
+	}
+	created, err := create(c.manager, cfg)
+	return configResponse(c, created, err, convert)
+}
+
+func updateStoreEntry[T, D any](
+	c *Controller, ctx *httppkg.Context, kind string, payload storeDefinition[T],
+	update func(configmgmt.ConfigManager, string, T) (T, error), convert func(T) (D, error),
+) (any, error) {
+	name, err := requiredConfigName(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := readStoreConfig(ctx, payload, name, true)
+	if err != nil {
+		return nil, err
+	}
+	updated, err := update(c.manager, name, cfg)
+	return configResponse(c, updated, err, convert)
+}
+
+func (c *Controller) deleteStoreEntry(
+	ctx *httppkg.Context, kind string, remove func(configmgmt.ConfigManager, string) error,
+) (any, error) {
+	name, err := requiredConfigName(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := remove(c.manager, name); err != nil {
 		return nil, c.toHTTPError(err)
 	}
 	return nil, nil
