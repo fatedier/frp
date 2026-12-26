@@ -139,7 +139,7 @@ func (pxy *BaseProxy) Run() error {
 	if err := pxy.initEncryption(); err != nil {
 		return err
 	}
-	if pxy.baseCfg.Plugin.Type != "" {
+	if pxy.baseCfg.Plugin.Type != "" && pxy.proxyPlugin == nil {
 		p, err := plugin.Create(pxy.baseCfg.Plugin.Type, plugin.PluginContext{
 			Name:           pxy.baseCfg.Name,
 			VnetController: pxy.vnetController,
