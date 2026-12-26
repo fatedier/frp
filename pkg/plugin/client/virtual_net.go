@@ -32,6 +32,7 @@ type VirtualNetPlugin struct {
 	pluginCtx PluginContext
 	opts      *v1.VirtualNetPluginOptions
 	mu        sync.Mutex
+	closed    bool
 	conns     map[io.ReadWriteCloser]struct{}
 }
 
@@ -55,6 +56,11 @@ func (p *VirtualNetPlugin) Handle(ctx context.Context, connInfo *ConnectionInfo)
 	// Add the connection before starting the read loop to avoid race condition
 	// where RemoveConn might be called before the connection is added.
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = connInfo.Conn.Close()
+		return
+	}
 	if p.conns == nil {
 		p.conns = make(map[io.ReadWriteCloser]struct{})
 	}
@@ -82,12 +88,15 @@ func (p *VirtualNetPlugin) Name() string {
 
 func (p *VirtualNetPlugin) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.closed = true
+	conns := p.conns
+	p.conns = nil
+	p.mu.Unlock()
 
-	// Close any remaining connections
-	for conn := range p.conns {
+	// Close remaining connections outside p.mu so synchronous Close callbacks
+	// invoking RemoveConn cannot deadlock.
+	for conn := range conns {
 		_ = conn.Close()
 	}
-	p.conns = nil
 	return nil
 }
