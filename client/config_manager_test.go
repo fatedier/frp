@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -387,5 +388,252 @@ func TestServiceConfigManagerCreateStoreProxyDoesNotPersistRuntimeDefaults(t *te
 	}
 	if got.GetBaseConfig().Transport.BandwidthLimitMode != "" {
 		t.Fatalf("bandwidthLimitMode was persisted with runtime default: %q", got.GetBaseConfig().Transport.BandwidthLimitMode)
+	}
+}
+
+func newTestRawXTCPVisitorConfig(name string) *v1.XTCPVisitorConfig {
+	return &v1.XTCPVisitorConfig{
+		VisitorBaseConfig: v1.VisitorBaseConfig{
+			Name:       name,
+			Type:       string(v1.VisitorTypeXTCP),
+			ServerName: "xtcp-server",
+			BindPort:   6000,
+		},
+	}
+}
+
+func TestServiceConfigManagerReloadXTCPVisitorValidation(t *testing.T) {
+	tests := []struct {
+		name       string
+		configBody string
+		wantErr    string
+	}{
+		{
+			name: "zero and omitted values completed with defaults",
+			configBody: `serverAddr = "0.0.0.0"
+
+[[visitors]]
+name = "xtcp-default"
+type = "xtcp"
+serverName = "xtcp-server"
+bindPort = 6000
+keepTunnelOpen = true
+maxRetriesAnHour = 0
+minRetryInterval = 0
+fallbackTimeoutMs = 0
+`,
+		},
+		{
+			name: "negative minRetryInterval rejected",
+			configBody: `serverAddr = "0.0.0.0"
+
+[[visitors]]
+name = "xtcp-neg-interval"
+type = "xtcp"
+serverName = "xtcp-server"
+bindPort = 6000
+keepTunnelOpen = true
+minRetryInterval = -1
+`,
+			wantErr: "minRetryInterval must be non-negative",
+		},
+		{
+			name: "negative maxRetriesAnHour rejected",
+			configBody: `serverAddr = "0.0.0.0"
+
+[[visitors]]
+name = "xtcp-neg-retries"
+type = "xtcp"
+serverName = "xtcp-server"
+bindPort = 6000
+keepTunnelOpen = true
+maxRetriesAnHour = -2
+`,
+			wantErr: "maxRetriesAnHour must be non-negative",
+		},
+		{
+			name: "negative fallbackTimeoutMs rejected",
+			configBody: `serverAddr = "0.0.0.0"
+
+[[visitors]]
+name = "xtcp-neg-fallback"
+type = "xtcp"
+serverName = "xtcp-server"
+bindPort = 6000
+fallbackTimeoutMs = -10
+`,
+			wantErr: "fallbackTimeoutMs must be non-negative",
+		},
+	}
+
+	if strconv.IntSize >= 64 {
+		tests = append(tests, struct {
+			name       string
+			configBody string
+			wantErr    string
+		}{
+			name: "overflow minRetryInterval rejected",
+			configBody: `serverAddr = "0.0.0.0"
+
+[[visitors]]
+name = "xtcp-overflow-interval"
+type = "xtcp"
+serverName = "xtcp-server"
+bindPort = 6000
+keepTunnelOpen = true
+minRetryInterval = 9223372037
+`,
+			wantErr: "minRetryInterval must not exceed",
+		})
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &v1.ClientCommonConfig{}
+			if err := current.Complete(); err != nil {
+				t.Fatalf("complete current config: %v", err)
+			}
+
+			configFile := filepath.Join(t.TempDir(), "frpc.toml")
+			if err := os.WriteFile(configFile, []byte(tc.configBody), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			configSource := source.NewConfigSource()
+			aggregator := source.NewAggregator(configSource)
+			svr := &Service{
+				common:         current,
+				reloadCommon:   current,
+				configFilePath: configFile,
+				unsafeFeatures: security.NewUnsafeFeatures(nil),
+				aggregator:     aggregator,
+				configSource:   configSource,
+			}
+
+			err := (&serviceConfigManager{svr: svr}).ReloadFromFile(true)
+			if tc.wantErr != "" {
+				if !errors.Is(err, configmgmt.ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected invalid argument containing %q, got: %v", tc.wantErr, err)
+				}
+				if len(svr.visitorCfgs) != 0 {
+					t.Fatalf("invalid reload should not apply visitors, got %d", len(svr.visitorCfgs))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("reload config: %v", err)
+			}
+			if len(svr.visitorCfgs) != 1 {
+				t.Fatalf("expected 1 visitor, got %d", len(svr.visitorCfgs))
+			}
+			xtcpCfg, ok := svr.visitorCfgs[0].(*v1.XTCPVisitorConfig)
+			if !ok {
+				t.Fatalf("expected *v1.XTCPVisitorConfig, got %T", svr.visitorCfgs[0])
+			}
+			if xtcpCfg.MaxRetriesAnHour != 8 || xtcpCfg.MinRetryInterval != 90 || xtcpCfg.FallbackTimeoutMs != 1000 {
+				t.Fatalf("unexpected completed defaults: %+v", xtcpCfg)
+			}
+		})
+	}
+}
+
+func TestServiceConfigManagerStoreXTCPVisitorValidation(t *testing.T) {
+	storeSource, err := source.NewStoreSource(source.StoreSourceConfig{
+		Path: filepath.Join(t.TempDir(), "store.json"),
+	})
+	if err != nil {
+		t.Fatalf("new store source: %v", err)
+	}
+	agg := source.NewAggregator(source.NewConfigSource())
+	agg.SetStoreSource(storeSource)
+
+	mgr := &serviceConfigManager{
+		svr: &Service{
+			aggregator:   agg,
+			configSource: agg.ConfigSource(),
+			storeSource:  storeSource,
+			reloadCommon: &v1.ClientCommonConfig{},
+		},
+	}
+
+	// Zero retry/timeout fields are accepted via Complete() defaults on validation without mutating stored raw fields.
+	validCfg := newTestRawXTCPVisitorConfig("xtcp-store")
+	validCfg.KeepTunnelOpen = true
+	if _, err := mgr.CreateStoreVisitor(validCfg); err != nil {
+		t.Fatalf("create valid store visitor: %v", err)
+	}
+	if len(mgr.svr.visitorCfgs) != 1 {
+		t.Fatalf("expected 1 runtime visitor, got %d", len(mgr.svr.visitorCfgs))
+	}
+	applied := mgr.svr.visitorCfgs[0].(*v1.XTCPVisitorConfig)
+	if applied.MaxRetriesAnHour != 8 || applied.MinRetryInterval != 90 || applied.FallbackTimeoutMs != 1000 {
+		t.Fatalf("unexpected runtime defaults: %+v", applied)
+	}
+	rawStored := storeSource.GetVisitor("xtcp-store").(*v1.XTCPVisitorConfig)
+	if rawStored.MaxRetriesAnHour != 0 || rawStored.MinRetryInterval != 0 || rawStored.FallbackTimeoutMs != 0 {
+		t.Fatalf("runtime defaults should not be persisted in store: %+v", rawStored)
+	}
+
+	invalidCases := []struct {
+		name    string
+		mutate  func(*v1.XTCPVisitorConfig)
+		wantErr string
+	}{
+		{
+			name:    "negative minRetryInterval",
+			mutate:  func(c *v1.XTCPVisitorConfig) { c.MinRetryInterval = -1 },
+			wantErr: "minRetryInterval must be non-negative",
+		},
+		{
+			name:    "negative maxRetriesAnHour",
+			mutate:  func(c *v1.XTCPVisitorConfig) { c.MaxRetriesAnHour = -1 },
+			wantErr: "maxRetriesAnHour must be non-negative",
+		},
+		{
+			name:    "negative fallbackTimeoutMs",
+			mutate:  func(c *v1.XTCPVisitorConfig) { c.FallbackTimeoutMs = -1 },
+			wantErr: "fallbackTimeoutMs must be non-negative",
+		},
+	}
+	if strconv.IntSize >= 64 {
+		overflowSec := int64(9223372037)
+		invalidCases = append(invalidCases, struct {
+			name    string
+			mutate  func(*v1.XTCPVisitorConfig)
+			wantErr string
+		}{
+			name:    "overflow minRetryInterval",
+			mutate:  func(c *v1.XTCPVisitorConfig) { c.MinRetryInterval = int(overflowSec) },
+			wantErr: "minRetryInterval must not exceed",
+		})
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("create_"+tc.name, func(t *testing.T) {
+			bad := newTestRawXTCPVisitorConfig("xtcp-bad")
+			bad.KeepTunnelOpen = true
+			tc.mutate(bad)
+			_, err := mgr.CreateStoreVisitor(bad)
+			if !errors.Is(err, configmgmt.ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected invalid argument containing %q, got: %v", tc.wantErr, err)
+			}
+			if storeSource.GetVisitor("xtcp-bad") != nil {
+				t.Fatal("invalid visitor should not be persisted in store")
+			}
+		})
+
+		t.Run("update_"+tc.name, func(t *testing.T) {
+			bad := newTestRawXTCPVisitorConfig("xtcp-store")
+			bad.KeepTunnelOpen = true
+			tc.mutate(bad)
+			_, err := mgr.UpdateStoreVisitor("xtcp-store", bad)
+			if !errors.Is(err, configmgmt.ErrInvalidArgument) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected invalid argument containing %q, got: %v", tc.wantErr, err)
+			}
+			unchanged := storeSource.GetVisitor("xtcp-store").(*v1.XTCPVisitorConfig)
+			if unchanged.MaxRetriesAnHour != 0 || unchanged.MinRetryInterval != 0 || unchanged.FallbackTimeoutMs != 0 {
+				t.Fatalf("invalid update should not overwrite stored visitor: %+v", unchanged)
+			}
+		})
 	}
 }
