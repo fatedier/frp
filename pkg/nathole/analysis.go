@@ -255,6 +255,12 @@ func (mhr *makeHoleRecords) recommand() (mode, index int) {
 	return maxScore.Mode, maxScore.Index
 }
 
+func (mhr *makeHoleRecords) isExpired(now time.Time, reserveDuration time.Duration) bool {
+	mhr.mu.Lock()
+	defer mhr.mu.Unlock()
+	return now.Sub(mhr.lastUpdateTime) > reserveDuration
+}
+
 type behaviorScore struct {
 	Mode  int
 	Index int
@@ -339,7 +345,7 @@ func (a *Analyzer) Clean() (int, int) {
 	total = len(a.records)
 	// clean up records that have not been used for a period of time.
 	for key, records := range a.records {
-		if now.Sub(records.lastUpdateTime) > a.dataReserveDuration {
+		if records.isExpired(now, a.dataReserveDuration) {
 			delete(a.records, key)
 			count++
 		}
