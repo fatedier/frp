@@ -129,6 +129,44 @@ func TestHTTPBridgeTransports(t *testing.T) {
 	require.False(t, base.TLSClientConfig != nil && base.TLSClientConfig.InsecureSkipVerify)
 }
 
+func TestHTTPBridgeKeepsForwardedHeaders(t *testing.T) {
+	forwarded := map[string]string{
+		"X-Forwarded-For":   "192.0.2.1",
+		"X-Forwarded-Host":  "example.com",
+		"X-Forwarded-Proto": "http",
+	}
+	for _, name := range []string{v1.PluginHTTP2HTTP, v1.PluginHTTP2HTTPS} {
+		t.Run(name, func(t *testing.T) {
+			got := make(chan http.Header, 1)
+			backend := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got <- r.Header
+			}))
+			if name == v1.PluginHTTP2HTTPS {
+				backend.StartTLS()
+			} else {
+				backend.Start()
+			}
+			defer backend.Close()
+
+			p := newTestHTTPBridge(t, name, backend.Listener.Addr().String())
+			defer p.Close()
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			for k, v := range forwarded {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			p.s.Handler.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			header := <-got
+			for k, v := range forwarded {
+				require.Equal(t, []string{v}, header.Values(k), k)
+			}
+		})
+	}
+}
+
 func TestHTTPProxyAndStaticFileIdleTimeout(t *testing.T) {
 	proxy, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
 	require.NoError(t, err)
