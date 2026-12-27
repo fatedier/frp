@@ -141,7 +141,11 @@ func TestHTTPProxyStreamsResponseOfUnknownLength(t *testing.T) {
 	// arrive before it ends.
 	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
 	require.NoError(err)
-	defer resp.Body.Close()
+	defer func() {
+		// Closing the body reads it to the end, so close the connection first.
+		_ = clientConn.Close()
+		_ = resp.Body.Close()
+	}()
 	require.Equal(http.StatusOK, resp.StatusCode)
 
 	close(sendEvent)
