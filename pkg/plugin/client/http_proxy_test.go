@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -101,4 +103,54 @@ func TestHTTPProxyHandleFragmentedConnectMethod(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for echo server")
 	}
+}
+
+func TestHTTPProxyStreamsResponseOfUnknownLength(t *testing.T) {
+	require := require.New(t)
+
+	sendEvent := make(chan struct{})
+	done := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Type", "text/event-stream")
+		_ = http.NewResponseController(rw).Flush()
+		select {
+		case <-sendEvent:
+		case <-done:
+			return
+		}
+		_, _ = rw.Write([]byte("data: 1\n\n"))
+		_ = http.NewResponseController(rw).Flush()
+		<-done
+	}))
+	defer backend.Close()
+	defer close(done)
+
+	hp, err := NewHTTPProxyPlugin(PluginContext{}, &v1.HTTPProxyPluginOptions{})
+	require.NoError(err)
+	defer hp.Close()
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go hp.Handle(context.Background(), &ConnectionInfo{Conn: serverConn})
+
+	require.NoError(clientConn.SetDeadline(time.Now().Add(5 * time.Second)))
+	_, err = fmt.Fprintf(clientConn, "GET %s/ HTTP/1.1\r\nHost: %s\r\n\r\n", backend.URL, backend.Listener.Addr())
+	require.NoError(err)
+
+	// The backend keeps the response open, so the header and the event must
+	// arrive before it ends.
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	require.NoError(err)
+	defer func() {
+		// Closing the body reads it to the end, so close the connection first.
+		_ = clientConn.Close()
+		_ = resp.Body.Close()
+	}()
+	require.Equal(http.StatusOK, resp.StatusCode)
+
+	close(sendEvent)
+	event := make([]byte, len("data: 1\n\n"))
+	_, err = io.ReadFull(resp.Body, event)
+	require.NoError(err)
+	require.Equal("data: 1\n\n", string(event))
 }
