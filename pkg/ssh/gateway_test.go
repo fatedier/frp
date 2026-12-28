@@ -335,6 +335,41 @@ func TestAuthorizedKeysCacheConcurrentReload(t *testing.T) {
 	checkUser("a")
 }
 
+func TestParseAuthorizedKeysTrailingLines(t *testing.T) {
+	key, bobKey := testSSHSigner(t).PublicKey(), testSSHSigner(t).PublicKey()
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) + " alice\n"
+	bobLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(bobKey))) + " bob\n"
+	alice := map[string]string{string(key.Marshal()): "alice"}
+	both := map[string]string{string(key.Marshal()): "alice", string(bobKey.Marshal()): "bob"}
+	for _, tc := range []struct {
+		name string
+		data string
+		want map[string]string
+	}{
+		{"blank line", line + "\n", alice},
+		{"blank lines with CRLF", strings.ReplaceAll(line+"\n \t\n", "\n", "\r\n"), alice},
+		{"comment", line + "# alice's laptop\n", alice},
+		{"commented out key without newline", line + "\n#" + strings.TrimSpace(line), alice},
+		{"comment between keys", line + "\n# note\n" + bobLine, both},
+		{"malformed line", line + "malformed key\n", nil},
+		{"malformed line with a hash", line + "malformed#key\n", nil},
+		{"malformed line before a comment", line + "malformed key\n# comment\n", nil},
+		{"key after a non-breaking space", line + "\u00a0" + line, nil},
+		{"stray carriage return", line + "\r\r\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys, err := parseAuthorizedKeys([]byte(tc.data))
+			if tc.want == nil {
+				require.Error(t, err)
+				require.Nil(t, keys)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, keys)
+		})
+	}
+}
+
 func TestGatewayAuthentication(t *testing.T) {
 	dir := t.TempDir()
 	hostPath := filepath.Join(dir, "host_key")
