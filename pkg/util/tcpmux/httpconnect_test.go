@@ -349,3 +349,53 @@ func TestHTTPConnectTCPMuxerPreloadedListenerAndCustom404(t *testing.T) {
 	}
 	clientWG.Wait()
 }
+
+func TestHTTPConnectPreservesPipelinedPayload(t *testing.T) {
+	addr, routeLn := newTestHTTPConnectMuxer(t, false)
+	accepted := startRouteAccept(t, routeLn)
+
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+
+	const pipelined = "hello-pipelined"
+	const trailing = "after-handshake"
+
+	authHeader := httppkg.BasicAuth("alice", "correct-password")
+	rawReq := "CONNECT secret.example.com:80 HTTP/1.1\r\n" +
+		"Host: secret.example.com:80\r\n" +
+		"Proxy-Authorization: " + authHeader + "\r\n\r\n" +
+		pipelined
+	_, err = io.WriteString(conn, rawReq)
+	require.NoError(t, err)
+
+	req, err := http.NewRequest(http.MethodConnect, "http://secret.example.com:80", nil)
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var backendConn net.Conn
+	select {
+	case backendConn = <-accepted:
+		defer backendConn.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected authenticated connection to be accepted")
+	}
+	require.NoError(t, backendConn.SetDeadline(time.Now().Add(2*time.Second)))
+
+	buf := make([]byte, len(pipelined))
+	_, err = io.ReadFull(backendConn, buf)
+	require.NoError(t, err)
+	require.Equal(t, pipelined, string(buf))
+
+	_, err = io.WriteString(conn, trailing)
+	require.NoError(t, err)
+
+	buf2 := make([]byte, len(trailing))
+	_, err = io.ReadFull(backendConn, buf2)
+	require.NoError(t, err)
+	require.Equal(t, trailing, string(buf2))
+}
