@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -130,20 +131,22 @@ func (hp *HTTPProxy) HTTPHandler(rw http.ResponseWriter, req *http.Request) {
 	defer resp.Body.Close()
 
 	copyHeaders(rw.Header(), resp.Header)
-	rw.WriteHeader(resp.StatusCode)
 
 	var dst io.Writer = rw
 	if resp.ContentLength < 0 {
-		// The length is unknown, so this can be a stream such as server-sent
-		// events. Pass on the header and each part as soon as they arrive.
-		fw := &flushWriter{w: rw, rc: http.NewResponseController(rw)}
-		_ = fw.rc.Flush()
-		dst = fw
+		rc := http.NewResponseController(rw)
+		// Keep net/http from draining the upload when we flush HTTP/1.1 headers.
+		_ = rc.EnableFullDuplex()
+		rw.WriteHeader(resp.StatusCode)
+		if err := rc.Flush(); err == nil {
+			dst = &flushWriter{w: rw, rc: rc}
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+	} else {
+		rw.WriteHeader(resp.StatusCode)
 	}
-	_, err = io.Copy(dst, resp.Body)
-	if err != nil && err != io.EOF {
-		return
-	}
+	_, _ = io.Copy(dst, resp.Body)
 }
 
 func (hp *HTTPProxy) Auth(req *http.Request) bool {
@@ -201,7 +204,6 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 	libio.Join(remote, rwc)
 }
 
-// flushWriter flushes after each write.
 type flushWriter struct {
 	w  io.Writer
 	rc *http.ResponseController
