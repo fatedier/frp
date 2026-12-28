@@ -18,6 +18,7 @@ import (
 	"context"
 	"net"
 
+	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
@@ -93,7 +94,7 @@ func (g *HTTPSGroup) Listen(
 		if g.group != group || g.domain != routeConfig.Domain {
 			return nil, ErrGroupParamsInvalid
 		}
-		if g.groupKey != groupKey {
+		if !util.ConstantTimeEqString(g.groupKey, groupKey) {
 			return nil, ErrGroupAuthFailed
 		}
 		ln = g.newListener(g.lns[0].Addr())

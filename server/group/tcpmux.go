@@ -21,6 +21,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/util/tcpmux"
+	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
@@ -120,7 +121,7 @@ func (tmg *TCPMuxGroup) HTTPConnectListen(
 			tmg.password != routeConfig.Password {
 			return nil, ErrGroupParamsInvalid
 		}
-		if tmg.groupKey != groupKey {
+		if !util.ConstantTimeEqString(tmg.groupKey, groupKey) {
 			return nil, ErrGroupAuthFailed
 		}
 		ln = tmg.newListener(tmg.lns[0].Addr())

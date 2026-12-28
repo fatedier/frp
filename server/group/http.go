@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
@@ -101,7 +102,7 @@ func (g *HTTPGroup) Register(
 			err = ErrGroupParamsInvalid
 			return
 		}
-		if g.groupKey != groupKey {
+		if !util.ConstantTimeEqString(g.groupKey, groupKey) {
 			err = ErrGroupAuthFailed
 			return
 		}
