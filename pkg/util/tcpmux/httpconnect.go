@@ -119,7 +119,9 @@ func (muxer *HTTPConnectTCPMuxer) sendConnectResponse(c net.Conn, _ map[string]s
 func (muxer *HTTPConnectTCPMuxer) auth(c net.Conn, username, password string, reqInfo map[string]string) (bool, error) {
 	reqUsername := reqInfo["HTTPUser"]
 	reqPassword := reqInfo["HTTPPwd"]
-	if util.ConstantTimeEqString(username, reqUsername) && util.ConstantTimeEqString(password, reqPassword) {
+	userOK := util.ConstantTimeEqString(username, reqUsername)
+	pwdOK := util.ConstantTimeEqString(password, reqPassword)
+	if userOK && pwdOK {
 		return true, nil
 	}
 
@@ -171,7 +173,7 @@ func (muxer *HTTPConnectTCPMuxer) getHostFromHTTPConnect(c net.Conn) (net.Conn, 
 			if err != nil {
 				return nil, reqInfoMap, err
 			}
-			prefix := append([]byte(nil), buffered...)
+			prefix := bytes.Clone(buffered)
 			outConn = netpkg.WrapReadWriteCloserToConn(
 				libio.WrapReadWriteCloser(io.MultiReader(bytes.NewReader(prefix), c), c, c.Close),
 				c,

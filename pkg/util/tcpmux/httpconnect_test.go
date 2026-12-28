@@ -23,16 +23,97 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	libio "github.com/fatedier/golib/io"
 	"github.com/stretchr/testify/require"
 
 	httppkg "github.com/fatedier/frp/pkg/util/http"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/vhost"
 )
+
+func newHTTPConnectTestConn(r io.Reader, w io.Writer) net.Conn {
+	return netpkg.WrapReadWriteCloserToConn(libio.WrapReadWriteCloser(r, w, nil), nil)
+}
+
+func TestHTTPConnectBufferedReplay(t *testing.T) {
+	const request = "CONNECT secret.example.com:80 HTTP/1.1\r\n" +
+		"Host: secret.example.com:80\r\nx-test:  raw\r\n\r\n"
+	const trailing = "after-handshake"
+
+	for _, tc := range []struct {
+		name          string
+		passthrough   bool
+		payload       string
+		wantRemainder bool
+	}{
+		{name: "pipelined", payload: "hello-pipelined"},
+		{name: "spans buffer", payload: strings.Repeat("\x00\xffpayload", 1024), wantRemainder: true},
+		{name: "passthrough", passthrough: true, payload: "hello-pipelined"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// bytes.Buffer delivers the headers and payload bytes in the same Read.
+			input := bytes.NewBufferString(request + tc.payload)
+			conn := newHTTPConnectTestConn(input, io.Discard)
+			muxer := &HTTPConnectTCPMuxer{passthrough: tc.passthrough}
+			out, _, err := muxer.getHostFromHTTPConnect(conn)
+			require.NoError(t, err)
+			defer out.Close()
+			require.Less(t, input.Len(), len(tc.payload), "expected payload bytes buffered with CONNECT")
+			require.Equal(t, tc.wantRemainder, input.Len() > 0)
+
+			input.WriteString(trailing)
+			got, err := io.ReadAll(out)
+			require.NoError(t, err)
+			want := tc.payload + trailing
+			if tc.passthrough {
+				want = request + want
+			}
+			require.Equal(t, []byte(want), got)
+		})
+	}
+}
+
+func TestHTTPConnectAuth(t *testing.T) {
+	muxer := &HTTPConnectTCPMuxer{}
+	for _, tc := range []struct {
+		name     string
+		username string
+		password string
+		wantOK   bool
+	}{
+		{"wrong user", "carol", "right", false},
+		{"wrong password", "alice", "wrong", false},
+		{"both wrong", "carol", "wrong", false},
+		{"both right", "alice", "right", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var response bytes.Buffer
+			conn := newHTTPConnectTestConn(http.NoBody, &response)
+			defer conn.Close()
+			ok, err := muxer.auth(conn, "alice", "right", map[string]string{
+				"HTTPUser": tc.username,
+				"HTTPPwd":  tc.password,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantOK, ok)
+			if tc.wantOK {
+				require.Zero(t, response.Len())
+				return
+			}
+
+			resp, err := http.ReadResponse(bufio.NewReader(&response), nil)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusProxyAuthRequired, resp.StatusCode)
+		})
+	}
+}
 
 func newTestHTTPConnectMuxer(t *testing.T, passthrough bool) (string, net.Listener) {
 	t.Helper()
