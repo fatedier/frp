@@ -505,12 +505,13 @@ func LoadAdditionalClientConfigs(paths []string, isLegacyFormat bool, strict boo
 		if err != nil {
 			return nil, nil, err
 		}
+		pattern := filepath.Base(path)
 		for _, fi := range files {
 			if fi.IsDir() {
 				continue
 			}
-			absFile := filepath.Join(absDir, fi.Name())
-			if matched, _ := filepath.Match(filepath.Join(absDir, filepath.Base(path)), absFile); matched {
+			if matched, _ := filepath.Match(pattern, fi.Name()); matched {
+				absFile := filepath.Join(absDir, fi.Name())
 				// support yaml/json/toml
 				cfg := v1.ClientConfig{}
 				if err := LoadConfigureFromFile(absFile, &cfg, strict); err != nil {
