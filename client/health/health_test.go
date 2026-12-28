@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -460,6 +461,35 @@ func TestMonitorMaxFailedOne(t *testing.T) {
 	monitor.handleCheckResult(nil)
 	monitor.handleCheckResult(checkErr)
 	require.Equal(t, []string{"normal", "failed", "normal", "failed"}, events)
+}
+
+func TestMonitorHTTPCheckIgnoresEnvironmentProxy(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(backend.Close)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+
+	// The environment never applies to loopback addresses, so set the proxy on the
+	// default transport instead.
+	tr := http.DefaultTransport.(*http.Transport)
+	original := tr.Proxy
+	tr.Proxy = http.ProxyURL(proxyURL)
+	t.Cleanup(func() { tr.Proxy = original })
+
+	monitor := NewMonitor(
+		context.Background(),
+		v1.HealthCheckConfig{Type: "http", Path: "/health"},
+		strings.TrimPrefix(backend.URL, "http://"),
+		nil,
+		nil,
+	)
+	t.Cleanup(monitor.Stop)
+	require.NoError(t, monitor.doCheck(monitor.ctx))
+	require.Nil(t, httpCheckClient.Transport.(*http.Transport).Proxy)
 }
 
 func TestMonitorStopCancelsWork(t *testing.T) {

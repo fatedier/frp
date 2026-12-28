@@ -30,6 +30,14 @@ import (
 
 var ErrHealthCheckType = errors.New("error health check type")
 
+// frpc connects to the local service directly, so the check must not go through
+// the proxy from the environment.
+var httpCheckClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{Transport: tr}
+}()
+
 func newHealthTimer(interval time.Duration) (<-chan time.Time, func()) {
 	timer := time.NewTimer(interval)
 	return timer.C, func() { timer.Stop() }
@@ -212,7 +220,7 @@ func (monitor *Monitor) doHTTPCheck(ctx context.Context) error {
 	}
 	req.Header = monitor.header
 	req.Host = monitor.header.Get("Host")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpCheckClient.Do(req)
 	if err != nil {
 		return err
 	}
