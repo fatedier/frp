@@ -41,9 +41,8 @@ type SUDPVisitor struct {
 
 	checkCloseCh chan struct{}
 	// udpConn is the listener of udp packet
-	udpConn *net.UDPConn
-	readCh  chan *msg.UDPPacket
-	sendCh  chan *msg.UDPPacket
+	udpConn      *net.UDPConn
+	readQ, sendQ *udp.PacketQueue
 
 	cfg *v1.SUDPVisitorConfig
 }
@@ -62,14 +61,14 @@ func (sv *SUDPVisitor) Run() (err error) {
 		return fmt.Errorf("listen udp port %s error: %v", addr.String(), err)
 	}
 
-	// The worker and ForwardUserConn stop independently. Neither closes the packet channels.
-	sv.sendCh = make(chan *msg.UDPPacket, 1024)
-	sv.readCh = make(chan *msg.UDPPacket, 1024)
+	// The listener and worker stop independently. Neither closes the packet queues.
+	sv.sendQ = udp.NewPacketQueue(1024)
+	sv.readQ = udp.NewPacketQueue(1024)
 
 	xl.Infof("sudp start to work, listen on %s", addr)
 
 	go sv.dispatcher()
-	go udp.ForwardUserConn(sv.udpConn, sv.readCh, sv.sendCh, int(sv.clientCfg.UDPPacketSize))
+	go udp.ForwardUserConnQueue(sv.udpConn, sv.readQ, sv.sendQ, int(sv.clientCfg.UDPPacketSize))
 
 	return
 }
@@ -80,39 +79,39 @@ func (sv *SUDPVisitor) dispatcher() {
 
 	backoff := sudpMinBackoff
 	for {
-		var firstPacket *msg.UDPPacket
-		select {
-		case firstPacket = <-sv.sendCh:
-			if firstPacket == nil {
-				return
-			}
-		case <-sv.checkCloseCh:
-			return
-		}
-
-		// A queued packet and shutdown can become ready together.
-		select {
-		case <-sv.checkCloseCh:
-			return
-		default:
-		}
-		visitorConn, err := sv.getNewVisitorConn()
-		if err != nil {
-			if !sv.isCloseError(err, nil) {
-				xl.Warnf("newVisitorConn to frps error: %v, try to reconnect", err)
-			}
-			timer := time.NewTimer(backoff)
+		ok, err := sv.sendQ.Consume(sv.checkCloseCh, func(firstPacket *msg.UDPPacket) error {
+			// A queued packet and shutdown can become ready together.
 			select {
 			case <-sv.checkCloseCh:
-				timer.Stop()
-				return
-			case <-timer.C:
+				return net.ErrClosed
+			default:
 			}
-			backoff = min(2*backoff, sudpMaxBackoff)
+			visitorConn, err := sv.getNewVisitorConn()
+			if err != nil {
+				return err
+			}
+			sv.worker(visitorConn, firstPacket)
+			return nil
+		})
+		if !ok {
+			return
+		}
+		if err == nil {
+			backoff = sudpMinBackoff
 			continue
 		}
-		backoff = sudpMinBackoff
-		sv.worker(visitorConn, firstPacket)
+		// Consume has returned the failed dial's packet before we wait.
+		if !sv.isCloseError(err, nil) {
+			xl.Warnf("newVisitorConn to frps error: %v, try to reconnect", err)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-sv.checkCloseCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, sudpMaxBackoff)
 	}
 }
 
@@ -166,28 +165,38 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 				default:
 				}
 			}
-			rawMsg, err := payloadConn.ReadMsg()
+			enqueued, err := sv.readQ.Enqueue(done, func(dst *msg.UDPPacket) (bool, error) {
+				rawMsg, err := payloadConn.ReadUDPMsg(dst)
+				if err != nil {
+					return false, err
+				}
+				switch m := rawMsg.(type) {
+				case *msg.Ping:
+					if xl.IsTraceEnabled() {
+						xl.Tracef("frpc visitor get ping message from frpc")
+					}
+				case *msg.UDPPacket:
+					if m != dst {
+						*dst = *m
+					}
+					if xl.IsTraceEnabled() {
+						xl.Tracef("frpc visitor get udp packet from workConn, len: %d", len(dst.Content))
+					}
+					return true, nil
+				}
+				return false, nil
+			})
 			if err != nil {
 				if !sv.isCloseError(err, done) && !errors.Is(err, io.EOF) {
 					xl.Warnf("read from workconn for user udp conn error: %v", err)
 				}
 				return
 			}
-
-			switch m := rawMsg.(type) {
-			case *msg.Ping:
-				if xl.IsTraceEnabled() {
-					xl.Tracef("frpc visitor get ping message from frpc")
-				}
-				continue
-			case *msg.UDPPacket:
+			if !enqueued {
 				select {
-				case sv.readCh <- m:
-					if xl.IsTraceEnabled() {
-						xl.Tracef("frpc visitor get udp packet from workConn, len: %d", len(m.Content))
-					}
 				case <-done:
 					return
+				default:
 				}
 			}
 		}
@@ -196,36 +205,24 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 	// udp service <- frpc <- frps <- frpc visitor <- user
 	workConnSenderFn := func() {
 		defer stop()
-
-		var writeErr error
-		defer func() {
-			if writeErr != nil && !sv.isCloseError(writeErr, done) {
-				xl.Warnf("write to workconn for user udp conn error: %v", writeErr)
-			}
-		}()
-		if firstPacket != nil {
-			if writeErr = payloadConn.WriteMsg(firstPacket); writeErr != nil {
-				return
+		writePacket := func(pkt *msg.UDPPacket) error {
+			if err := payloadConn.WriteMsg(pkt); err != nil {
+				if !sv.isCloseError(err, done) {
+					xl.Warnf("write to workconn for user udp conn error: %v", err)
+				}
+				return err
 			}
 			if xl.IsTraceEnabled() {
-				xl.Tracef("send udp packet to workConn, len: %d", len(firstPacket.Content))
+				xl.Tracef("send udp packet to workConn, len: %d", len(pkt.Content))
 			}
+			return nil
 		}
-
+		if firstPacket != nil && writePacket(firstPacket) != nil {
+			return
+		}
 		for {
-			select {
-			case udpMsg, ok := <-sv.sendCh:
-				if !ok {
-					return
-				}
-
-				if writeErr = payloadConn.WriteMsg(udpMsg); writeErr != nil {
-					return
-				}
-				if xl.IsTraceEnabled() {
-					xl.Tracef("send udp packet to workConn, len: %d", len(udpMsg.Content))
-				}
-			case <-done:
+			ok, err := sv.sendQ.Consume(done, writePacket)
+			if !ok || err != nil {
 				return
 			}
 		}

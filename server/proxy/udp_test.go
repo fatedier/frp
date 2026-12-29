@@ -30,6 +30,8 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/proto/udp"
+	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/log"
 	frpnet "github.com/fatedier/frp/pkg/util/net"
@@ -80,8 +82,8 @@ func newUDPTestProxy(t *testing.T) (*UDPProxy, *udpTrafficRecorder) {
 			xl:         xlog.New(),
 		},
 		udpConn: &net.UDPConn{},
-		sendCh:  make(chan *msg.UDPPacket),
-		readCh:  make(chan *msg.UDPPacket),
+		sendQ:   udp.NewPacketQueue(1),
+		readQ:   udp.NewPacketQueue(0),
 	}
 	t.Cleanup(func() {
 		pxy.Close()
@@ -99,10 +101,10 @@ func startUDPWorkConn(t *testing.T, pxy *UDPProxy) *msg.Conn {
 
 func exchangeUDP(t *testing.T, pxy *UDPProxy, peer *msg.Conn, in, out int) {
 	t.Helper()
-	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, in)}
+	require.True(t, pxy.sendQ.TryPush(make([]byte, in), nil, nil))
 	require.NoError(t, peer.WriteMsg(&msg.UDPPacket{Content: make([]byte, out)}))
 	require.NoError(t, peer.ReadMsgInto(&msg.UDPPacket{}))
-	<-pxy.readCh
+	pxy.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 }
 
 func TestUDPMetricsThresholdAndClose(t *testing.T) {
@@ -129,7 +131,7 @@ func TestUDPMetricsInterval(t *testing.T) {
 		peer := startUDPWorkConn(t, pxy)
 		exchangeUDP(t, pxy, peer, 128, 256)
 		// Leave the next WriteMsg blocked on the pipe until the first batch flushes.
-		pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 512)}
+		require.True(t, pxy.sendQ.TryPush(make([]byte, 512), nil, nil))
 		time.Sleep(udpMetricsFlushInterval - time.Nanosecond)
 		r.check(t, 0, 0, 0)
 		time.Sleep(time.Nanosecond)
@@ -203,11 +205,11 @@ func TestUDPWorkConnQUICBlockedWriteOnPeerFIN(t *testing.T) {
 	r := recordUDPTraffic(t)
 	pxy := &UDPProxy{
 		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
-		sendCh:    make(chan *msg.UDPPacket, 2),
-		readCh:    make(chan *msg.UDPPacket, 1),
+		sendQ:     udp.NewPacketQueue(2),
+		readQ:     udp.NewPacketQueue(1),
 	}
-	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 128)}
-	pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 8*window)}
+	require.True(t, pxy.sendQ.TryPush(make([]byte, 128), nil, nil))
+	require.True(t, pxy.sendQ.TryPush(make([]byte, 8*window), nil, nil))
 	done := make(chan struct{})
 	go func() {
 		pxy.runWorkConn(conn, msg.NewV2ReadWriter(conn))
@@ -240,7 +242,10 @@ func TestUDPMetricsConcurrent(t *testing.T) {
 		const packets = 257
 		go func() {
 			for range packets {
-				pxy.sendCh <- &msg.UDPPacket{Content: make([]byte, 1024)}
+				if !pxy.sendQ.TryPush(make([]byte, 1024), nil, nil) {
+					t.Error("unexpected packet drop")
+					return
+				}
 				if err := peer.ReadMsgInto(&msg.UDPPacket{}); err != nil {
 					t.Error(err)
 					return
@@ -249,7 +254,7 @@ func TestUDPMetricsConcurrent(t *testing.T) {
 		}()
 		for range packets {
 			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{Content: make([]byte, 512)}))
-			<-pxy.readCh
+			pxy.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 		}
 		synctest.Wait()
 		pxy.Close()
@@ -329,7 +334,7 @@ func TestUDPWorkConnDeadline(t *testing.T) {
 			time.Sleep(9 * time.Second)
 			require.NoError(t, peer.WriteMsg(&msg.Ping{}))
 			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
-			<-pxy.readCh
+			pxy.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 			synctest.Wait()
 			require.Len(t, record.deadlines, 1)
 
@@ -343,7 +348,7 @@ func TestUDPWorkConnDeadline(t *testing.T) {
 			}
 			time.Sleep(11 * time.Second)
 			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
-			<-pxy.readCh
+			pxy.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 			synctest.Wait()
 			require.Len(t, record.deadlines, 9)
 			require.Equal(t, time.Now().Add(time.Minute), record.deadlines[8])
@@ -355,57 +360,73 @@ func TestUDPWorkConnDeadline(t *testing.T) {
 
 func TestUDPWorkConnRotationClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		pxy, _ := newUDPTestProxy(t)
+		pxy, r := newUDPTestProxy(t)
 		var wg sync.WaitGroup
 		start := func() *msg.Conn {
 			client, server := net.Pipe()
 			wg.Go(func() { pxy.runWorkConn(server, msg.NewV2ReadWriter(server)) })
 			return msg.NewConn(client, msg.NewV2ReadWriter(client))
 		}
-		// Block both directions on every generation, including a full readCh.
+		// Block both directions on every generation, including a full read queue.
 		for range 8 {
 			peer := start()
 			synctest.Wait()
-			pxy.sendCh <- &msg.UDPPacket{Content: []byte("blocked")}
-			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
+			require.True(t, pxy.sendQ.TryPush([]byte("blocked"), nil, nil))
+			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{Content: []byte("aborted")}))
 			synctest.Wait()
 		}
 		for range 16 {
 			peer := start()
 			wg.Go(func() {
 				defer peer.Close()
-				_ = peer.WriteMsg(&msg.UDPPacket{})
+				_ = peer.WriteMsg(&msg.UDPPacket{Content: []byte("aborted")})
 			})
 			wg.Go(pxy.Close)
 		}
 		wg.Wait()
+		// A decoded packet blocked on the queue never reached the listener.
+		r.check(t, 0, 0, 0)
 	})
 }
 
 func BenchmarkUDPWorkConnReader(b *testing.B) {
 	b.Cleanup(log.SetLogger(log.ErrorLevel))
-	pxy := &UDPProxy{
-		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
-		readCh:    make(chan *msg.UDPPacket),
-	}
-	client, server := net.Pipe()
-	record := &udpDeadlineConn{Conn: server}
-	done := make(chan struct{})
-	go func() {
-		pxy.runWorkConn(record, msg.NewV2ReadWriter(record))
-		close(done)
-	}()
-	// Pre-encode one frame so the timed loop measures the reader and channel handoff.
-	var frame bytes.Buffer
-	require.NoError(b, msg.NewV2ReadWriter(&frame).WriteMsg(&msg.UDPPacket{Content: make([]byte, 64)}))
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := client.Write(frame.Bytes()); err != nil {
-			b.Fatal(err)
+	for _, codec := range []string{"", wire.UDPPacketCodecBinary} {
+		name := "json"
+		if codec != "" {
+			name = "binary"
 		}
-		<-pxy.readCh
+		b.Run(name, func(b *testing.B) {
+			pxy := &UDPProxy{
+				BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
+				readQ:     udp.NewPacketQueue(1),
+				sendQ:     udp.NewPacketQueue(1),
+			}
+			client, server := net.Pipe()
+			record := &udpDeadlineConn{Conn: server}
+			rw, err := msg.NewUDPPacketReadWriter(record, wire.ProtocolV2, codec)
+			require.NoError(b, err)
+			done := make(chan struct{})
+			go func() {
+				pxy.runWorkConn(record, rw)
+				close(done)
+			}()
+			// Pre-encode one frame to measure the reader and queue handoff.
+			var frame bytes.Buffer
+			writer, err := msg.NewUDPPacketReadWriter(&frame, wire.ProtocolV2, codec)
+			require.NoError(b, err)
+			packet := &msg.UDPPacket{Content: make([]byte, 64), RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}}
+			require.NoError(b, writer.WriteMsg(packet))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := client.Write(frame.Bytes()); err != nil {
+					b.Fatal(err)
+				}
+				pxy.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
+			}
+			client.Close()
+			<-done
+			b.ReportMetric(float64(len(record.deadlines))/float64(b.N), "deadlines/op")
+		})
 	}
-	client.Close()
-	<-done
-	b.ReportMetric(float64(len(record.deadlines))/float64(b.N), "deadlines/op")
 }

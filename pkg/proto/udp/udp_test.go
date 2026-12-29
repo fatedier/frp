@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/netip"
@@ -601,4 +602,96 @@ func BenchmarkForwarderSession(b *testing.B) {
 	for b.Loop() {
 		f.forward(packet)
 	}
+}
+
+func TestForwarderQueueConcurrentClients(t *testing.T) {
+	dst, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer dst.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, dst.SetDeadline(deadline))
+
+	const clients = 8
+	readQ, sendQ := NewPacketQueue(clients), NewPacketQueue(clients)
+	ForwarderQueue(dst.LocalAddr().(*net.UDPAddr), readQ, sendQ, 64, "")
+	defer readQ.Close()
+	var wg sync.WaitGroup
+	remote := func(i byte) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.IP{192, 0, 2, i}, Port: 1000 + int(i)}
+	}
+	for i := range byte(clients) {
+		wg.Go(func() {
+			if !readQ.TryPush([]byte{i}, nil, remote(i)) {
+				t.Error("unexpected drop")
+			}
+		})
+	}
+	wg.Wait()
+	// Hold all replies until the forwarder has consumed the request slots.
+	var sources [clients]*net.UDPAddr
+	for range clients {
+		var buf [1]byte
+		_, src, err := dst.ReadFromUDP(buf[:])
+		require.NoError(t, err)
+		sources[buf[0]] = src
+	}
+	for i, src := range sources {
+		require.NotNil(t, src)
+		_, err := dst.WriteToUDP([]byte{byte(i)}, src)
+		require.NoError(t, err)
+	}
+	for range clients {
+		ok, err := sendQ.Consume(ctx.Done(), func(pkt *msg.UDPPacket) error {
+			i := pkt.Content[0]
+			require.NotNil(t, sources[i])
+			sources[i] = nil
+			require.Equal(t, remote(i), pkt.RemoteAddr)
+			return nil
+		})
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+}
+
+func TestForwarderQueueSlotReuseAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		readQ, _ := singleSlotQueue()
+		sendQ := NewPacketQueue(2)
+		f := newForwarder(nil, 64, "")
+		f.sendQ = sendQ
+		f.dial = func(*net.UDPAddr) (net.Conn, error) { return conn, nil }
+		defer f.close()
+
+		first := netip.MustParseAddrPort("[fe80::1%en0]:1234")
+		require.True(t, readQ.TryPushAddrPort(nil, first))
+		readQ.Consume(nil, func(pkt *msg.UDPPacket) error {
+			_, opened := f.openSession(first, pkt.RemoteAddr)
+			require.True(t, opened)
+			return nil
+		})
+		// Overwrite both the address and its IP array before the first reply.
+		require.True(t, readQ.TryPushAddrPort(nil, netip.MustParseAddrPort("[fe80::2%en1]:5678")))
+		defer readQ.Drain()
+		_, err := peer.Write([]byte("reply"))
+		require.NoError(t, err)
+		sendQ.Consume(nil, func(pkt *msg.UDPPacket) error {
+			require.Equal(t, first, pkt.RemoteAddr.AddrPort())
+			return nil
+		})
+		_, err = peer.Write([]byte("queued"))
+		require.NoError(t, err)
+		synctest.Wait()
+		require.Len(t, sendQ.ch, 1)
+		_, err = peer.Write([]byte("late"))
+		require.NoError(t, err)
+		f.close()
+		require.Empty(t, sendQ.ch)
+		require.Nil(t, f.sessions)
+		_, err = peer.Write([]byte("after shutdown"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
 }

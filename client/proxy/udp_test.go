@@ -29,6 +29,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -66,20 +67,29 @@ func TestUDPProxyInWorkConnGenerationChannels(t *testing.T) {
 }
 
 func TestUDPProxyForwarderClose(t *testing.T) {
-	for _, kind := range []string{"udp", "sudp"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		kind, protocol, codec string
+	}{
+		{"udp", wire.ProtocolV1, ""},
+		{"sudp", wire.ProtocolV1, ""},
+		{"udp", wire.ProtocolV2, wire.UDPPacketCodecBinary},
+		{"sudp", wire.ProtocolV2, wire.UDPPacketCodecBinary},
+	} {
+		t.Run(tc.kind+"/"+tc.protocol, func(t *testing.T) {
 			dst, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			require.NoError(t, err)
 			defer dst.Close()
 			base := v1.ProxyBaseConfig{
-				Type:         kind,
+				Type:         tc.kind,
 				ProxyBackend: v1.ProxyBackend{LocalIP: "127.0.0.1", LocalPort: dst.LocalAddr().(*net.UDPAddr).Port},
 			}
 			var cfg v1.ProxyConfigurer = &v1.UDPProxyConfig{ProxyBaseConfig: base}
-			if kind == "sudp" {
+			if tc.kind == "sudp" {
 				cfg = &v1.SUDPProxyConfig{ProxyBaseConfig: base}
 			}
-			pxy := NewProxy(t.Context(), cfg, &v1.ClientCommonConfig{UDPPacketSize: 1500}, nil, nil, nil, "")
+			clientCfg := &v1.ClientCommonConfig{UDPPacketSize: 1500}
+			clientCfg.Transport.WireProtocol = tc.protocol
+			pxy := NewProxy(t.Context(), cfg, clientCfg, nil, nil, nil, tc.codec)
 			require.NoError(t, pxy.Run())
 			defer pxy.Close()
 			client, server := net.Pipe()
@@ -88,7 +98,8 @@ func TestUDPProxyForwarderClose(t *testing.T) {
 			require.NoError(t, server.SetDeadline(deadline))
 			require.NoError(t, dst.SetDeadline(deadline))
 			pxy.InWorkConn(client, &msg.StartWorkConn{})
-			peer := msg.NewV1ReadWriter(server)
+			peer, err := msg.NewUDPPacketReadWriter(server, tc.protocol, tc.codec)
+			require.NoError(t, err)
 			req := &msg.UDPPacket{
 				Content:    []byte("request"),
 				RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234},
@@ -121,22 +132,34 @@ func TestUDPProxyForwarderClose(t *testing.T) {
 }
 
 func TestUDPProxyHeartbeatRotationClose(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := &v1.UDPProxyConfig{}
-		cfg.Type = "udp"
-		pxy := NewProxy(t.Context(), cfg, &v1.ClientCommonConfig{UDPPacketSize: 1500}, nil, nil, nil, "")
-		defer pxy.Close()
-		for range 3 {
-			client, server := net.Pipe()
-			pxy.InWorkConn(client, &msg.StartWorkConn{})
+	for _, tc := range []struct {
+		cfg             v1.ProxyConfigurer
+		protocol, codec string
+	}{
+		{&v1.UDPProxyConfig{}, wire.ProtocolV1, ""},
+		{&v1.UDPProxyConfig{}, wire.ProtocolV2, wire.UDPPacketCodecBinary},
+		{&v1.SUDPProxyConfig{}, wire.ProtocolV2, wire.UDPPacketCodecBinary},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			clientCfg := &v1.ClientCommonConfig{UDPPacketSize: 1500}
+			clientCfg.Transport.WireProtocol = tc.protocol
+			pxy := NewProxy(t.Context(), tc.cfg, clientCfg, nil, nil, nil, tc.codec)
+			defer pxy.Close()
+			for range 3 {
+				client, server := net.Pipe()
+				defer server.Close()
+				pxy.InWorkConn(client, &msg.StartWorkConn{})
+				synctest.Wait()
+				time.Sleep(30 * time.Second)
+				peer, err := msg.NewUDPPacketReadWriter(server, tc.protocol, tc.codec)
+				require.NoError(t, err)
+				require.NoError(t, peer.ReadMsgInto(&msg.Ping{}))
+				// Leave the next heartbeat blocked during rotation or shutdown.
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+			}
+			pxy.Close()
 			synctest.Wait()
-			time.Sleep(30 * time.Second)
-			require.NoError(t, msg.NewV1ReadWriter(server).ReadMsgInto(&msg.Ping{}))
-			// Leave the next heartbeat blocked during rotation or shutdown.
-			time.Sleep(30 * time.Second)
-			synctest.Wait()
-		}
-		pxy.Close()
-		synctest.Wait()
-	})
+		})
+	}
 }

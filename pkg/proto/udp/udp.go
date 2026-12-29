@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,41 @@ func ForwardUserConn(udpConn *net.UDPConn, readCh <-chan *msg.UDPPacket, sendCh 
 	}
 }
 
+// ForwardUserConnQueue forwards datagrams until the listener closes. Both queues stay open.
+func ForwardUserConnQueue(udpConn *net.UDPConn, readQ, sendQ *PacketQueue, bufSize int) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			ok, _ := readQ.Consume(done, func(pkt *msg.UDPPacket) error {
+				remote := pkt.RemoteAddr
+				addr := remote.AddrPort()
+				if addr.IsValid() && int(addr.Port()) == remote.Port && (remote.Zone == "" || !addr.Addr().Is4()) {
+					_, _ = udpConn.WriteToUDPAddrPort(pkt.Content, addr)
+				} else {
+					_, _ = udpConn.WriteToUDP(pkt.Content, remote)
+				}
+				return nil
+			})
+			if !ok {
+				return
+			}
+		}
+	})
+	defer wg.Wait()
+	defer close(done)
+
+	buf := pool.GetBuf(bufSize)
+	defer pool.PutBuf(buf)
+	for {
+		n, remote, err := udpConn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		sendQ.TryPushAddrPort(buf[:n], remote)
+	}
+}
+
 const (
 	defaultMaxSessions = 16384
 	sessionTimeout     = 30 * time.Second
@@ -138,6 +174,7 @@ func sessionKey(addr *net.UDPAddr) netip.AddrPort {
 type forwarder struct {
 	dstAddr              *net.UDPAddr
 	sendCh               chan<- msg.Message
+	sendQ                *PacketQueue
 	bufSize              int
 	proxyProtocolVersion string
 	dial                 func(*net.UDPAddr) (net.Conn, error)
@@ -150,18 +187,41 @@ type forwarder struct {
 	writers       sync.WaitGroup
 }
 
-func Forwarder(dstAddr *net.UDPAddr, readCh <-chan *msg.UDPPacket, sendCh chan<- msg.Message, bufSize int, proxyProtocolVersion string) {
-	f := &forwarder{
-		dstAddr: dstAddr, sendCh: sendCh, bufSize: bufSize, proxyProtocolVersion: proxyProtocolVersion,
+func newForwarder(dstAddr *net.UDPAddr, bufSize int, proxyProtocolVersion string) *forwarder {
+	return &forwarder{
+		dstAddr: dstAddr, bufSize: bufSize, proxyProtocolVersion: proxyProtocolVersion,
 		sessions: make(map[netip.AddrPort]*udpSession),
 		dial: func(addr *net.UDPAddr) (net.Conn, error) {
 			return net.DialUDP("udp", nil, addr)
 		},
 	}
+}
+
+func Forwarder(dstAddr *net.UDPAddr, readCh <-chan *msg.UDPPacket, sendCh chan<- msg.Message, bufSize int, proxyProtocolVersion string) {
+	f := newForwarder(dstAddr, bufSize, proxyProtocolVersion)
+	f.sendCh = sendCh
 	go func() {
 		defer f.close()
 		for packet := range readCh {
 			f.forward(packet)
+		}
+	}()
+}
+
+// ForwarderQueue starts a forwarder that stops when the producer closes readQ.
+func ForwarderQueue(dstAddr *net.UDPAddr, readQ, sendQ *PacketQueue, bufSize int, proxyProtocolVersion string) {
+	f := newForwarder(dstAddr, bufSize, proxyProtocolVersion)
+	f.sendQ = sendQ
+	go func() {
+		defer f.close()
+		for {
+			ok, _ := readQ.Consume(nil, func(packet *msg.UDPPacket) error {
+				f.forward(packet)
+				return nil
+			})
+			if !ok {
+				return
+			}
 		}
 	}()
 }
@@ -291,7 +351,10 @@ func (f *forwarder) openSession(key netip.AddrPort, remote *net.UDPAddr) (*udpSe
 	}
 	f.sessions[key] = s
 	f.addUnreplied(s)
-	f.writers.Go(func() { f.readReplies(key, remote, s) })
+	// Replies outlive the packet slot, including its IP storage.
+	clonedRemote := *remote
+	clonedRemote.IP = slices.Clone(remote.IP)
+	f.writers.Go(func() { f.readReplies(key, &clonedRemote, s) })
 	f.mu.Unlock()
 	if victim != nil {
 		_ = victim.conn.Close()
@@ -315,6 +378,10 @@ func (f *forwarder) readReplies(key netip.AddrPort, remote *net.UDPAddr, s *udpS
 			f.mu.Unlock()
 		}
 		s.refreshDeadline()
+		if f.sendQ != nil {
+			f.sendQ.TryPush(buf[:n], nil, remote)
+			continue
+		}
 		select {
 		case f.sendCh <- NewUDPPacket(buf[:n], nil, remote):
 		default:
@@ -346,4 +413,7 @@ func (f *forwarder) close() {
 		_ = s.conn.Close()
 	}
 	f.writers.Wait()
+	if f.sendQ != nil {
+		f.sendQ.Drain()
+	}
 }

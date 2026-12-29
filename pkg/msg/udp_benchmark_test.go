@@ -200,3 +200,29 @@ func BenchmarkUDPPacketV2CodecRead(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkUDPPacketV2CodecReadInto(b *testing.B) {
+	for _, tc := range udpBenchmarkCases(1200) {
+		for _, method := range []string{"ReadMsgInto", "ReadUDPMsgInto"} {
+			b.Run(tc.name+"/"+method, func(b *testing.B) {
+				encoded := udpBenchmarkWireBytes(b, tc.packet, wire.UDPPacketCodecBinary)
+				stream := &udpBenchmarkReadWriter{}
+				rw := NewV2BinaryUDPPacketReadWriter(stream)
+				var dst UDPPacket
+				b.ReportAllocs()
+				b.SetBytes(int64(len(encoded)))
+				for b.Loop() {
+					stream.Reset(encoded)
+					if method == "ReadMsgInto" {
+						if err := rw.ReadMsgInto(&dst); err != nil {
+							b.Fatal(err)
+						}
+					} else if m, err := rw.ReadUDPMsgInto(&dst); err != nil || m != &dst {
+						b.Fatalf("unexpected message %T, error %v", m, err)
+					}
+				}
+				udpBenchmarkValidatePacket(b, &dst, tc.packet)
+			})
+		}
+	}
+}

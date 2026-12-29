@@ -51,6 +51,38 @@ func (c *Conn) ReadMsgInto(m Message) error {
 	return c.rw.ReadMsgInto(m)
 }
 
+func (c *Conn) ReadUDPMsg(dst *UDPPacket) (Message, error) {
+	return ReadUDPMsg(c.rw, dst)
+}
+
+func (c *Conn) ReadUDPPacketOnlyInto(dst *UDPPacket) error {
+	return ReadUDPPacketOnlyInto(c.rw, dst)
+}
+
+// ReadUDPMsg accepts packets and control messages. Only binary packets reuse dst.
+func ReadUDPMsg(rw ReadWriter, dst *UDPPacket) (Message, error) {
+	if c, ok := rw.(*Conn); ok {
+		rw = c.rw
+	}
+	if binaryRW, ok := rw.(*V2BinaryUDPPacketReadWriter); ok {
+		return binaryRW.ReadUDPMsgInto(dst)
+	}
+	*dst = UDPPacket{}
+	return rw.ReadMsg()
+}
+
+// ReadUDPPacketOnlyInto clears omitted JSON fields before decoding a packet.
+func ReadUDPPacketOnlyInto(rw ReadWriter, dst *UDPPacket) error {
+	if c, ok := rw.(*Conn); ok {
+		rw = c.rw
+	}
+	if binaryRW, ok := rw.(*V2BinaryUDPPacketReadWriter); ok {
+		return binaryRW.ReadMsgInto(dst)
+	}
+	*dst = UDPPacket{}
+	return rw.ReadMsgInto(dst)
+}
+
 func (c *Conn) WriteMsg(m Message) error {
 	return c.rw.WriteMsg(m)
 }
