@@ -209,6 +209,35 @@ func TestServerMetricsGetAllProxies(t *testing.T) {
 	require.Nil(t, m.GetProxyTraffic("missing"))
 }
 
+func TestServerMetricsProxyTypeChange(t *testing.T) {
+	require := require.New(t)
+
+	m := newServerMetrics()
+	m.NewProxy("proxy", "tcp", "user", "client")
+	m.OpenConnection("proxy", "tcp")
+	m.CloseProxy("proxy", "tcp")
+	m.NewProxy("proxy", "http", "user", "client")
+
+	// The tcp connection outlives the tcp proxy.
+	m.AddTrafficIn("proxy", "tcp", 10)
+	m.AddTrafficOut("proxy", "tcp", 20)
+	m.CloseConnection("proxy", "tcp")
+
+	stats := m.GetProxyByName("proxy")
+	require.Equal("http", stats.Type)
+	require.Zero(stats.CurConns)
+	require.Zero(stats.TodayTrafficIn)
+	require.Zero(stats.TodayTrafficOut)
+
+	server := m.GetServer()
+	require.Zero(server.CurConns)
+	require.EqualValues(10, server.TotalTrafficIn)
+	require.EqualValues(20, server.TotalTrafficOut)
+
+	m.OpenConnection("proxy", "http")
+	require.EqualValues(1, m.GetProxyByName("proxy").CurConns)
+}
+
 func TestServerMetricsConcurrentAccess(t *testing.T) {
 	m := newServerMetrics()
 	m.NewProxy("proxy", "tcp", "user", "client")
