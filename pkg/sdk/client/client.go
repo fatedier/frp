@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,15 +17,27 @@ import (
 )
 
 type Client struct {
-	address  string
-	authUser string
-	authPwd  string
+	scheme     string
+	address    string
+	authUser   string
+	authPwd    string
+	httpClient *http.Client
 }
 
 func New(host string, port int) *Client {
 	return &Client{
-		address: net.JoinHostPort(host, strconv.Itoa(port)),
+		scheme:     "http",
+		address:    net.JoinHostPort(host, strconv.Itoa(port)),
+		httpClient: http.DefaultClient,
 	}
+}
+
+// SetTLSConfig makes the client use HTTPS with the given config.
+func (c *Client) SetTLSConfig(cfg *tls.Config) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = cfg
+	c.scheme = "https"
+	c.httpClient = &http.Client{Transport: tr}
 }
 
 func (c *Client) SetAuth(user, pwd string) {
@@ -33,7 +46,7 @@ func (c *Client) SetAuth(user, pwd string) {
 }
 
 func (c *Client) GetProxyStatus(ctx context.Context, name string) (*model.ProxyStatusResp, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/status", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.scheme+"://"+c.address+"/api/status", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +69,7 @@ func (c *Client) GetProxyStatus(ctx context.Context, name string) (*model.ProxyS
 }
 
 func (c *Client) GetAllProxyStatus(ctx context.Context) (model.StatusResp, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/status", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.scheme+"://"+c.address+"/api/status", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +93,7 @@ func (c *Client) Reload(ctx context.Context, strictMode bool) error {
 	if len(v) > 0 {
 		queryStr = "?" + v.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/reload"+queryStr, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.scheme+"://"+c.address+"/api/reload"+queryStr, nil)
 	if err != nil {
 		return err
 	}
@@ -89,7 +102,7 @@ func (c *Client) Reload(ctx context.Context, strictMode bool) error {
 }
 
 func (c *Client) Stop(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+c.address+"/api/stop", nil)
+	req, err := http.NewRequestWithContext(ctx, "POST", c.scheme+"://"+c.address+"/api/stop", nil)
 	if err != nil {
 		return err
 	}
@@ -98,7 +111,7 @@ func (c *Client) Stop(ctx context.Context) error {
 }
 
 func (c *Client) GetConfig(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/config", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.scheme+"://"+c.address+"/api/config", nil)
 	if err != nil {
 		return "", err
 	}
@@ -106,7 +119,7 @@ func (c *Client) GetConfig(ctx context.Context) (string, error) {
 }
 
 func (c *Client) UpdateConfig(ctx context.Context, content string) error {
-	req, err := http.NewRequestWithContext(ctx, "PUT", "http://"+c.address+"/api/config", strings.NewReader(content))
+	req, err := http.NewRequestWithContext(ctx, "PUT", c.scheme+"://"+c.address+"/api/config", strings.NewReader(content))
 	if err != nil {
 		return err
 	}
@@ -123,7 +136,7 @@ func (c *Client) setAuthHeader(req *http.Request) {
 func (c *Client) do(req *http.Request) (string, error) {
 	c.setAuthHeader(req)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
