@@ -115,6 +115,22 @@ func TestHTTPPluginResponse(t *testing.T) {
 	}
 }
 
+func TestHTTPPluginNullContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"reject":false,"unchange":false,"content":null}`)
+	}))
+	defer srv.Close()
+
+	for _, tt := range mutablePluginOps {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewManager()
+			m.Register(NewHTTPPluginOptions(v1.HTTPPluginOptions{Addr: srv.URL, Ops: []string{tt.op}}))
+			_, err := callMutableWithUser(t.Context(), m, tt.op, "initial")
+			require.ErrorContains(t, err, "request to plugin error")
+		})
+	}
+}
+
 func TestHTTPPluginReusesConnectionAfterError(t *testing.T) {
 	peers := make(chan string, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
