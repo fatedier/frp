@@ -17,8 +17,10 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -125,6 +127,94 @@ func TestFrameRoundTrip(t *testing.T) {
 	var out ClientHello
 	require.NoError(t, conn.ReadJSONFrame(FrameTypeClientHello, &out))
 	require.Equal(t, in, out)
+}
+
+func TestReadFrameConcurrentWriteFrame(t *testing.T) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+
+	const rounds = 32
+	frame := func(sender, round int) *Frame {
+		return &Frame{Type: uint16(round + 1), Payload: []byte{byte(sender), byte(round)}}
+	}
+	conns := []*Conn{NewConn(left), NewConn(right)}
+	for i, conn := range conns {
+		wg.Go(func() {
+			for round := range rounds {
+				if err := conn.WriteFrame(frame(i, round)); err != nil {
+					t.Errorf("write frame: %v", err)
+					left.Close()
+					return
+				}
+			}
+		})
+	}
+	for round := range rounds {
+		for i, conn := range conns {
+			got, err := conn.ReadFrame()
+			require.NoError(t, err)
+			require.Equal(t, frame(1-i, round), got)
+		}
+	}
+}
+
+func TestReadFrameConcurrentConns(t *testing.T) {
+	for i := range 8 {
+		t.Run(fmt.Sprintf("conn-%d", i), func(t *testing.T) {
+			t.Parallel()
+			const rounds = 32
+			data := []byte{0, byte(i + 1), 0, 0, 0, 0, 0, 1, byte(i)}
+			conn := NewConn(bytes.NewBuffer(bytes.Repeat(data, rounds)))
+			want := &Frame{Type: uint16(i + 1), Payload: []byte{byte(i)}}
+			for range rounds {
+				got, err := conn.ReadFrame()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		})
+	}
+}
+
+func TestReadFrameTruncatedInput(t *testing.T) {
+	var buf bytes.Buffer
+	conn := NewConn(&buf)
+	data := []byte{0, 16, 0, 0, 0, 0, 0, 2, 1, 2}
+	for _, tc := range []struct {
+		size int
+		err  error
+	}{
+		{0, io.EOF},
+		{FrameHeaderSize - 1, io.ErrUnexpectedEOF},
+		{FrameHeaderSize, io.EOF},
+		{FrameHeaderSize + 1, io.ErrUnexpectedEOF},
+	} {
+		buf.Write(data[:tc.size])
+		frame, err := conn.ReadFrame()
+		require.ErrorIs(t, err, tc.err)
+		require.Nil(t, frame)
+	}
+	buf.Write(data)
+	frame, err := conn.ReadFrame()
+	require.NoError(t, err)
+	require.Equal(t, &Frame{Type: FrameTypeMessage, Payload: []byte{1, 2}}, frame)
+}
+
+func TestReadFrameIndependentPayloads(t *testing.T) {
+	var buf bytes.Buffer
+	conn := NewConn(&buf)
+	for _, payload := range []string{"one", "two"} {
+		require.NoError(t, conn.WriteFrame(&Frame{Type: FrameTypeMessage, Payload: []byte(payload)}))
+	}
+	first, err := conn.ReadFrame()
+	require.NoError(t, err)
+	second, err := conn.ReadFrame()
+	require.NoError(t, err)
+	require.Equal(t, []byte("two"), second.Payload)
+	clear(second.Payload)
+	require.Equal(t, []byte("one"), first.Payload)
 }
 
 func TestReadFrameRejectsUnsupportedFlags(t *testing.T) {
