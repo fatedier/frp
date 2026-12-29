@@ -54,6 +54,7 @@ type Frame struct {
 type Conn struct {
 	rw                  io.ReadWriter
 	maxFramePayloadSize uint32
+	readHeader          [FrameHeaderSize]byte
 }
 
 func NewConn(rw io.ReadWriter) *Conn {
@@ -63,8 +64,11 @@ func NewConn(rw io.ReadWriter) *Conn {
 	}
 }
 
+// ReadFrame reads a header and payload sequentially from the stream.
+// Calls on the same Conn must be serialized, but may run concurrently
+// with WriteFrame if the underlying stream supports concurrent reads and writes.
 func (c *Conn) ReadFrame() (*Frame, error) {
-	header := make([]byte, 8)
+	header := c.readHeader[:]
 	if _, err := io.ReadFull(c.rw, header); err != nil {
 		return nil, err
 	}
