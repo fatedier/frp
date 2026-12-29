@@ -8,9 +8,12 @@
       <template v-if="fromClient">
         <router-link to="/clients" class="breadcrumb-item">Clients</router-link>
         <span class="breadcrumb-separator">/</span>
-        <router-link :to="`/clients/${fromClient}`" class="breadcrumb-item">{{
-          fromClient
-        }}</router-link>
+        <router-link
+          :to="{ name: 'ClientDetail', params: { key: fromClient } }"
+          class="breadcrumb-item"
+        >
+          {{ fromClient }}
+        </router-link>
         <span class="breadcrumb-separator">/</span>
       </template>
       <template v-else>
@@ -283,7 +286,7 @@ const clientLink = computed(() => {
   const key = proxy.value.user
     ? `${proxy.value.user}.${proxy.value.clientID}`
     : proxy.value.clientID
-  return `/clients/${key}`
+  return { name: 'ClientDetail', params: { key } }
 })
 
 const proxyIconConfig = computed(() => {
