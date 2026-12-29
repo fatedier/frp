@@ -139,14 +139,7 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 				continue
 			}
 
-			// Plain UDP payload follows the negotiated wire protocol for message framing.
-			payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.wireProtocol, pxy.udpPacketCodec)
-			if err != nil {
-				xl.Errorf("create UDP packet read writer: %v", err)
-				_ = workConn.Close()
-				continue
-			}
-			pxy.runWorkConn(workConn, payloadRW)
+			pxy.runWorkConn(workConn)
 		}
 	}()
 
@@ -157,7 +150,16 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 	return remoteAddr, nil
 }
 
-func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
+func (pxy *UDPProxy) runWorkConn(workConn net.Conn) {
+	xl := pxy.xl
+	writer := udp.NewCoalesceWriter(workConn)
+	payloadRW, err := msg.NewUDPPacketReadWriter(writer, pxy.wireProtocol, pxy.udpPacketCodec)
+	if err != nil {
+		xl.Errorf("create UDP packet read writer: %v", err)
+		_ = workConn.Close()
+		return
+	}
+
 	pxy.mu.Lock()
 	if pxy.isClosed {
 		pxy.mu.Unlock()
@@ -172,7 +174,6 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 		old.stop()
 	}
 
-	xl := pxy.xl
 	name := pxy.GetName()
 	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
 	payloadConn := msg.NewConn(workConn, payloadRW)
@@ -307,16 +308,16 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 
 	workConnSenderFn := func() {
 		defer current.stop()
+		writer.OnFlush = func(n int64) { addPending(&pendingIn, n, flushIn) }
+		writePacket := func(pkt *msg.UDPPacket) error {
+			if xl.IsTraceEnabled() {
+				xl.Tracef("send message to udp workConn, len: %d", len(pkt.Content))
+			}
+			return payloadConn.WriteMsg(pkt)
+		}
 		for {
-			ok, err := pxy.sendQ.Consume(current.done, func(pkt *msg.UDPPacket) error {
-				if err := payloadConn.WriteMsg(pkt); err != nil {
-					return err
-				}
-				if xl.IsTraceEnabled() {
-					xl.Tracef("send message to udp workConn, len: %d", len(pkt.Content))
-				}
-				addPending(&pendingIn, int64(len(pkt.Content)), flushIn)
-				return nil
+			ok, err := pxy.sendQ.ConsumeBatch(current.done, udp.DefaultMaxBatchPackets, func(pkts []*msg.UDPPacket) error {
+				return writer.WriteBatch(pkts, writePacket)
 			})
 			if err != nil && !isCloseError(err) {
 				xl.Warnf("write to workConn for udp error: %v", err)

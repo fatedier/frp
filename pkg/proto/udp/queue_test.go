@@ -16,6 +16,7 @@ package udp
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -187,6 +188,118 @@ func TestPacketQueueConsumeOrTickAndClose(t *testing.T) {
 	})
 }
 
+func TestPacketQueueConsumeBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := NewPacketQueue(8)
+		consume := func(limit int, want ...byte) {
+			t.Helper()
+			ok, err := q.ConsumeBatch(nil, limit, func(pkts []*msg.UDPPacket) error {
+				require.Len(t, pkts, len(want))
+				for i, pkt := range pkts {
+					require.Equal(t, []byte{want[i]}, pkt.Content)
+				}
+				return nil
+			})
+			require.True(t, ok)
+			require.NoError(t, err)
+		}
+		start := time.Now()
+		require.True(t, q.TryPush([]byte{0}, nil, nil))
+		consume(DefaultMaxBatchPackets, 0)
+		require.Equal(t, start, time.Now())
+
+		for i := 1; i <= 7; i++ {
+			require.True(t, q.TryPush([]byte{byte(i)}, nil, nil))
+		}
+		consume(0, 1)
+		consume(-1, 2)
+		consume(2, 3, 4)
+		q.Close()
+		consume(DefaultMaxBatchPackets, 5, 6, 7)
+		ok, err := q.ConsumeBatch(nil, DefaultMaxBatchPackets, nil)
+		require.False(t, ok)
+		require.NoError(t, err)
+	})
+}
+
+func TestPacketQueueConsumeBatchOrTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := NewPacketQueue(1)
+		done := make(chan struct{})
+		tick := make(chan time.Time, 1)
+		tick <- time.Now()
+		ok, err := q.ConsumeBatchOrTick(done, tick, 2, nil, func() error { return io.EOF })
+		require.True(t, ok)
+		require.ErrorIs(t, err, io.EOF)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			ok, err = q.ConsumeBatchOrTick(done, tick, 2, func(pkts []*msg.UDPPacket) error {
+				return io.ErrUnexpectedEOF
+			}, nil)
+		})
+		synctest.Wait()
+		require.True(t, q.TryPush(nil, nil, nil))
+		wg.Wait()
+		require.True(t, ok)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		close(done)
+		ok, err = q.ConsumeBatchOrTick(done, tick, 2, nil, nil)
+		require.False(t, ok)
+		require.NoError(t, err)
+	})
+}
+
+func TestPacketQueueBatchCleanup(t *testing.T) {
+	for _, mode := range []string{"success", "error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			q := NewPacketQueue(3)
+			var slots []*packetSlot
+			q.pool.New = func() any {
+				slot := new(packetSlot)
+				slots = append(slots, slot)
+				return slot
+			}
+			addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+			for range cap(q.ch) {
+				require.True(t, q.TryPush([]byte("packet"), addr, addr))
+			}
+			// Inspect the borrowed storage before any other consumer can reuse it.
+			var batch []*msg.UDPPacket
+			consume := func() {
+				ok, err := q.ConsumeBatch(nil, DefaultMaxBatchPackets, func(pkts []*msg.UDPPacket) error {
+					batch = pkts
+					switch mode {
+					case "panic":
+						panic("consume")
+					case "error":
+						return io.EOF
+					}
+					return nil
+				})
+				require.True(t, ok)
+				if mode == "error" {
+					require.ErrorIs(t, err, io.EOF)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			if mode == "panic" {
+				require.PanicsWithValue(t, "consume", consume)
+			} else {
+				consume()
+			}
+			require.Len(t, batch, cap(q.ch))
+			for i, slot := range slots {
+				require.Nil(t, batch[i])
+				require.Zero(t, slot.pkt)
+				require.Zero(t, slot.localAddr)
+				require.Zero(t, slot.remoteAddr)
+			}
+		})
+	}
+}
+
 func TestPacketQueueConcurrentDrain(t *testing.T) {
 	q := NewPacketQueue(8)
 	done := make(chan struct{})
@@ -199,19 +312,35 @@ func TestPacketQueueConcurrentDrain(t *testing.T) {
 			}
 		})
 	}
+	check := func(pkt *msg.UDPPacket) error {
+		if int(pkt.Content[0]) != pkt.RemoteAddr.Port || pkt.Content[0] != pkt.RemoteAddr.IP[3] {
+			t.Error("mixed datagrams")
+		}
+		return nil
+	}
 	readers.Go(func() {
 		for {
-			ok, _ := q.Consume(done, func(pkt *msg.UDPPacket) error {
-				if int(pkt.Content[0]) != pkt.RemoteAddr.Port || pkt.Content[0] != pkt.RemoteAddr.IP[3] {
-					t.Error("mixed datagrams")
-				}
-				return nil
-			})
+			ok, _ := q.Consume(done, check)
 			if !ok {
 				return
 			}
 		}
 	})
+	for range 2 {
+		readers.Go(func() {
+			for {
+				ok, _ := q.ConsumeBatch(done, DefaultMaxBatchPackets, func(pkts []*msg.UDPPacket) error {
+					for _, pkt := range pkts {
+						_ = check(pkt)
+					}
+					return nil
+				})
+				if !ok {
+					return
+				}
+			}
+		})
+	}
 	for range 100 {
 		q.Drain()
 	}
@@ -220,6 +349,37 @@ func TestPacketQueueConcurrentDrain(t *testing.T) {
 	readers.Wait()
 	q.Drain()
 	require.Empty(t, q.ch)
+}
+
+func BenchmarkPacketQueueConsumeBatch(b *testing.B) {
+	for _, mode := range []string{"Batch", "BatchOrTick"} {
+		for _, size := range []int{1, DefaultMaxBatchPackets} {
+			b.Run(fmt.Sprintf("%s/%d", mode, size), func(b *testing.B) {
+				q := NewPacketQueue(size)
+				done := make(chan struct{})
+				tick := make(chan time.Time)
+				payload := make([]byte, 1200)
+				onBatch := func(pkts []*msg.UDPPacket) error {
+					if len(pkts) != size {
+						b.Fatal("incomplete batch")
+					}
+					return nil
+				}
+				b.ReportAllocs()
+				b.SetBytes(int64(size * len(payload)))
+				for b.Loop() {
+					for range size {
+						q.TryPush(payload, nil, nil)
+					}
+					if mode == "Batch" {
+						q.ConsumeBatch(done, DefaultMaxBatchPackets, onBatch)
+					} else {
+						q.ConsumeBatchOrTick(done, tick, DefaultMaxBatchPackets, onBatch, nil)
+					}
+				}
+			})
+		}
+	}
 }
 
 func BenchmarkPacketQueue(b *testing.B) {

@@ -136,7 +136,8 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 	}
 	xl := xlog.FromContextSafe(sv.ctx)
 	xl.Debugf("starting sudp proxy worker")
-	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, sv.clientCfg.Transport.WireProtocol, udpPacketCodecFromHelper(sv.helper))
+	writer := udp.NewCoalesceWriter(workConn)
+	payloadRW, err := msg.NewUDPPacketReadWriter(writer, sv.clientCfg.Transport.WireProtocol, udpPacketCodecFromHelper(sv.helper))
 	if err != nil {
 		xl.Errorf("create SUDP packet read writer: %v", err)
 		_ = workConn.Close()
@@ -206,25 +207,27 @@ func (sv *SUDPVisitor) worker(workConn net.Conn, firstPacket *msg.UDPPacket) {
 	workConnSenderFn := func() {
 		defer stop()
 		writePacket := func(pkt *msg.UDPPacket) error {
-			if err := payloadConn.WriteMsg(pkt); err != nil {
-				if !sv.isCloseError(err, done) {
-					xl.Warnf("write to workconn for user udp conn error: %v", err)
-				}
-				return err
-			}
 			if xl.IsTraceEnabled() {
 				xl.Tracef("send udp packet to workConn, len: %d", len(pkt.Content))
 			}
-			return nil
+			return payloadConn.WriteMsg(pkt)
 		}
-		if firstPacket != nil && writePacket(firstPacket) != nil {
-			return
+		onBatch := func(pkts []*msg.UDPPacket) error {
+			return writer.WriteBatch(pkts, writePacket)
 		}
-		for {
-			ok, err := sv.sendQ.Consume(done, writePacket)
-			if !ok || err != nil {
+		var err error
+		if firstPacket != nil {
+			err = writePacket(firstPacket)
+		}
+		for err == nil {
+			var ok bool
+			ok, err = sv.sendQ.ConsumeBatch(done, udp.DefaultMaxBatchPackets, onBatch)
+			if !ok {
 				return
 			}
+		}
+		if !sv.isCloseError(err, done) {
+			xl.Warnf("write to workconn for user udp conn error: %v", err)
 		}
 	}
 

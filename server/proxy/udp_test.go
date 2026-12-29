@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -75,11 +76,12 @@ func newUDPTestProxy(t *testing.T) (*UDPProxy, *udpTrafficRecorder) {
 	r := recordUDPTraffic(t)
 	pxy := &UDPProxy{
 		BaseProxy: &BaseProxy{
-			name:       "udp-test",
-			configurer: &v1.UDPProxyConfig{ProxyBaseConfig: v1.ProxyBaseConfig{Type: "udp"}},
-			rc:         &controller.ResourceController{UDPPortManager: &ports.Manager{}},
-			ctx:        t.Context(),
-			xl:         xlog.New(),
+			wireProtocol: wire.ProtocolV2,
+			name:         "udp-test",
+			configurer:   &v1.UDPProxyConfig{ProxyBaseConfig: v1.ProxyBaseConfig{Type: "udp"}},
+			rc:           &controller.ResourceController{UDPPortManager: &ports.Manager{}},
+			ctx:          t.Context(),
+			xl:           xlog.New(),
 		},
 		udpConn: &net.UDPConn{},
 		sendQ:   udp.NewPacketQueue(1),
@@ -95,7 +97,7 @@ func newUDPTestProxy(t *testing.T) (*UDPProxy, *udpTrafficRecorder) {
 func startUDPWorkConn(t *testing.T, pxy *UDPProxy) *msg.Conn {
 	client, server := net.Pipe()
 	t.Cleanup(func() { client.Close() })
-	go pxy.runWorkConn(server, msg.NewV2ReadWriter(server))
+	go pxy.runWorkConn(server)
 	return msg.NewConn(client, msg.NewV2ReadWriter(client))
 }
 
@@ -170,6 +172,112 @@ func TestUDPMetricsReconnect(t *testing.T) {
 	})
 }
 
+func TestUDPWorkConnBatch(t *testing.T) {
+	for _, tc := range []struct{ protocol, codec string }{
+		{wire.ProtocolV1, ""},
+		{wire.ProtocolV2, ""},
+		{wire.ProtocolV2, wire.UDPPacketCodecBinary},
+	} {
+		t.Run(tc.protocol+"/"+tc.codec, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pxy, r := newUDPTestProxy(t)
+				pxy.wireProtocol, pxy.udpPacketCodec = tc.protocol, tc.codec
+				pxy.sendQ = udp.NewPacketQueue(2)
+				addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+				// Each v1 JSON frame fits its 10 KiB limit even though the combined write exceeds it.
+				first, second := bytes.Repeat([]byte{1}, 4096), bytes.Repeat([]byte{2}, 4097)
+				require.True(t, pxy.sendQ.TryPush(first, nil, addr))
+				require.True(t, pxy.sendQ.TryPush(second, nil, addr))
+				peer, server := net.Pipe()
+				defer peer.Close()
+				go pxy.runWorkConn(server)
+
+				// One net.Pipe Read sees at most one underlying Write.
+				buf := make([]byte, udp.CoalesceMaxBytes)
+				n, err := peer.Read(buf)
+				require.NoError(t, err)
+				frames := bytes.NewBuffer(buf[:n])
+				rw, err := msg.NewUDPPacketReadWriter(frames, tc.protocol, tc.codec)
+				require.NoError(t, err)
+				for _, want := range [][]byte{first, second} {
+					var pkt msg.UDPPacket
+					require.NoError(t, rw.ReadMsgInto(&pkt))
+					require.Equal(t, want, pkt.Content)
+					require.Equal(t, addr.String(), pkt.RemoteAddr.String())
+				}
+				require.Zero(t, frames.Len())
+				pxy.Close()
+				r.check(t, int64(len(first)+len(second)), 0, 1)
+			})
+		})
+	}
+}
+
+func TestUDPMetricsBatchFailure(t *testing.T) {
+	const large = udp.CoalesceMaxBytes
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+		read  int
+		want  int64
+	}{
+		{"failed flush", []int{128, 256}, 0, 0},
+		{"failed second flush", []int{8000, 8000, 512, 64}, 2, 16000},
+		{"failed bypass", []int{128, large}, 1, 128},
+		{"failed after bypass", []int{128, large, 64}, 2, 128 + large},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pxy, r := newUDPTestProxy(t)
+				pxy.udpPacketCodec = wire.UDPPacketCodecBinary
+				pxy.sendQ = udp.NewPacketQueue(len(tc.sizes))
+				addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+				for _, size := range tc.sizes {
+					require.True(t, pxy.sendQ.TryPush(make([]byte, size), nil, addr))
+				}
+				peer, server := net.Pipe()
+				defer peer.Close()
+				go pxy.runWorkConn(server)
+				rw := msg.NewV2BinaryUDPPacketReadWriter(peer)
+				for _, size := range tc.sizes[:tc.read] {
+					var pkt msg.UDPPacket
+					require.NoError(t, rw.ReadMsgInto(&pkt))
+					require.Len(t, pkt.Content, size)
+				}
+				// Prior writes must be visible even while the final write is blocked.
+				synctest.Wait()
+				time.Sleep(udpMetricsFlushInterval)
+				var calls int64
+				if tc.want > 0 {
+					calls = 1
+				}
+				r.check(t, tc.want, 0, calls)
+				require.NoError(t, peer.Close())
+				r.check(t, tc.want, 0, calls)
+			})
+		})
+	}
+}
+
+func TestUDPMetricsBatchEncodingError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pxy, r := newUDPTestProxy(t)
+		pxy.udpPacketCodec = wire.UDPPacketCodecBinary
+		pxy.sendQ = udp.NewPacketQueue(2)
+		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+		require.True(t, pxy.sendQ.TryPush([]byte("unflushed"), nil, addr))
+		// A missing remote address is invalid for the binary codec.
+		require.True(t, pxy.sendQ.TryPush([]byte("invalid"), nil, nil))
+		peer, server := net.Pipe()
+		defer peer.Close()
+		go pxy.runWorkConn(server)
+		n, err := peer.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+		require.Zero(t, n)
+		r.check(t, 0, 0, 0)
+	})
+}
+
 func TestUDPWorkConnQUICBlockedWriteOnPeerFIN(t *testing.T) {
 	const window = 1024
 	serverTLS, err := transport.NewServerTLSConfig("", "", "")
@@ -204,15 +312,14 @@ func TestUDPWorkConnQUICBlockedWriteOnPeerFIN(t *testing.T) {
 
 	r := recordUDPTraffic(t)
 	pxy := &UDPProxy{
-		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
+		BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New(), wireProtocol: wire.ProtocolV2},
 		sendQ:     udp.NewPacketQueue(2),
 		readQ:     udp.NewPacketQueue(1),
 	}
 	require.True(t, pxy.sendQ.TryPush(make([]byte, 128), nil, nil))
-	require.True(t, pxy.sendQ.TryPush(make([]byte, 8*window), nil, nil))
 	done := make(chan struct{})
 	go func() {
-		pxy.runWorkConn(conn, msg.NewV2ReadWriter(conn))
+		pxy.runWorkConn(conn)
 		close(done)
 	}()
 	t.Cleanup(func() {
@@ -221,6 +328,10 @@ func TestUDPWorkConnQUICBlockedWriteOnPeerFIN(t *testing.T) {
 		<-done
 	})
 
+	// Keep the first packet in its own successful write before blocking the next one.
+	_, err = peer.Peek(make([]byte, 128))
+	require.NoError(t, err)
+	require.True(t, pxy.sendQ.TryPush(make([]byte, 8*window), nil, nil))
 	// Wait for a full receive window without consuming data or granting more credit.
 	_, err = peer.Peek(make([]byte, window))
 	require.NoError(t, err)
@@ -326,7 +437,7 @@ func TestUDPWorkConnDeadline(t *testing.T) {
 			done := make(chan struct{})
 			start := time.Now()
 			go func() {
-				pxy.runWorkConn(server, msg.NewV2ReadWriter(server))
+				pxy.runWorkConn(server)
 				close(done)
 			}()
 			synctest.Wait()
@@ -364,7 +475,7 @@ func TestUDPWorkConnRotationClose(t *testing.T) {
 		var wg sync.WaitGroup
 		start := func() *msg.Conn {
 			client, server := net.Pipe()
-			wg.Go(func() { pxy.runWorkConn(server, msg.NewV2ReadWriter(server)) })
+			wg.Go(func() { pxy.runWorkConn(server) })
 			return msg.NewConn(client, msg.NewV2ReadWriter(client))
 		}
 		// Block both directions on every generation, including a full read queue.
@@ -398,17 +509,18 @@ func BenchmarkUDPWorkConnReader(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			pxy := &UDPProxy{
-				BaseProxy: &BaseProxy{configurer: &v1.UDPProxyConfig{}, xl: xlog.New()},
-				readQ:     udp.NewPacketQueue(1),
-				sendQ:     udp.NewPacketQueue(1),
+				BaseProxy: &BaseProxy{
+					configurer: &v1.UDPProxyConfig{}, xl: xlog.New(),
+					wireProtocol: wire.ProtocolV2, udpPacketCodec: codec,
+				},
+				readQ: udp.NewPacketQueue(1),
+				sendQ: udp.NewPacketQueue(1),
 			}
 			client, server := net.Pipe()
 			record := &udpDeadlineConn{Conn: server}
-			rw, err := msg.NewUDPPacketReadWriter(record, wire.ProtocolV2, codec)
-			require.NoError(b, err)
 			done := make(chan struct{})
 			go func() {
-				pxy.runWorkConn(record, rw)
+				pxy.runWorkConn(record)
 				close(done)
 			}()
 			// Pre-encode one frame to measure the reader and queue handoff.

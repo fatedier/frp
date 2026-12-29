@@ -17,13 +17,17 @@ package udp
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/fatedier/frp/pkg/msg"
 )
 
-const maxPooledPacketBufSize = 4096
+const (
+	maxPooledPacketBufSize = 4096
+	DefaultMaxBatchPackets = 32
+)
 
 type packetSlot struct {
 	pkt                   msg.UDPPacket
@@ -161,6 +165,74 @@ func (q *PacketQueue) ConsumeOrTick(
 		}
 		defer q.putSlot(slot)
 		return true, onPacket(&slot.pkt)
+	case <-tick:
+		return true, onTick()
+	case <-done:
+		return false, nil
+	}
+}
+
+// Keep slot ownership separate from the packet slice lent to the callback.
+// Concurrent consumers (e.g. during work connection rotation) borrow distinct batches.
+type packetBatch struct {
+	slots   []*packetSlot
+	packets []*msg.UDPPacket
+}
+
+var batchPool = sync.Pool{New: func() any {
+	return &packetBatch{
+		slots:   make([]*packetSlot, 0, DefaultMaxBatchPackets),
+		packets: make([]*msg.UDPPacket, 0, DefaultMaxBatchPackets),
+	}
+}}
+
+func (b *packetBatch) add(slot *packetSlot) {
+	b.slots = append(b.slots, slot)
+	b.packets = append(b.packets, &slot.pkt)
+}
+
+func (q *PacketQueue) putBatch(b *packetBatch) {
+	for _, slot := range b.slots {
+		q.putSlot(slot)
+	}
+	clear(b.slots)
+	clear(b.packets)
+	b.slots = b.slots[:0]
+	b.packets = b.packets[:0]
+	batchPool.Put(b)
+}
+
+// ConsumeBatch waits for one packet, then drains up to maxPackets without waiting.
+// A nonpositive limit delivers one packet. The batch is valid only during fn.
+func (q *PacketQueue) ConsumeBatch(done <-chan struct{}, maxPackets int, fn func([]*msg.UDPPacket) error) (bool, error) {
+	return q.ConsumeBatchOrTick(done, nil, maxPackets, fn, nil)
+}
+
+// ConsumeBatchOrTick also allows a tick to wake the consumer before the first packet.
+func (q *PacketQueue) ConsumeBatchOrTick(
+	done <-chan struct{}, tick <-chan time.Time, maxPackets int, onBatch func([]*msg.UDPPacket) error, onTick func() error,
+) (bool, error) {
+	select {
+	case first, open := <-q.ch:
+		if !open {
+			return false, nil
+		}
+		b := batchPool.Get().(*packetBatch)
+		defer q.putBatch(b)
+		b.add(first)
+	drain:
+		for len(b.slots) < maxPackets {
+			select {
+			case next, open := <-q.ch:
+				if !open {
+					break drain
+				}
+				b.add(next)
+			default:
+				break drain
+			}
+		}
+		return true, onBatch(slices.Clip(b.packets))
 	case <-tick:
 		return true, onTick()
 	case <-done:

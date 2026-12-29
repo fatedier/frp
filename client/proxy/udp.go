@@ -98,10 +98,17 @@ func (pxy *UDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 // UDP replaces one work connection at a time. SUDP can have several connections
 // sharing the proxy's close signal. Each connection owns its own packet queues.
 func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, closeCh <-chan struct{}, proxyProtocolVersion string) {
+	readQ, sendQ := pxy.startUDPPacketIO(conn, closeCh)
+	if readQ != nil {
+		udp.ForwarderQueue(localAddr, readQ, sendQ, int(pxy.clientCfg.UDPPacketSize), proxyProtocolVersion)
+	}
+}
+
+func (pxy *BaseProxy) startUDPPacketIO(conn net.Conn, closeCh <-chan struct{}) (readQ, sendQ *udp.PacketQueue) {
 	select {
 	case <-closeCh:
 		_ = conn.Close()
-		return
+		return nil, nil
 	default:
 	}
 	xl := pxy.xl
@@ -111,17 +118,18 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 	workConn, err := pxy.wrapWorkConn(conn, pxy.encryptionBlock)
 	if err != nil {
 		xl.Errorf("wrap work connection: %v", err)
-		return
+		return nil, nil
 	}
-	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.clientCfg.Transport.WireProtocol, pxy.udpPacketCodec)
+	writer := udp.NewCoalesceWriter(workConn)
+	payloadRW, err := msg.NewUDPPacketReadWriter(writer, pxy.clientCfg.Transport.WireProtocol, pxy.udpPacketCodec)
 	if err != nil {
 		xl.Errorf("create UDP packet read writer: %v", err)
 		_ = workConn.Close()
-		return
+		return nil, nil
 	}
 
-	readQ := udp.NewPacketQueue(1024)
-	sendQ := udp.NewPacketQueue(1024)
+	readQ = udp.NewPacketQueue(1024)
+	sendQ = udp.NewPacketQueue(1024)
 	done := make(chan struct{})
 	isCloseError := func(err error) bool {
 		select {
@@ -175,18 +183,21 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 		defer stop()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		onPacket := func(packet *msg.UDPPacket) error {
+		writePacket := func(packet *msg.UDPPacket) error {
 			if xl.IsTraceEnabled() {
 				xl.Tracef("send udp packet to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
 			}
 			return payloadRW.WriteMsg(packet)
+		}
+		onBatch := func(pkts []*msg.UDPPacket) error {
+			return writer.WriteBatch(pkts, writePacket)
 		}
 		onTick := func() error {
 			xl.Tracef("send ping message to udp workConn")
 			return payloadRW.WriteMsg(&msg.Ping{})
 		}
 		for {
-			ok, err := sendQ.ConsumeOrTick(done, ticker.C, onPacket, onTick)
+			ok, err := sendQ.ConsumeBatchOrTick(done, ticker.C, udp.DefaultMaxBatchPackets, onBatch, onTick)
 			if err != nil && !isCloseError(err) {
 				xl.Warnf("udp work write error: %v", err)
 			}
@@ -196,5 +207,5 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 		}
 	}()
 
-	udp.ForwarderQueue(localAddr, readQ, sendQ, int(pxy.clientCfg.UDPPacketSize), proxyProtocolVersion)
+	return readQ, sendQ
 }

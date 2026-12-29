@@ -17,6 +17,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -29,6 +30,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/proto/udp"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
@@ -127,6 +129,65 @@ func TestUDPProxyForwarderClose(t *testing.T) {
 			wg.Wait()
 			_, err = io.Copy(io.Discard, server)
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestUDPProxyBatchAndHeartbeat(t *testing.T) {
+	for _, tc := range []struct{ protocol, codec string }{
+		{wire.ProtocolV1, ""},
+		{wire.ProtocolV2, wire.UDPPacketCodecBinary},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pxy := &BaseProxy{
+					xl: xlog.New(), baseCfg: &v1.ProxyBaseConfig{Type: "udp"},
+					clientCfg: &v1.ClientCommonConfig{}, udpPacketCodec: tc.codec,
+				}
+				pxy.clientCfg.Transport.WireProtocol = tc.protocol
+				client, peer := net.Pipe()
+				defer peer.Close()
+				closeCh := make(chan struct{})
+				defer close(closeCh)
+				start := time.Now()
+				_, sendQ := pxy.startUDPPacketIO(client, closeCh)
+				require.NotNil(t, sendQ)
+
+				// Block the first write so all three replies queue up together.
+				addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+				require.True(t, sendQ.TryPush([]byte("first"), nil, addr))
+				synctest.Wait()
+				for i := range 3 {
+					require.True(t, sendQ.TryPush([]byte{byte(i)}, nil, addr))
+				}
+				rw, err := msg.NewUDPPacketReadWriter(peer, tc.protocol, tc.codec)
+				require.NoError(t, err)
+				var first msg.UDPPacket
+				require.NoError(t, rw.ReadMsgInto(&first))
+				require.Equal(t, "first", string(first.Content))
+
+				// The three queued replies must arrive in one net.Pipe write.
+				buf := make([]byte, udp.CoalesceMaxBytes)
+				n, err := peer.Read(buf)
+				require.NoError(t, err)
+				frames := bytes.NewBuffer(buf[:n])
+				decoder, err := msg.NewUDPPacketReadWriter(frames, tc.protocol, tc.codec)
+				require.NoError(t, err)
+				for i := range 3 {
+					var pkt msg.UDPPacket
+					require.NoError(t, decoder.ReadMsgInto(&pkt))
+					require.Equal(t, []byte{byte(i)}, pkt.Content)
+					require.Equal(t, addr.String(), pkt.RemoteAddr.String())
+				}
+				require.Zero(t, frames.Len())
+				require.Equal(t, start, time.Now())
+
+				// With no further packets, the first tick must write the ping itself.
+				ping, err := rw.ReadMsg()
+				require.NoError(t, err)
+				require.IsType(t, &msg.Ping{}, ping)
+				require.Equal(t, start.Add(30*time.Second), time.Now())
+			})
 		})
 	}
 }
