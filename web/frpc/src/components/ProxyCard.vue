@@ -12,7 +12,7 @@
         </div>
         <div class="card-address">
           <template v-if="proxy.remote_addr && localDisplay">
-            {{ proxy.remote_addr }} → {{ localDisplay }}
+            {{ proxy.remote_addr }} &rarr; {{ localDisplay }}
           </template>
           <template v-else-if="proxy.remote_addr">{{ proxy.remote_addr }}</template>
           <template v-else-if="localDisplay">{{ localDisplay }}</template>
@@ -56,7 +56,7 @@ import { MoreFilled, Edit, Delete, Open, TurnOff } from '@element-plus/icons-vue
 import ActionButton from '@shared/components/ActionButton.vue'
 import PopoverMenu from '@shared/components/PopoverMenu.vue'
 import PopoverMenuItem from '@shared/components/PopoverMenuItem.vue'
-import type { ProxyStatus } from '../types'
+import { getProxyStatusClass, type ProxyStatus } from '../types'
 
 interface Props {
   proxy: ProxyStatus
@@ -87,18 +87,7 @@ const localDisplay = computed(() => {
   return props.proxy.local_addr || ''
 })
 
-const statusClass = computed(() => {
-  switch (props.proxy.status) {
-    case 'running':
-      return 'running'
-    case 'error':
-      return 'error'
-    case 'disabled':
-      return 'disabled'
-    default:
-      return 'waiting'
-  }
-})
+const statusClass = computed(() => getProxyStatusClass(props.proxy.status))
 </script>
 
 <style scoped lang="scss">

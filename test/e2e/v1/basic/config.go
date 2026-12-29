@@ -3,6 +3,7 @@ package basic
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -11,7 +12,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: Config]", func() {
+var _ = ginkgo.Describe("[Feature: Config]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Template", func() {
@@ -118,11 +119,9 @@ var _ = ginkgo.Describe("[Feature: Config]", func() {
 			includes = ["%s","%s"]
 			`, serverPort, proxyConfigPath, proxyConfigPath2))
 
-			_, _, err := f.RunFrps("-c", serverConfigPath)
-			framework.ExpectNoError(err)
-
-			_, _, err = f.RunFrpc("-c", clientConfigPath)
-			framework.ExpectNoError(err)
+			f.StartFrpsAndWait(serverPort, "-c", serverConfigPath)
+			client := f.StartFrpcAndWait("tcp", "-c", clientConfigPath)
+			framework.ExpectNoError(client.WaitForOutput("[tcp2] start proxy success", 1, 5*time.Second))
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 			framework.NewRequestExpect(f).Port(remotePort2).Ensure()

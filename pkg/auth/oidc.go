@@ -24,6 +24,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
@@ -33,6 +34,15 @@ import (
 	"github.com/fatedier/frp/pkg/config/v1/validation"
 	"github.com/fatedier/frp/pkg/msg"
 )
+
+var oidcRequestTimeout = 10 * time.Second
+
+func newDefaultOIDCHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+		Timeout:   oidcRequestTimeout,
+	}
+}
 
 // createOIDCHTTPClient creates an HTTP client with custom TLS and proxy configuration for OIDC token requests
 func createOIDCHTTPClient(trustedCAFile string, insecureSkipVerify bool, proxyURL string) (*http.Client, error) {
@@ -73,7 +83,7 @@ func createOIDCHTTPClient(trustedCAFile string, insecureSkipVerify bool, proxyUR
 		transport.Proxy = nil
 	}
 
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: transport, Timeout: oidcRequestTimeout}, nil
 }
 
 // nonCachingTokenSource wraps a clientcredentials.Config to fetch a fresh
@@ -151,17 +161,18 @@ func NewOidcAuthSetter(additionalAuthScopes []v1.AuthScope, cfg v1.AuthOIDCClien
 		EndpointParams: eps,
 	}
 
-	// Build the context that TokenSource will use for all future HTTP requests.
-	// context.Background() is appropriate here because the token source is
-	// long-lived and outlives any single request.
-	ctx := context.Background()
+	var httpClient *http.Client
 	if cfg.TrustedCaFile != "" || cfg.InsecureSkipVerify || cfg.ProxyURL != "" {
-		httpClient, err := createOIDCHTTPClient(cfg.TrustedCaFile, cfg.InsecureSkipVerify, cfg.ProxyURL)
+		var err error
+		httpClient, err = createOIDCHTTPClient(cfg.TrustedCaFile, cfg.InsecureSkipVerify, cfg.ProxyURL)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create OIDC HTTP client: %w", err)
 		}
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
+	} else {
+		httpClient = newDefaultOIDCHTTPClient()
 	}
+	// TokenSource reuses this context for every refresh. The client limits each request.
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, httpClient)
 
 	// Create a persistent TokenSource that caches the token and refreshes
 	// it before expiry. This avoids making a new HTTP request to the OIDC
@@ -230,7 +241,9 @@ func NewOidcTokenSourceAuthSetter(additionalAuthScopes []v1.AuthScope, valueSour
 }
 
 func (auth *OidcTokenSourceAuthProvider) generateAccessToken() (accessToken string, err error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), oidcRequestTimeout)
+	defer cancel()
+
 	accessToken, err = auth.valueSource.Resolve(ctx)
 	if err != nil {
 		return "", fmt.Errorf("couldn't acquire OIDC token for login: %v", err)
@@ -265,16 +278,21 @@ type TokenVerifier interface {
 	Verify(context.Context, string) (*oidc.IDToken, error)
 }
 
+var _ Verifier = (*OidcAuthConsumer)(nil)
+
 type OidcAuthConsumer struct {
 	additionalAuthScopes []v1.AuthScope
-
-	verifier          TokenVerifier
-	mu                sync.RWMutex
-	subjectsFromLogin map[string]struct{}
+	verifier             TokenVerifier
 }
 
 func NewTokenVerifier(cfg v1.AuthOIDCServerConfig) TokenVerifier {
-	provider, err := oidc.NewProvider(context.Background(), cfg.Issuer)
+	// The provider also uses this client for background JWKS fetches after discovery.
+	httpClient := newDefaultOIDCHTTPClient()
+	ctx := oidc.ClientContext(context.Background(), httpClient)
+	ctx, cancel := context.WithTimeout(ctx, oidcRequestTimeout)
+	defer cancel()
+
+	provider, err := oidc.NewProvider(ctx, cfg.Issuer)
 	if err != nil {
 		panic(err)
 	}
@@ -289,51 +307,66 @@ func NewTokenVerifier(cfg v1.AuthOIDCServerConfig) TokenVerifier {
 
 func NewOidcAuthVerifier(additionalAuthScopes []v1.AuthScope, verifier TokenVerifier) *OidcAuthConsumer {
 	return &OidcAuthConsumer{
-		additionalAuthScopes: additionalAuthScopes,
+		additionalAuthScopes: slices.Clone(additionalAuthScopes),
 		verifier:             verifier,
-		subjectsFromLogin:    make(map[string]struct{}),
 	}
 }
 
-func (auth *OidcAuthConsumer) VerifyLogin(loginMsg *msg.Login) (err error) {
-	token, err := auth.verifier.Verify(context.Background(), loginMsg.PrivilegeKey)
-	if err != nil {
-		return fmt.Errorf("invalid OIDC token in login: %v", err)
+func oidcVerifyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	auth.mu.Lock()
-	auth.subjectsFromLogin[token.Subject] = struct{}{}
-	auth.mu.Unlock()
+	return context.WithTimeout(ctx, oidcRequestTimeout)
+}
+
+func (auth *OidcAuthConsumer) VerifyLogin(ctx context.Context, loginMsg *msg.Login) (SessionVerifier, error) {
+	ctx, cancel := oidcVerifyContext(ctx)
+	defer cancel()
+
+	token, err := auth.verifier.Verify(ctx, loginMsg.PrivilegeKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid OIDC token in login: %v", err)
+	}
+	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeHeartBeats) &&
+		!slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
+		return AlwaysPassVerifier, nil
+	}
+	return &oidcSessionVerifier{consumer: auth, subject: token.Subject}, nil
+}
+
+var _ SessionVerifier = (*oidcSessionVerifier)(nil)
+
+type oidcSessionVerifier struct {
+	consumer *OidcAuthConsumer
+	subject  string
+}
+
+func (v *oidcSessionVerifier) verifyPostLoginToken(ctx context.Context, scopeName string, privilegeKey string) error {
+	ctx, cancel := oidcVerifyContext(ctx)
+	defer cancel()
+
+	token, err := v.consumer.verifier.Verify(ctx, privilegeKey)
+	if err != nil {
+		return fmt.Errorf("invalid OIDC token in %s: %v", scopeName, err)
+	}
+	if token.Subject != v.subject {
+		return fmt.Errorf("received different OIDC subject in login and %s. new subject: %s", scopeName, token.Subject)
+	}
 	return nil
 }
 
-func (auth *OidcAuthConsumer) verifyPostLoginToken(privilegeKey string) (err error) {
-	token, err := auth.verifier.Verify(context.Background(), privilegeKey)
-	if err != nil {
-		return fmt.Errorf("invalid OIDC token in ping: %v", err)
-	}
-	auth.mu.RLock()
-	_, ok := auth.subjectsFromLogin[token.Subject]
-	auth.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("received different OIDC subject in login and ping. "+
-			"new subject: %s",
-			token.Subject)
-	}
-	return nil
-}
-
-func (auth *OidcAuthConsumer) VerifyPing(pingMsg *msg.Ping) (err error) {
-	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeHeartBeats) {
+func (v *oidcSessionVerifier) VerifyPing(ctx context.Context, pingMsg *msg.Ping) error {
+	if !slices.Contains(v.consumer.additionalAuthScopes, v1.AuthScopeHeartBeats) {
 		return nil
 	}
 
-	return auth.verifyPostLoginToken(pingMsg.PrivilegeKey)
+	return v.verifyPostLoginToken(ctx, "ping", pingMsg.PrivilegeKey)
 }
 
-func (auth *OidcAuthConsumer) VerifyNewWorkConn(newWorkConnMsg *msg.NewWorkConn) (err error) {
-	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
+func (v *oidcSessionVerifier) VerifyNewWorkConn(ctx context.Context, newWorkConnMsg *msg.NewWorkConn) error {
+	if !slices.Contains(v.consumer.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
 		return nil
 	}
 
-	return auth.verifyPostLoginToken(newWorkConnMsg.PrivilegeKey)
+	return v.verifyPostLoginToken(ctx, "NewWorkConn", newWorkConnMsg.PrivilegeKey)
 }

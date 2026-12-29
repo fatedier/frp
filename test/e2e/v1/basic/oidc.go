@@ -16,6 +16,7 @@ package basic
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -26,7 +27,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: OIDC]", func() {
+var _ = ginkgo.Describe("[Feature: OIDC]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("should work with OIDC authentication", func() {
@@ -97,13 +98,11 @@ remotePort = %d
 		serverConfigPath := f.GenerateConfigFile(serverConf)
 		clientConfigPath := f.GenerateConfigFile(clientConf)
 
-		_, _, err := f.RunFrps("-c", serverConfigPath)
-		framework.ExpectNoError(err)
-		clientProcess, _, err := f.RunFrpc("-c", clientConfigPath)
-		framework.ExpectNoError(err)
+		f.StartFrpsAndWait(serverPort, "-c", serverConfigPath)
+		clientProcess := f.StartFrpcAndWait("tcp", "-c", clientConfigPath)
 
 		// Wait for several authenticated heartbeat cycles instead of a fixed sleep.
-		err = clientProcess.WaitForOutput("send heartbeat to server", 3, 10*time.Second)
+		err := clientProcess.WaitForOutput("send heartbeat to server", 3, 10*time.Second)
 		framework.ExpectNoError(err)
 
 		// Proxy should still work: heartbeat auth has not failed.
@@ -173,7 +172,8 @@ auth.oidc.issuer = "%s"
 auth.oidc.audience = "frps"
 `, oidcSrv.Issuer())
 
-		clientConf := consts.DefaultClientConfig + fmt.Sprintf(`
+		clientConf := strings.Replace(consts.DefaultClientConfig, "loginFailExit = false", "loginFailExit = true", 1)
+		clientConf += fmt.Sprintf(`
 auth.method = "oidc"
 auth.oidc.clientID = "test-client"
 auth.oidc.clientSecret = "wrong-secret"
@@ -186,7 +186,7 @@ localPort = {{ .%s }}
 remotePort = {{ .%s }}
 `, oidcSrv.TokenEndpoint(), framework.TCPEchoServerPort, portName)
 
-		f.RunProcesses(serverConf, []string{clientConf})
+		f.RunProcesses(serverConf, []string{clientConf}, framework.WithExpectClientExit(0))
 		framework.NewRequestExpect(f).PortName(portName).ExpectError(true).Ensure()
 	})
 })

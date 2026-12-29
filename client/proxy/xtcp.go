@@ -17,12 +17,15 @@
 package proxy
 
 import (
+	"context"
+	"crypto/cipher"
 	"fmt"
 	"io"
 	"net"
 	"reflect"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	fmux "github.com/fatedier/yamux"
 	"github.com/quic-go/quic-go"
 
@@ -34,6 +37,8 @@ import (
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
+var xtcpQUICAcceptMinTimeout = 30 * time.Second
+
 func init() {
 	RegisterProxyFactory(reflect.TypeFor[*v1.XTCPProxyConfig](), NewXTCPProxy)
 }
@@ -41,7 +46,8 @@ func init() {
 type XTCPProxy struct {
 	*BaseProxy
 
-	cfg *v1.XTCPProxyConfig
+	cfg         *v1.XTCPProxyConfig
+	secretBlock cipher.Block
 }
 
 func NewXTCPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
@@ -53,6 +59,22 @@ func NewXTCPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
 		BaseProxy: baseProxy,
 		cfg:       unwrapped,
 	}
+}
+
+func (pxy *XTCPProxy) Run() error {
+	if pxy.cfg.Transport.UseEncryption && pxy.secretBlock == nil {
+		block, err := libcrypto.NewBlock([]byte(pxy.cfg.Secretkey))
+		if err != nil {
+			return fmt.Errorf("derive xtcp secret block: %w", err)
+		}
+		pxy.secretBlock = block
+	}
+	return pxy.BaseProxy.Run()
+}
+
+// XTCP streams connect directly to the visitor and use the proxy secret.
+func (pxy *XTCPProxy) handleStream(conn net.Conn, m *msg.StartWorkConn) {
+	pxy.HandleTCPWorkConnection(conn, m, pxy.secretBlock)
 }
 
 func (pxy *XTCPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkConn) {
@@ -78,7 +100,7 @@ func (pxy *XTCPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkC
 		return
 	}
 
-	xl.Infof("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
+	xl.Debugf("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
 		prepareResult.NatType, prepareResult.Behavior, prepareResult.Addrs, prepareResult.AssistedAddrs)
 	defer prepareResult.ListenConn.Close()
 
@@ -99,7 +121,7 @@ func (pxy *XTCPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkC
 		return
 	}
 
-	xl.Infof("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
+	xl.Debugf("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
 		natHoleRespMsg.Sid, natHoleRespMsg.Protocol, natHoleRespMsg.CandidateAddrs,
 		natHoleRespMsg.AssistedAddrs, natHoleRespMsg.DetectBehavior)
 
@@ -140,29 +162,23 @@ func readNatHoleSid(conn net.Conn, wireProtocol string) (*msg.NatHoleSid, error)
 	return &natHoleSidMsg, nil
 }
 
+func newXTCPYamuxConfig() *fmux.Config {
+	return netpkg.NewYamuxConfig(10*time.Second, io.Discard)
+}
+
 func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
-	listenConn.Close()
-	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
-	lConn, err := net.DialUDP("udp", laddr, raddr)
-	if err != nil {
-		xl.Warnf("dial udp error: %v", err)
-		return
-	}
-	defer lConn.Close()
+	defer listenConn.Close()
 
-	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String())
+	remote, err := netpkg.NewKCPConnFromUDP(listenConn, false, raddr.String())
 	if err != nil {
 		xl.Warnf("create kcp connection from udp connection error: %v", err)
 		return
 	}
 
-	fmuxCfg := fmux.DefaultConfig()
-	fmuxCfg.KeepAliveInterval = 10 * time.Second
-	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-	fmuxCfg.LogOutput = io.Discard
-	session, err := fmux.Server(remote, fmuxCfg)
+	session, err := fmux.Server(remote, newXTCPYamuxConfig())
 	if err != nil {
+		_ = remote.Close()
 		xl.Errorf("create mux session error: %v", err)
 		return
 	}
@@ -171,11 +187,18 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 	for {
 		muxConn, err := session.Accept()
 		if err != nil {
-			xl.Errorf("accept connection error: %v", err)
+			xl.Debugf("accept connection error: %v", err)
 			return
 		}
-		go pxy.HandleTCPWorkConnection(muxConn, startWorkConnMsg, []byte(pxy.cfg.Secretkey))
+		go pxy.handleStream(muxConn, startWorkConnMsg)
 	}
+}
+
+func (pxy *XTCPProxy) quicAcceptTimeout() time.Duration {
+	if pxy.clientCfg == nil {
+		return xtcpQUICAcceptMinTimeout
+	}
+	return max(xtcpQUICAcceptMinTimeout, time.Duration(pxy.clientCfg.Transport.DialServerTimeout)*time.Second)
 }
 
 func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) error {
@@ -188,19 +211,24 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 		return err
 	}
 	tlsConfig.NextProtos = []string{"frp"}
-	quicListener, err := quic.Listen(listenConn, tlsConfig,
-		&quic.Config{
-			MaxIdleTimeout:     time.Duration(pxy.clientCfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-			MaxIncomingStreams: int64(pxy.clientCfg.Transport.QUIC.MaxIncomingStreams),
-			KeepAlivePeriod:    time.Duration(pxy.clientCfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-		},
-	)
+	quicCfg := &quic.Config{}
+	if pxy.clientCfg != nil {
+		opts := pxy.clientCfg.Transport.QUIC
+		quicCfg.MaxIdleTimeout = time.Duration(opts.MaxIdleTimeout) * time.Second
+		quicCfg.MaxIncomingStreams = int64(opts.MaxIncomingStreams)
+		quicCfg.KeepAlivePeriod = time.Duration(opts.KeepalivePeriod) * time.Second
+	}
+	quicListener, err := quic.Listen(listenConn, tlsConfig, quicCfg)
 	if err != nil {
-		xl.Warnf("dial quic error: %v", err)
+		xl.Warnf("listen quic error: %v", err)
 		return err
 	}
+	defer quicListener.Close()
+
 	// only accept one connection from raddr
-	c, err := quicListener.Accept(pxy.ctx)
+	acceptCtx, cancel := context.WithTimeout(pxy.ctx, pxy.quicAcceptTimeout())
+	c, err := quicListener.Accept(acceptCtx)
+	cancel()
 	if err != nil {
 		xl.Errorf("quic accept connection error: %v", err)
 		return err
@@ -219,7 +247,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, 
 			_ = c.CloseWithError(0, "")
 			return nil
 		}
-		go pxy.HandleTCPWorkConnection(netpkg.QuicStreamToNetConn(stream, c), startWorkConnMsg, []byte(pxy.cfg.Secretkey))
+		go pxy.handleStream(netpkg.QuicStreamToNetConn(stream, c), startWorkConnMsg)
 	}
 }
 

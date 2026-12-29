@@ -30,9 +30,15 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 func TestControlPropagatesBinaryUDPPacketCodecToWorkConn(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testBinaryUDPWorkConn(t, false) })
+	t.Run("encrypted", func(t *testing.T) { testBinaryUDPWorkConn(t, true) })
+}
+
+func testBinaryUDPWorkConn(t *testing.T, useEncryption bool) {
 	echoConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = echoConn.Close() })
@@ -75,8 +81,9 @@ func TestControlPropagatesBinaryUDPPacketCodecToWorkConn(t *testing.T) {
 	echoAddr := echoConn.LocalAddr().(*net.UDPAddr)
 	proxyCfg := &v1.UDPProxyConfig{
 		ProxyBaseConfig: v1.ProxyBaseConfig{
-			Name: "udp",
-			Type: string(v1.ProxyTypeUDP),
+			Name:      "udp",
+			Type:      string(v1.ProxyTypeUDP),
+			Transport: v1.ProxyTransport{UseEncryption: useEncryption},
 			ProxyBackend: v1.ProxyBackend{
 				LocalIP:   "127.0.0.1",
 				LocalPort: echoAddr.Port,
@@ -100,7 +107,12 @@ func TestControlPropagatesBinaryUDPPacketCodecToWorkConn(t *testing.T) {
 	require.NoError(t, workServer.SetDeadline(deadline))
 	ctl.pm.HandleWorkConn("udp", workClient, &msg.StartWorkConn{ProxyName: "udp"})
 
-	serverRW, err := msg.NewUDPPacketReadWriter(workServer, wire.ProtocolV2, wire.UDPPacketCodecBinary)
+	serverConn := workServer
+	if useEncryption {
+		serverConn, err = netpkg.WithEncryptionConn(workServer, authRuntime.EncryptionKey())
+		require.NoError(t, err)
+	}
+	serverRW, err := msg.NewUDPPacketReadWriter(serverConn, wire.ProtocolV2, wire.UDPPacketCodecBinary)
 	require.NoError(t, err)
 	writeDone := make(chan error, 1)
 	in := &msg.UDPPacket{
@@ -111,7 +123,7 @@ func TestControlPropagatesBinaryUDPPacketCodecToWorkConn(t *testing.T) {
 		writeDone <- serverRW.WriteMsg(in)
 	}()
 
-	frame, err := wire.NewConn(workServer).ReadFrame()
+	frame, err := wire.NewConn(serverConn).ReadFrame()
 	require.NoError(t, err)
 	require.Equal(t, wire.FrameTypeMessage, frame.Type)
 	require.GreaterOrEqual(t, len(frame.Payload), 2)

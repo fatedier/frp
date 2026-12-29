@@ -14,6 +14,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { normalizeProxyStatusGroup, type ProxyStatusGroup } from '../types'
 
 interface Props {
   items: Array<{ status: string }>
@@ -27,18 +28,21 @@ const emit = defineEmits<{
 }>()
 
 const pills = computed(() => {
-  const counts = { running: 0, error: 0, waiting: 0 }
+  const counts: Record<ProxyStatusGroup, number> = {
+    running: 0,
+    error: 0,
+    waiting: 0,
+    disabled: 0,
+  }
   for (const item of props.items) {
-    const s = item.status as keyof typeof counts
-    if (s in counts) {
-      counts[s]++
-    }
+    counts[normalizeProxyStatusGroup(item.status)]++
   }
   return [
     { status: '', label: 'All', count: props.items.length },
     { status: 'running', label: 'Running', count: counts.running },
     { status: 'error', label: 'Error', count: counts.error },
     { status: 'waiting', label: 'Waiting', count: counts.waiting },
+    { status: 'disabled', label: 'Closed', count: counts.disabled },
   ]
 })
 </script>
@@ -84,6 +88,11 @@ const pills = computed(() => {
     &.waiting {
       background: rgba(230, 162, 60, 0.1);
       color: #e6a23c;
+    }
+
+    &.disabled {
+      background: rgba(144, 147, 153, 0.2);
+      color: $color-text-primary;
     }
   }
 }

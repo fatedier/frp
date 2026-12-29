@@ -51,6 +51,38 @@ func (c *Conn) ReadMsgInto(m Message) error {
 	return c.rw.ReadMsgInto(m)
 }
 
+func (c *Conn) ReadUDPMsg(dst *UDPPacket) (Message, error) {
+	return ReadUDPMsg(c.rw, dst)
+}
+
+func (c *Conn) ReadUDPPacketOnlyInto(dst *UDPPacket) error {
+	return ReadUDPPacketOnlyInto(c.rw, dst)
+}
+
+// ReadUDPMsg accepts packets and control messages. Only binary packets reuse dst.
+func ReadUDPMsg(rw ReadWriter, dst *UDPPacket) (Message, error) {
+	if c, ok := rw.(*Conn); ok {
+		rw = c.rw
+	}
+	if binaryRW, ok := rw.(*V2BinaryUDPPacketReadWriter); ok {
+		return binaryRW.ReadUDPMsgInto(dst)
+	}
+	*dst = UDPPacket{}
+	return rw.ReadMsg()
+}
+
+// ReadUDPPacketOnlyInto clears omitted JSON fields before decoding a packet.
+func ReadUDPPacketOnlyInto(rw ReadWriter, dst *UDPPacket) error {
+	if c, ok := rw.(*Conn); ok {
+		rw = c.rw
+	}
+	if binaryRW, ok := rw.(*V2BinaryUDPPacketReadWriter); ok {
+		return binaryRW.ReadMsgInto(dst)
+	}
+	*dst = UDPPacket{}
+	return rw.ReadMsgInto(dst)
+}
+
 func (c *Conn) WriteMsg(m Message) error {
 	return c.rw.WriteMsg(m)
 }
@@ -139,9 +171,9 @@ func (d *Dispatcher) Run() {
 	go d.readLoop()
 }
 
-// stop rejects new sends and interrupts ReadMsg when supported by rw. Done remains
+// Stop rejects new sends and interrupts ReadMsg when supported by rw. Done remains
 // owned by readLoop so the control owner cannot clean up while a handler is running.
-func (d *Dispatcher) stop() {
+func (d *Dispatcher) Stop() {
 	d.stopOnce.Do(func() {
 		close(d.stopCh)
 		if conn, ok := d.rw.(interface{ SetReadDeadline(time.Time) error }); ok {
@@ -160,7 +192,7 @@ func (d *Dispatcher) sendLoop() {
 			return
 		case m := <-d.sendCh:
 			if err := d.rw.WriteMsg(m); err != nil {
-				d.stop()
+				d.Stop()
 				return
 			}
 		}
@@ -169,7 +201,7 @@ func (d *Dispatcher) sendLoop() {
 
 func (d *Dispatcher) readLoop() {
 	defer close(d.doneCh)
-	defer d.stop()
+	defer d.Stop()
 	for {
 		m, err := d.rw.ReadMsg()
 		if err != nil {

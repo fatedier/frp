@@ -137,12 +137,13 @@ func BenchmarkUDPPacketV2CodecWrite(b *testing.B) {
 				{name: "binary", value: wire.UDPPacketCodecBinary},
 			} {
 				b.Run(fmt.Sprintf("payload-%d/%s/%s", payloadSize, tc.name, codec.name), func(b *testing.B) {
-					var buf bytes.Buffer
+					var buf countingBuffer
 					rw, err := NewUDPPacketReadWriter(&buf, wire.ProtocolV2, codec.value)
 					if err != nil {
 						b.Fatal(err)
 					}
 					expected := udpBenchmarkWireBytes(b, tc.packet, codec.value)
+					b.ReportAllocs()
 					b.SetBytes(int64(len(expected)))
 					for b.Loop() {
 						buf.Reset()
@@ -150,6 +151,7 @@ func BenchmarkUDPPacketV2CodecWrite(b *testing.B) {
 							b.Fatal(err)
 						}
 					}
+					b.ReportMetric(float64(buf.writes)/float64(b.N), "writes/op")
 					if !bytes.Equal(buf.Bytes(), expected) {
 						b.Fatalf("encoded packet mismatch: got %d bytes, want %d", buf.Len(), len(expected))
 					}
@@ -178,6 +180,7 @@ func BenchmarkUDPPacketV2CodecRead(b *testing.B) {
 						b.Fatal(err)
 					}
 					var decoded Message
+					b.ReportAllocs()
 					b.SetBytes(int64(len(encoded)))
 					for b.Loop() {
 						stream.Reset(encoded)
@@ -194,6 +197,32 @@ func BenchmarkUDPPacketV2CodecRead(b *testing.B) {
 					udpBenchmarkMessageSink = decoded
 				})
 			}
+		}
+	}
+}
+
+func BenchmarkUDPPacketV2CodecReadInto(b *testing.B) {
+	for _, tc := range udpBenchmarkCases(1200) {
+		for _, method := range []string{"ReadMsgInto", "ReadUDPMsgInto"} {
+			b.Run(tc.name+"/"+method, func(b *testing.B) {
+				encoded := udpBenchmarkWireBytes(b, tc.packet, wire.UDPPacketCodecBinary)
+				stream := &udpBenchmarkReadWriter{}
+				rw := NewV2BinaryUDPPacketReadWriter(stream)
+				var dst UDPPacket
+				b.ReportAllocs()
+				b.SetBytes(int64(len(encoded)))
+				for b.Loop() {
+					stream.Reset(encoded)
+					if method == "ReadMsgInto" {
+						if err := rw.ReadMsgInto(&dst); err != nil {
+							b.Fatal(err)
+						}
+					} else if m, err := rw.ReadUDPMsgInto(&dst); err != nil || m != &dst {
+						b.Fatalf("unexpected message %T, error %v", m, err)
+					}
+				}
+				udpBenchmarkValidatePacket(b, &dst, tc.packet)
+			})
 		}
 	}
 }

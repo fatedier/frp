@@ -15,6 +15,7 @@
 package net
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -25,33 +26,51 @@ import (
 
 var FRPTLSHeadByte = 0x17
 
+// CheckAndEnableTLSServerConnWithTimeout shares a positive timeout between
+// reading the first byte and completing the TLS handshake. The caller closes c on error.
 func CheckAndEnableTLSServerConnWithTimeout(
 	c net.Conn, tlsConfig *tls.Config, tlsOnly bool, timeout time.Duration,
 ) (out net.Conn, isTLS bool, custom bool, err error) {
 	sc, r := libnet.NewSharedConnSize(c, 2)
 	buf := make([]byte, 1)
-	var n int
-	_ = c.SetReadDeadline(time.Now().Add(timeout))
-	n, err = r.Read(buf)
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+		_ = c.SetReadDeadline(deadline)
+	}
+	n, err := r.Read(buf)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil {
-		return
+		return nil, false, false, err
 	}
 
 	switch {
 	case n == 1 && int(buf[0]) == FRPTLSHeadByte:
-		out = tls.Server(c, tlsConfig)
-		isTLS = true
 		custom = true
 	case n == 1 && int(buf[0]) == 0x16:
-		out = tls.Server(sc, tlsConfig)
-		isTLS = true
+		c = sc
 	default:
 		if tlsOnly {
-			err = fmt.Errorf("non-TLS connection received on a TlsOnly server")
-			return
+			return nil, false, false, fmt.Errorf("non-TLS connection received on a TlsOnly server")
 		}
-		out = sc
+		return sc, false, false, nil
 	}
-	return
+
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+		// WebSocket Close waits for in-flight writes and sends a close frame.
+		_ = c.SetWriteDeadline(deadline)
+	}
+	tlsConn := tls.Server(c, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = c.SetWriteDeadline(time.Now())
+		return nil, true, custom, err
+	}
+	if timeout > 0 {
+		_ = c.SetWriteDeadline(time.Time{})
+	}
+	return tlsConn, true, custom, nil
 }

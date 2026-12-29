@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -30,7 +31,6 @@ import (
 	libnet "github.com/fatedier/golib/net"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
 )
 
@@ -39,7 +39,8 @@ func init() {
 }
 
 type HTTPProxy struct {
-	opts *v1.HTTPProxyPluginOptions
+	opts   *v1.HTTPProxyPluginOptions
+	dialer net.Dialer
 
 	l *Listener
 	s *http.Server
@@ -52,13 +53,15 @@ func NewHTTPProxyPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugin
 	listener := NewProxyListener()
 
 	hp := &HTTPProxy{
-		l:    listener,
-		opts: opts,
+		l:      listener,
+		opts:   opts,
+		dialer: net.Dialer{Timeout: 30 * time.Second},
 	}
 
 	hp.s = &http.Server{
 		Handler:           hp,
 		ReadHeaderTimeout: httpProxyReadHeaderTimeout,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -71,33 +74,34 @@ func (hp *HTTPProxy) Name() string {
 	return v1.PluginHTTPProxy
 }
 
-func (hp *HTTPProxy) Handle(_ context.Context, connInfo *ConnectionInfo) {
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
-
-	sc, rd := libnet.NewSharedConn(wrapConn)
+func (hp *HTTPProxy) Handle(ctx context.Context, connInfo *ConnectionInfo) {
+	conn := connInfo.Conn
+	sc, rd := libnet.NewSharedConn(conn)
 	firstBytes := make([]byte, len(http.MethodConnect))
-	_ = wrapConn.SetReadDeadline(time.Now().Add(httpProxyReadHeaderTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(httpProxyReadHeaderTimeout))
 	_, err := io.ReadFull(rd, firstBytes)
 	if err != nil {
-		_ = wrapConn.SetReadDeadline(time.Time{})
-		wrapConn.Close()
+		_ = conn.SetReadDeadline(time.Time{})
+		_ = conn.Close()
 		return
 	}
 
 	if strings.EqualFold(string(firstBytes), http.MethodConnect) {
 		bufRd := bufio.NewReader(sc)
 		request, err := http.ReadRequest(bufRd)
-		_ = wrapConn.SetReadDeadline(time.Time{})
+		_ = conn.SetReadDeadline(time.Time{})
 		if err != nil {
-			wrapConn.Close()
+			_ = conn.Close()
 			return
 		}
-		hp.handleConnectReq(request, libio.WrapReadWriteCloser(bufRd, wrapConn, wrapConn.Close))
+		hp.handleConnectReq(request.WithContext(ctx), libio.WrapReadWriteCloser(bufRd, conn, conn.Close))
 		return
 	}
 
-	_ = wrapConn.SetReadDeadline(time.Time{})
-	_ = hp.l.PutConn(sc)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err := hp.l.PutConn(sc); err != nil {
+		_ = sc.Close()
+	}
 }
 
 func (hp *HTTPProxy) Close() error {
@@ -127,12 +131,22 @@ func (hp *HTTPProxy) HTTPHandler(rw http.ResponseWriter, req *http.Request) {
 	defer resp.Body.Close()
 
 	copyHeaders(rw.Header(), resp.Header)
-	rw.WriteHeader(resp.StatusCode)
 
-	_, err = io.Copy(rw, resp.Body)
-	if err != nil && err != io.EOF {
-		return
+	var dst io.Writer = rw
+	if resp.ContentLength < 0 {
+		rc := http.NewResponseController(rw)
+		// Keep net/http from draining the upload when we flush HTTP/1.1 headers.
+		_ = rc.EnableFullDuplex()
+		rw.WriteHeader(resp.StatusCode)
+		if err := rc.Flush(); err == nil {
+			dst = &flushWriter{w: rw, rc: rc}
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+	} else {
+		rw.WriteHeader(resp.StatusCode)
 	}
+	_, _ = io.Copy(dst, resp.Body)
 }
 
 func (hp *HTTPProxy) Auth(req *http.Request) bool {
@@ -174,7 +188,7 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 		return
 	}
 
-	remote, err := net.Dial("tcp", req.URL.Host)
+	remote, err := hp.dialer.DialContext(req.Context(), "tcp", req.URL.Host)
 	if err != nil {
 		res := &http.Response{
 			StatusCode: 400,
@@ -188,6 +202,19 @@ func (hp *HTTPProxy) handleConnectReq(req *http.Request, rwc io.ReadWriteCloser)
 	_, _ = rwc.Write([]byte("HTTP/1.1 200 OK\r\n\r\n"))
 
 	libio.Join(remote, rwc)
+}
+
+type flushWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (fw *flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, fw.rc.Flush()
 }
 
 func copyHeaders(dst, src http.Header) {

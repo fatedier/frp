@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"io"
 	"math"
@@ -35,7 +36,6 @@ import (
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/transport"
 	"github.com/fatedier/frp/pkg/util/util"
-	"github.com/fatedier/frp/pkg/util/wait"
 	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/metrics"
@@ -53,7 +53,7 @@ type controlEntry struct {
 	ctl *Control
 	id  ControlID
 	// runMu serializes lifecycle and routing decisions for one run ID.
-	// Replacements inherit it; removing the entry releases the manager's reference.
+	// Replacements inherit it and the registry fields it protects.
 	runMu *sync.Mutex
 
 	registryOnline    bool
@@ -172,15 +172,16 @@ func (cm *ControlManager) Add(ctl *Control) error {
 }
 
 // Activate registers ctl as online only if it is still the pending current
-// generation.
+// generation. The read lock keeps Close from setting cm.closed between the
+// check and registration without blocking lookups for other runs.
 func (cm *ControlManager) Activate(ctl *Control) (bool, error) {
 	entry, ok := cm.lockCurrentRun(ctl.runID, false)
 	if !ok {
 		return false, nil
 	}
 	defer entry.runMu.Unlock()
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 
 	if cm.closed || cm.ctlsByRunID[ctl.runID] != entry || entry.ctl != ctl || entry.id != ctl.controlID {
 		return false, nil
@@ -361,10 +362,11 @@ type SessionContext struct {
 	PxyManager *proxy.Manager
 	// plugin manager
 	PluginManager *plugin.Manager
-	// verifies authentication based on selected method
-	AuthVerifier auth.Verifier
-	// key used for connection encryption
-	EncryptionKey []byte
+	// verifies pings and work connections for this login
+	AuthVerifier auth.SessionVerifier
+	// Work connections share a block. Key-only callers derive one per proxy.
+	EncryptionBlock cipher.Block
+	EncryptionKey   []byte
 	// control connection
 	Conn *msg.Conn
 	// A mux session carries exactly one control. Close it when the control is
@@ -403,6 +405,11 @@ type Control struct {
 	// work connections
 	workConnCh chan *proxy.WorkConn
 
+	// Protected by lifecycleMu. Only check for lost work connections when idle.
+	activeWorkConnRequests int
+	refillTimer            *time.Timer
+	refillAfter            time.Time
+
 	// proxies in one client
 	proxies map[string]proxy.Proxy
 
@@ -412,8 +419,9 @@ type Control struct {
 	// ports used, for limitations
 	portsUsedNum int
 
-	// last time got the Ping message
-	lastPing atomic.Value
+	heartbeatBase  time.Time
+	lastPing       atomic.Int64 // nanoseconds since heartbeatBase
+	heartbeatTimer *time.Timer  // protected by lifecycleMu
 
 	// runID never changes during the lifetime of a control. controlID is assigned
 	// once by ControlManager and distinguishes same-runID generations.
@@ -432,7 +440,9 @@ type Control struct {
 	mu sync.RWMutex
 
 	xl            *xlog.Logger
+	serviceCtx    context.Context
 	ctx           context.Context
+	cancel        context.CancelFunc
 	doneCh        chan struct{}
 	serverMetrics metrics.ServerMetrics
 }
@@ -462,14 +472,15 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 		proxies:       make(map[string]proxy.Proxy),
 		poolCount:     poolCount,
 		portsUsedNum:  0,
+		heartbeatBase: time.Now(),
 		runID:         sessionCtx.LoginMsg.RunID,
 		state:         controlStateCreated,
 		xl:            xlog.FromContextSafe(ctx),
-		ctx:           ctx,
+		serviceCtx:    ctx,
 		doneCh:        make(chan struct{}),
 		serverMetrics: metrics.Server,
 	}
-	ctl.lastPing.Store(time.Now())
+	ctl.ctx, ctl.cancel = context.WithCancel(ctx)
 
 	ctl.msgDispatcher = msg.NewDispatcher(sessionCtx.Conn)
 	ctl.registerMsgHandlers()
@@ -526,27 +537,53 @@ func (ctl *Control) startLocked() bool {
 		return false
 	}
 	ctl.state = controlStateRunning
+	if seconds := ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout; seconds > 0 {
+		timeout := time.Duration(min(seconds, math.MaxInt64/int64(time.Second))) * time.Second
+		ctl.heartbeatTimer = time.AfterFunc(ctl.heartbeatRemaining(timeout), func() {
+			ctl.checkHeartbeat(timeout)
+		})
+	}
+	ctl.activeWorkConnRequests++ // initial pool fill
 	go ctl.worker()
 	return true
 }
 
+func (ctl *Control) stopRunningLocked() {
+	ctl.state = controlStateClosing
+	if ctl.heartbeatTimer != nil {
+		ctl.heartbeatTimer.Stop()
+		ctl.heartbeatTimer = nil
+	}
+}
+
 func (ctl *Control) Close() error {
+	return ctl.close(true)
+}
+
+// closeStream finishes an unstarted control and closes only its stream so a
+// rejection response written on multiplexed transports like QUIC can still be
+// delivered before the peer or pre-login gate closes the underlying session.
+func (ctl *Control) closeStream() error {
+	return ctl.close(false)
+}
+
+func (ctl *Control) close(closeSession bool) error {
 	ctl.lifecycleMu.Lock()
 	switch ctl.state {
 	case controlStateCreated, controlStatePending:
 		ctl.state = controlStateClosing
 		ctl.finishLocked()
 	case controlStateRunning:
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
-	return ctl.interruptReadAndClose()
+	return ctl.interruptReadAndClose(closeSession)
 }
 
 func (ctl *Control) Replaced(newCtl *Control) {
 	ctl.markReplaced()
 	ctl.xl.Infof("replaced by client [%s] (control ID %d)", newCtl.runID, newCtl.ID())
-	_ = ctl.interruptReadAndClose()
+	_ = ctl.interruptReadAndClose(true)
 }
 
 // markReplaced returns the transitive predecessor barrier. A pending control
@@ -567,7 +604,7 @@ func (ctl *Control) markReplaced() <-chan struct{} {
 		ctl.finishLocked()
 		return barrier
 	case controlStateRunning:
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 		return ctl.doneCh
 	case controlStateClosing, controlStateClosed:
 		return ctl.doneCh
@@ -576,10 +613,11 @@ func (ctl *Control) markReplaced() <-chan struct{} {
 	}
 }
 
-func (ctl *Control) interruptReadAndClose() error {
+func (ctl *Control) interruptReadAndClose(closeSession bool) error {
 	ctl.interruptOnce.Do(func() {
+		ctl.cancel()
 		_ = ctl.sessionCtx.Conn.SetReadDeadline(time.Now())
-		if ctl.sessionCtx.Session != nil {
+		if closeSession && ctl.sessionCtx.Session != nil {
 			ctl.interruptErr = ctl.sessionCtx.Session.Close()
 			return
 		}
@@ -605,9 +643,15 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 	defer func() {
 		if err := recover(); err != nil {
 			xl.Errorf("panic error: %v", err)
-			xl.Errorf(string(debug.Stack()))
+			xl.Errorf("%s", debug.Stack())
 		}
 	}()
+
+	ctl.lifecycleMu.Lock()
+	ctl.activeWorkConnRequests++
+	ctl.lifecycleMu.Unlock()
+	var replace bool
+	defer func() { ctl.finishWorkConnRequest(replace || err != nil) }()
 
 	var ok bool
 	// get a work connection from the pool
@@ -618,8 +662,14 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 			return
 		}
 		xl.Debugf("get work connection from pool")
+		// Replace a consumed spare, but let surplus late arrivals drain.
+		if len(ctl.workConnCh) < ctl.poolCount {
+			replace = true
+			_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
+		}
 	default:
-		// no work connections available in the poll, send message to frpc to get more
+		// A miss already requests its own connection. Asking again on success
+		// would create one extra spare per concurrent miss.
 		if err := ctl.msgDispatcher.Send(&msg.ReqWorkConn{}); err != nil {
 			return nil, fmt.Errorf("control is already closed")
 		}
@@ -628,35 +678,107 @@ func (ctl *Control) GetWorkConn() (workConn *proxy.WorkConn, err error) {
 		case workConn, ok = <-ctl.workConnCh:
 			if !ok {
 				err = pkgerr.ErrCtlClosed
-				xl.Warnf("no work connections available, %v", err)
 				return
 			}
 
 		case <-time.After(time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second):
 			err = fmt.Errorf("timeout trying to get work connection")
-			xl.Warnf("%v", err)
 			return
 		}
 	}
 
-	// When we get a work connection from pool, replace it with a new one.
-	_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
 	return
 }
 
-func (ctl *Control) heartbeatWorker() {
-	if ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout <= 0 {
+// A failed client dial has no reply. Check the idle reserve once after
+// allowing userConnTimeout for startup, replacements or late replies.
+// Successful misses alone must not keep pushing the deadline into the future.
+func (ctl *Control) finishWorkConnRequest(expectReply bool) {
+	ctl.lifecycleMu.Lock()
+	defer ctl.lifecycleMu.Unlock()
+	ctl.activeWorkConnRequests--
+	delay := time.Duration(ctl.sessionCtx.ServerCfg.UserConnTimeout) * time.Second
+	if ctl.state != controlStateRunning || ctl.poolCount == 0 || delay <= 0 {
+		return
+	}
+	if expectReply || ctl.refillAfter.IsZero() {
+		ctl.refillAfter = time.Now().Add(delay)
+	}
+	ctl.scheduleWorkConnCheckLocked()
+}
+
+func (ctl *Control) scheduleWorkConnCheckLocked() {
+	if ctl.state == controlStateRunning && !ctl.refillAfter.IsZero() &&
+		ctl.activeWorkConnRequests == 0 && ctl.refillTimer == nil && len(ctl.workConnCh) < ctl.poolCount {
+		ctl.refillTimer = time.AfterFunc(time.Until(ctl.refillAfter), ctl.checkWorkConnPool)
+	}
+}
+
+func (ctl *Control) checkWorkConnPool() {
+	ctl.lifecycleMu.Lock()
+	if ctl.state != controlStateRunning || ctl.activeWorkConnRequests != 0 {
+		ctl.refillTimer = nil
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	if delay := time.Until(ctl.refillAfter); delay > 0 {
+		ctl.refillTimer.Reset(delay)
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	ctl.refillTimer = nil
+	ctl.refillAfter = time.Time{}
+	// A late original batch may still arrive. Bound the speculative
+	// top-up by the channel's existing headroom.
+	missing := min(ctl.poolCount-len(ctl.workConnCh), workConnPoolCapacityOffset)
+	// Enqueueing may block. Do not start a second check or hold the lock
+	// while sending, and never retry this repair without new activity.
+	ctl.activeWorkConnRequests++
+	ctl.lifecycleMu.Unlock()
+	ctl.requestWorkConns(missing)
+	ctl.lifecycleMu.Lock()
+	ctl.activeWorkConnRequests--
+	// Only intervening requests can have set a new deadline.
+	ctl.scheduleWorkConnCheckLocked()
+	ctl.lifecycleMu.Unlock()
+}
+
+func (ctl *Control) requestWorkConns(n int) {
+	for range n {
+		if err := ctl.msgDispatcher.Send(&msg.ReqWorkConn{}); err != nil {
+			return
+		}
+	}
+}
+
+func (ctl *Control) recordPing() {
+	ctl.lastPing.Store(time.Since(ctl.heartbeatBase).Nanoseconds())
+}
+
+func (ctl *Control) heartbeatRemaining(timeout time.Duration) time.Duration {
+	// A concurrent Ping can be newer than the time sampled here.
+	elapsed := time.Since(ctl.heartbeatBase) - time.Duration(ctl.lastPing.Load())
+	return timeout - max(elapsed, 0)
+}
+
+func (ctl *Control) checkHeartbeat(timeout time.Duration) {
+	ctl.lifecycleMu.Lock()
+	if ctl.state != controlStateRunning {
+		ctl.lifecycleMu.Unlock()
+		return
+	}
+	if remaining := ctl.heartbeatRemaining(timeout); remaining > 0 {
+		ctl.heartbeatTimer.Reset(remaining)
+		ctl.lifecycleMu.Unlock()
 		return
 	}
 
+	// Claim the timeout under lifecycleMu, then release it before logging.
+	ctl.stopRunningLocked()
+	ctl.lifecycleMu.Unlock()
 	xl := ctl.xl
-	wait.Until(func() {
-		if time.Since(ctl.lastPing.Load().(time.Time)) > time.Duration(ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout)*time.Second {
-			xl.Warnf("heartbeat timeout")
-			_ = ctl.Close()
-			return
-		}
-	}, time.Second, ctl.doneCh)
+	xl.Warnf("heartbeat timeout")
+	_ = ctl.Close()
 }
 
 // block until Control closed
@@ -683,8 +805,9 @@ func (ctl *Control) closeProxy(pxy proxy.Proxy) {
 			ProxyName: pxy.GetName(),
 		},
 	}
+	// Disconnect and replacement must leave the notification alive until service shutdown.
 	go func() {
-		_ = ctl.sessionCtx.PluginManager.CloseProxy(notifyContent)
+		_ = ctl.sessionCtx.PluginManager.CloseProxy(ctl.serviceCtx, notifyContent)
 	}()
 }
 
@@ -692,22 +815,22 @@ func (ctl *Control) worker() {
 	xl := ctl.xl
 	ctl.serverMetrics.NewClient()
 
-	go ctl.heartbeatWorker()
 	go ctl.msgDispatcher.Run()
 	go func() {
-		for i := 0; i < ctl.poolCount; i++ {
-			// Ignore the error: it means this control is already closing.
-			_ = ctl.msgDispatcher.Send(&msg.ReqWorkConn{})
-		}
+		defer ctl.finishWorkConnRequest(true)
+		ctl.requestWorkConns(ctl.poolCount)
 	}()
 
 	<-ctl.msgDispatcher.Done()
 	ctl.lifecycleMu.Lock()
+	if ctl.refillTimer != nil {
+		ctl.refillTimer.Stop()
+	}
 	if ctl.state == controlStateRunning {
-		ctl.state = controlStateClosing
+		ctl.stopRunningLocked()
 	}
 	ctl.lifecycleMu.Unlock()
-	_ = ctl.interruptReadAndClose()
+	_ = ctl.interruptReadAndClose(true)
 
 	ctl.mu.Lock()
 	close(ctl.workConnCh)
@@ -750,7 +873,10 @@ func (ctl *Control) handleNewProxy(m msg.Message) {
 		NewProxy: *inMsg,
 	}
 	var remoteAddr string
-	retContent, err := ctl.sessionCtx.PluginManager.NewProxy(content)
+	retContent, err := ctl.sessionCtx.PluginManager.NewProxy(ctl.ctx, content)
+	if ctl.ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		inMsg = &retContent.NewProxy
 		remoteAddr, err = ctl.RegisterProxy(inMsg)
@@ -784,10 +910,16 @@ func (ctl *Control) handlePing(m msg.Message) {
 		User: ctl.loginUserInfo(),
 		Ping: *inMsg,
 	}
-	retContent, err := ctl.sessionCtx.PluginManager.Ping(content)
+	retContent, err := ctl.sessionCtx.PluginManager.Ping(ctl.ctx, content)
+	if ctl.ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		inMsg = &retContent.Ping
-		err = ctl.sessionCtx.AuthVerifier.VerifyPing(inMsg)
+		err = ctl.sessionCtx.AuthVerifier.VerifyPing(ctl.ctx, inMsg)
+		if ctl.ctx.Err() != nil {
+			return
+		}
 	}
 	if err != nil {
 		xl.Warnf("received invalid ping: %v", err)
@@ -796,7 +928,7 @@ func (ctl *Control) handlePing(m msg.Message) {
 		})
 		return
 	}
-	ctl.lastPing.Store(time.Now())
+	ctl.recordPing()
 	xl.Debugf("receive heartbeat")
 	_ = ctl.msgDispatcher.Send(&msg.Pong{})
 }
@@ -849,6 +981,7 @@ func (ctl *Control) RegisterProxy(pxyMsg *msg.NewProxy) (remoteAddr string, err 
 		Configurer:         pxyConf,
 		ServerCfg:          ctl.sessionCtx.ServerCfg,
 		EncryptionKey:      ctl.sessionCtx.EncryptionKey,
+		EncryptionBlock:    ctl.sessionCtx.EncryptionBlock,
 		WireProtocol:       ctl.sessionCtx.WireProtocol,
 		UDPPacketCodec:     ctl.sessionCtx.UDPPacketCodec,
 	})

@@ -42,113 +42,88 @@ type typedEnvelope struct {
 }
 
 func DecodeProxyConfigurerJSON(b []byte, options DecodeOptions) (ProxyConfigurer, error) {
-	if isJSONNull(b) {
-		return nil, errors.New("type is required")
-	}
-
-	var env typedEnvelope
-	if err := jsonx.Unmarshal(b, &env); err != nil {
-		return nil, err
-	}
-
-	configurer := NewProxyConfigurerByType(ProxyType(env.Type))
-	if configurer == nil {
-		return nil, fmt.Errorf("unknown proxy type: %s", env.Type)
-	}
-	if err := decodeJSONWithOptions(b, configurer, options); err != nil {
-		return nil, fmt.Errorf("unmarshal ProxyConfig error: %v", err)
-	}
-
-	if len(env.Plugin) > 0 && !isJSONNull(env.Plugin) {
-		plugin, err := DecodeClientPluginOptionsJSON(env.Plugin, options)
-		if err != nil {
-			return nil, fmt.Errorf("unmarshal proxy plugin error: %v", err)
-		}
-		configurer.GetBaseConfig().Plugin = plugin
-	}
-	return configurer, nil
+	return decodeConfigurerJSON(b, options, "proxy", "ProxyConfig",
+		NewProxyConfigurerByType, DecodeClientPluginOptionsJSON,
+		func(c ProxyConfigurer, p TypedClientPluginOptions) { c.GetBaseConfig().Plugin = p })
 }
 
 func DecodeVisitorConfigurerJSON(b []byte, options DecodeOptions) (VisitorConfigurer, error) {
+	return decodeConfigurerJSON(b, options, "visitor", "VisitorConfig",
+		NewVisitorConfigurerByType, DecodeVisitorPluginOptionsJSON,
+		func(c VisitorConfigurer, p TypedVisitorPluginOptions) { c.GetBaseConfig().Plugin = p })
+}
+
+func decodeConfigurerJSON[K ~string, C comparable, P any](
+	b []byte, options DecodeOptions, kind, configName string,
+	newConfigurer func(K) C,
+	decodePlugin func([]byte, DecodeOptions) (P, error),
+	setPlugin func(C, P),
+) (C, error) {
+	var zero C
 	if isJSONNull(b) {
-		return nil, errors.New("type is required")
+		return zero, errors.New("type is required")
 	}
 
 	var env typedEnvelope
 	if err := jsonx.Unmarshal(b, &env); err != nil {
-		return nil, err
+		return zero, err
 	}
 
-	configurer := NewVisitorConfigurerByType(VisitorType(env.Type))
-	if configurer == nil {
-		return nil, fmt.Errorf("unknown visitor type: %s", env.Type)
+	configurer := newConfigurer(K(env.Type))
+	if configurer == zero {
+		return zero, fmt.Errorf("unknown %s type: %s", kind, env.Type)
 	}
 	if err := decodeJSONWithOptions(b, configurer, options); err != nil {
-		return nil, fmt.Errorf("unmarshal VisitorConfig error: %v", err)
+		return zero, fmt.Errorf("unmarshal %s error: %v", configName, err)
 	}
 
-	if len(env.Plugin) > 0 && !isJSONNull(env.Plugin) {
-		plugin, err := DecodeVisitorPluginOptionsJSON(env.Plugin, options)
+	if !isJSONNull(env.Plugin) {
+		plugin, err := decodePlugin(env.Plugin, options)
 		if err != nil {
-			return nil, fmt.Errorf("unmarshal visitor plugin error: %v", err)
+			return zero, fmt.Errorf("unmarshal %s plugin error: %v", kind, err)
 		}
-		configurer.GetBaseConfig().Plugin = plugin
+		setPlugin(configurer, plugin)
 	}
 	return configurer, nil
 }
 
 func DecodeClientPluginOptionsJSON(b []byte, options DecodeOptions) (TypedClientPluginOptions, error) {
-	if isJSONNull(b) {
-		return TypedClientPluginOptions{}, nil
-	}
-
-	var env typedEnvelope
-	if err := jsonx.Unmarshal(b, &env); err != nil {
-		return TypedClientPluginOptions{}, err
-	}
-	if env.Type == "" {
-		return TypedClientPluginOptions{}, errors.New("plugin type is empty")
-	}
-
-	v, ok := clientPluginOptionsTypeMap[env.Type]
-	if !ok {
-		return TypedClientPluginOptions{}, fmt.Errorf("unknown plugin type: %s", env.Type)
-	}
-	optionsStruct := reflect.New(v).Interface().(ClientPluginOptions)
-	if err := decodeJSONWithOptions(b, optionsStruct, options); err != nil {
-		return TypedClientPluginOptions{}, fmt.Errorf("unmarshal ClientPluginOptions error: %v", err)
-	}
-	return TypedClientPluginOptions{
-		Type:                env.Type,
-		ClientPluginOptions: optionsStruct,
-	}, nil
+	typ, plugin, err := decodePluginOptionsJSON[ClientPluginOptions](
+		b, options, "plugin", "ClientPluginOptions", clientPluginOptionsTypeMap)
+	return TypedClientPluginOptions{Type: typ, ClientPluginOptions: plugin}, err
 }
 
 func DecodeVisitorPluginOptionsJSON(b []byte, options DecodeOptions) (TypedVisitorPluginOptions, error) {
+	typ, plugin, err := decodePluginOptionsJSON[VisitorPluginOptions](
+		b, options, "visitor plugin", "VisitorPluginOptions", visitorPluginOptionsTypeMap)
+	return TypedVisitorPluginOptions{Type: typ, VisitorPluginOptions: plugin}, err
+}
+
+func decodePluginOptionsJSON[T any](
+	b []byte, options DecodeOptions, kind, optionsName string, types map[string]reflect.Type,
+) (string, T, error) {
+	var zero T
 	if isJSONNull(b) {
-		return TypedVisitorPluginOptions{}, nil
+		return "", zero, nil
 	}
 
 	var env typedEnvelope
 	if err := jsonx.Unmarshal(b, &env); err != nil {
-		return TypedVisitorPluginOptions{}, err
+		return "", zero, err
 	}
 	if env.Type == "" {
-		return TypedVisitorPluginOptions{}, errors.New("visitor plugin type is empty")
+		return "", zero, fmt.Errorf("%s type is empty", kind)
 	}
 
-	v, ok := visitorPluginOptionsTypeMap[env.Type]
+	v, ok := types[env.Type]
 	if !ok {
-		return TypedVisitorPluginOptions{}, fmt.Errorf("unknown visitor plugin type: %s", env.Type)
+		return "", zero, fmt.Errorf("unknown %s type: %s", kind, env.Type)
 	}
-	optionsStruct := reflect.New(v).Interface().(VisitorPluginOptions)
-	if err := decodeJSONWithOptions(b, optionsStruct, options); err != nil {
-		return TypedVisitorPluginOptions{}, fmt.Errorf("unmarshal VisitorPluginOptions error: %v", err)
+	plugin := reflect.New(v).Interface().(T)
+	if err := decodeJSONWithOptions(b, plugin, options); err != nil {
+		return "", zero, fmt.Errorf("unmarshal %s error: %v", optionsName, err)
 	}
-	return TypedVisitorPluginOptions{
-		Type:                 env.Type,
-		VisitorPluginOptions: optionsStruct,
-	}, nil
+	return env.Type, plugin, nil
 }
 
 func DecodeClientConfigJSON(b []byte, options DecodeOptions) (ClientConfig, error) {
@@ -163,33 +138,36 @@ func DecodeClientConfigJSON(b []byte, options DecodeOptions) (ClientConfig, erro
 		return ClientConfig{}, err
 	}
 
-	cfg := ClientConfig{
-		ClientCommonConfig: raw.ClientCommonConfig,
-		Proxies:            make([]TypedProxyConfig, 0, len(raw.Proxies)),
-		Visitors:           make([]TypedVisitorConfig, 0, len(raw.Visitors)),
-	}
-
-	for i, proxyData := range raw.Proxies {
-		proxyCfg, err := DecodeProxyConfigurerJSON(proxyData, options)
-		if err != nil {
-			return ClientConfig{}, fmt.Errorf("decode proxy at index %d: %w", i, err)
-		}
-		cfg.Proxies = append(cfg.Proxies, TypedProxyConfig{
-			Type:            proxyCfg.GetBaseConfig().Type,
-			ProxyConfigurer: proxyCfg,
+	cfg := ClientConfig{ClientCommonConfig: raw.ClientCommonConfig}
+	var err error
+	cfg.Proxies, err = decodeConfigurers(raw.Proxies, options, "proxy", DecodeProxyConfigurerJSON,
+		func(c ProxyConfigurer) TypedProxyConfig {
+			return TypedProxyConfig{Type: c.GetBaseConfig().Type, ProxyConfigurer: c}
 		})
+	if err != nil {
+		return ClientConfig{}, err
 	}
-
-	for i, visitorData := range raw.Visitors {
-		visitorCfg, err := DecodeVisitorConfigurerJSON(visitorData, options)
-		if err != nil {
-			return ClientConfig{}, fmt.Errorf("decode visitor at index %d: %w", i, err)
-		}
-		cfg.Visitors = append(cfg.Visitors, TypedVisitorConfig{
-			Type:              visitorCfg.GetBaseConfig().Type,
-			VisitorConfigurer: visitorCfg,
+	cfg.Visitors, err = decodeConfigurers(raw.Visitors, options, "visitor", DecodeVisitorConfigurerJSON,
+		func(c VisitorConfigurer) TypedVisitorConfig {
+			return TypedVisitorConfig{Type: c.GetBaseConfig().Type, VisitorConfigurer: c}
 		})
+	if err != nil {
+		return ClientConfig{}, err
 	}
-
 	return cfg, nil
+}
+
+func decodeConfigurers[C, T any](
+	items []jsonx.RawMessage, options DecodeOptions, kind string,
+	decode func([]byte, DecodeOptions) (C, error), wrap func(C) T,
+) ([]T, error) {
+	configs := make([]T, len(items))
+	for i, data := range items {
+		c, err := decode(data, options)
+		if err != nil {
+			return nil, fmt.Errorf("decode %s at index %d: %w", kind, i, err)
+		}
+		configs[i] = wrap(c)
+	}
+	return configs, nil
 }

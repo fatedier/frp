@@ -12,7 +12,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/framework/consts"
 )
 
-var _ = ginkgo.Describe("[Feature: Annotations]", func() {
+var _ = ginkgo.Describe("[Feature: Annotations]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("Set Proxy Annotations", func() {

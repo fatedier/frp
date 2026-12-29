@@ -86,7 +86,7 @@ func (l *Logger) AddPrefix(prefix LogPrefix) *Logger {
 	return l
 }
 
-// The caller must hold l.mu or exclusively own an unpublished logger.
+// The caller must hold l.mu.
 func (l *Logger) renderPrefixString() {
 	slices.SortStableFunc(l.prefixes, func(a, b LogPrefix) int {
 		return cmp.Compare(a.Priority, b.Priority)
@@ -102,8 +102,8 @@ func (l *Logger) Spawn() *Logger {
 	nl := New()
 	l.mu.Lock()
 	nl.prefixes = append(nl.prefixes, l.prefixes...)
+	nl.prefixString.Store(l.prefixString.Load())
 	l.mu.Unlock()
-	nl.renderPrefixString()
 	return nl
 }
 
@@ -112,6 +112,14 @@ func (l *Logger) getPrefixString() string {
 		return *prefix
 	}
 	return ""
+}
+
+func (l *Logger) IsDebugEnabled() bool {
+	return log.IsLevelEnabled(log.DebugLevel)
+}
+
+func (l *Logger) IsTraceEnabled() bool {
+	return log.IsLevelEnabled(log.TraceLevel)
 }
 
 func (l *Logger) Errorf(format string, v ...any) {

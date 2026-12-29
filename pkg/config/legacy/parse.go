@@ -79,12 +79,13 @@ func getIncludeContents(paths []string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		pattern := filepath.Base(path)
 		for _, fi := range files {
 			if fi.IsDir() {
 				continue
 			}
-			absFile := filepath.Join(absDir, fi.Name())
-			if matched, _ := filepath.Match(filepath.Join(absDir, filepath.Base(path)), absFile); matched {
+			if matched, _ := filepath.Match(pattern, fi.Name()); matched {
+				absFile := filepath.Join(absDir, fi.Name())
 				tmpContent, err := GetRenderedConfFromFile(absFile)
 				if err != nil {
 					return nil, fmt.Errorf("render extra config %s error: %v", absFile, err)

@@ -193,3 +193,33 @@ func TestHandleVisitorSessionPathWrongSignKeyForAllowedUser(t *testing.T) {
 	controller, sidCh := newTestController(t, []string{testAllowedUser})
 	requireRejection(t, controller, sidCh, testAllowedUser, false, testSignatureErr)
 }
+
+func TestHandleVisitorReturnsWhenClientCloses(t *testing.T) {
+	controller, _ := newTestController(t, []string{"*"})
+	sender := newCaptureMessageSender()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		controller.HandleVisitor(newVisitorMessage(t, true), transport.NewMessageTransporter(sender), testAllowedUser)
+	}()
+
+	// The session is stored right before the visitor waits for the client to take the sid.
+	require.Eventually(t, func() bool {
+		controller.mu.RLock()
+		defer controller.mu.RUnlock()
+		return len(controller.sessions) == 1
+	}, time.Second, time.Millisecond)
+	controller.CloseClient(testProxyName)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("HandleVisitor is still blocked after the client was closed")
+	}
+	require.Empty(t, controller.sessions)
+	resp, ok := (<-sender.messages).(*msg.NatHoleResp)
+	require.True(t, ok)
+	require.Equal(t, "visitor-transaction", resp.TransactionID)
+	require.Equal(t, "xtcp server for [alice.secret] is closed", resp.Error)
+}

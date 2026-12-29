@@ -15,24 +15,29 @@
 package proxy
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"reflect"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/fatedier/golib/errors"
-	libio "github.com/fatedier/golib/io"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/udp"
-	"github.com/fatedier/frp/pkg/util/limit"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/server/metrics"
 )
+
+const (
+	udpMetricsFlushBytes = 64 * 1024
+	udpReadTimeout       = 60 * time.Second
+	udpDeadlineRefresh   = 10 * time.Second
+)
+
+var udpMetricsFlushInterval = time.Second
 
 func init() {
 	RegisterProxyFactory(reflect.TypeFor[*v1.UDPProxyConfig](), NewUDPProxy)
@@ -47,20 +52,27 @@ type UDPProxy struct {
 	// udpConn is the listener of udp packages
 	udpConn *net.UDPConn
 
-	// there are always only one workConn at the same time
-	// get another one if it closed
-	workConn net.Conn
+	workConn *udpWorkConn
 
-	// sendCh is used for sending packages to workConn
-	sendCh chan *msg.UDPPacket
-
-	// readCh is used for reading packages from workConn
-	readCh chan *msg.UDPPacket
-
-	// checkCloseCh is used for watching if workConn is closed
-	checkCloseCh chan int
+	// Shared across work connection rotations.
+	sendQ, readQ *udp.PacketQueue
 
 	isClosed bool
+}
+
+type udpWorkConn struct {
+	conn net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *udpWorkConn) stop() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+		// A graceful close can leave a yamux read or a flow-controlled QUIC write blocked.
+		_ = c.conn.SetDeadline(time.Unix(1, 0))
+	})
 }
 
 func NewUDPProxy(baseProxy *BaseProxy) Proxy {
@@ -103,152 +115,227 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 	xl.Infof("udp proxy listen port [%d]", pxy.cfg.RemotePort)
 
 	pxy.udpConn = udpConn
-	pxy.sendCh = make(chan *msg.UDPPacket, 1024)
-	pxy.readCh = make(chan *msg.UDPPacket, 1024)
-	pxy.checkCloseCh = make(chan int)
-
-	// read message from workConn, if it returns any error, notify proxy to start a new workConn
-	workConnReaderFn := func(payloadConn *msg.Conn) {
-		for {
-			var (
-				rawMsg msg.Message
-				errRet error
-			)
-			xl.Tracef("loop waiting message from udp workConn")
-			// client will send heartbeat in workConn for keeping alive
-			_ = payloadConn.SetReadDeadline(time.Now().Add(time.Duration(60) * time.Second))
-			if rawMsg, errRet = payloadConn.ReadMsg(); errRet != nil {
-				xl.Warnf("read from workConn for udp error: %v", errRet)
-				_ = payloadConn.Close()
-				// notify proxy to start a new work connection
-				// ignore error here, it means the proxy is closed
-				_ = errors.PanicToError(func() {
-					pxy.checkCloseCh <- 1
-				})
-				return
-			}
-			if err := payloadConn.SetReadDeadline(time.Time{}); err != nil {
-				xl.Warnf("set read deadline error: %v", err)
-			}
-			switch m := rawMsg.(type) {
-			case *msg.Ping:
-				xl.Tracef("udp work conn get ping message")
-				continue
-			case *msg.UDPPacket:
-				if errRet := errors.PanicToError(func() {
-					xl.Tracef("get udp message from workConn, len: %d", len(m.Content))
-					pxy.readCh <- m
-					metrics.Server.AddTrafficOut(
-						pxy.GetName(),
-						pxy.GetConfigurer().GetBaseConfig().Type,
-						int64(len(m.Content)),
-					)
-				}); errRet != nil {
-					_ = payloadConn.Close()
-					xl.Infof("reader goroutine for udp work connection closed")
-					return
-				}
-			}
-		}
-	}
-
-	// send message to workConn
-	workConnSenderFn := func(payloadConn *msg.Conn, ctx context.Context) {
-		var errRet error
-		for {
-			select {
-			case udpMsg, ok := <-pxy.sendCh:
-				if !ok {
-					xl.Infof("sender goroutine for udp work connection closed")
-					return
-				}
-				if errRet = payloadConn.WriteMsg(udpMsg); errRet != nil {
-					xl.Infof("sender goroutine for udp work connection closed: %v", errRet)
-					_ = payloadConn.Close()
-					return
-				}
-				xl.Tracef("send message to udp workConn, len: %d", len(udpMsg.Content))
-				metrics.Server.AddTrafficIn(
-					pxy.GetName(),
-					pxy.GetConfigurer().GetBaseConfig().Type,
-					int64(len(udpMsg.Content)),
-				)
-				continue
-			case <-ctx.Done():
-				xl.Infof("sender goroutine for udp work connection closed")
-				return
-			}
-		}
-	}
+	pxy.sendQ = udp.NewPacketQueue(1024)
+	pxy.readQ = udp.NewPacketQueue(1024)
 
 	go func() {
 		// Sleep a while for waiting control send the NewProxyResp to client.
 		time.Sleep(500 * time.Millisecond)
 		for {
+			pxy.mu.RLock()
+			closed := pxy.isClosed
+			pxy.mu.RUnlock()
+			if closed {
+				return
+			}
 			workConn, err := pxy.GetWorkConnFromPool(nil, nil)
 			if err != nil {
 				time.Sleep(1 * time.Second)
-				// check if proxy is closed
-				select {
-				case _, ok := <-pxy.checkCloseCh:
-					if !ok {
-						return
-					}
-				default:
-				}
 				continue
 			}
-			// close the old workConn and replace it with a new one
-			if pxy.workConn != nil {
-				pxy.workConn.Close()
-			}
-
-			var rwc io.ReadWriteCloser = workConn
-			if pxy.cfg.Transport.UseEncryption {
-				rwc, err = libio.WithEncryption(rwc, pxy.encryptionKey)
-				if err != nil {
-					xl.Errorf("create encryption stream error: %v", err)
-					workConn.Close()
-					continue
-				}
-			}
-			if pxy.cfg.Transport.UseCompression {
-				rwc = libio.WithCompression(rwc)
-			}
-
-			if pxy.GetLimiter() != nil {
-				rwc = libio.WrapReadWriteCloser(limit.NewReader(rwc, pxy.GetLimiter()), limit.NewWriter(rwc, pxy.GetLimiter()), rwc.Close)
-			}
-
-			pxy.workConn = netpkg.WrapReadWriteCloserToConn(rwc, workConn)
-			// Plain UDP payload follows the negotiated wire protocol for message framing.
-			payloadRW, err := msg.NewUDPPacketReadWriter(pxy.workConn, pxy.wireProtocol, pxy.udpPacketCodec)
+			workConn, err = pxy.wrapWorkConn(workConn)
 			if err != nil {
-				xl.Errorf("create UDP packet read writer: %v", err)
-				pxy.workConn.Close()
+				xl.Errorf("wrap work connection: %v", err)
 				continue
 			}
-			payloadConn := msg.NewConn(pxy.workConn, payloadRW)
-			ctx, cancel := context.WithCancel(context.Background())
-			go workConnReaderFn(payloadConn)
-			go workConnSenderFn(payloadConn, ctx)
-			_, ok := <-pxy.checkCloseCh
-			cancel()
-			if !ok {
-				return
-			}
+
+			pxy.runWorkConn(workConn)
 		}
 	}()
 
-	// Read from user connections and send wrapped udp message to sendCh (forwarded by workConn).
-	// Client will transfor udp message to local udp service and waiting for response for a while.
-	// Response will be wrapped to be forwarded by work connection to server.
-	// Close readCh and sendCh at the end.
 	go func() {
-		udp.ForwardUserConn(udpConn, pxy.readCh, pxy.sendCh, int(pxy.serverCfg.UDPPacketSize))
+		udp.ForwardUserConnQueue(udpConn, pxy.readQ, pxy.sendQ, int(pxy.serverCfg.UDPPacketSize))
 		pxy.Close()
 	}()
 	return remoteAddr, nil
+}
+
+func (pxy *UDPProxy) runWorkConn(workConn net.Conn) {
+	xl := pxy.xl
+	writer := udp.NewCoalesceWriter(workConn)
+	payloadRW, err := msg.NewUDPPacketReadWriter(writer, pxy.wireProtocol, pxy.udpPacketCodec)
+	if err != nil {
+		xl.Errorf("create UDP packet read writer: %v", err)
+		_ = workConn.Close()
+		return
+	}
+
+	pxy.mu.Lock()
+	if pxy.isClosed {
+		pxy.mu.Unlock()
+		_ = workConn.Close()
+		return
+	}
+	old := pxy.workConn
+	current := &udpWorkConn{conn: workConn, done: make(chan struct{})}
+	pxy.workConn = current
+	pxy.mu.Unlock()
+	if old != nil {
+		old.stop()
+	}
+
+	name := pxy.GetName()
+	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
+	payloadConn := msg.NewConn(workConn, payloadRW)
+
+	var pendingIn, pendingOut atomic.Int64
+	flushIn := func() {
+		if n := pendingIn.Swap(0); n > 0 {
+			metrics.Server.AddTrafficIn(name, proxyType, n)
+		}
+	}
+	flushOut := func() {
+		if n := pendingOut.Swap(0); n > 0 {
+			metrics.Server.AddTrafficOut(name, proxyType, n)
+		}
+	}
+
+	// Start the timer on demand so blocked writes cannot delay a flush.
+	var (
+		flushMu    sync.Mutex
+		flushTimer *time.Timer
+		flushDone  bool
+		flushWG    sync.WaitGroup
+	)
+	flushFn := func() {
+		defer flushWG.Done()
+		flushIn()
+		flushOut()
+
+		// A packet may have arrived after its counter was swapped.
+		flushMu.Lock()
+		if !flushDone && (pendingIn.Load() > 0 || pendingOut.Load() > 0) {
+			flushWG.Add(1)
+			flushTimer.Reset(udpMetricsFlushInterval)
+		} else {
+			flushTimer = nil
+		}
+		flushMu.Unlock()
+	}
+	scheduleFlush := func() {
+		flushMu.Lock()
+		if !flushDone && flushTimer == nil {
+			flushWG.Add(1)
+			flushTimer = time.AfterFunc(udpMetricsFlushInterval, flushFn)
+		}
+		flushMu.Unlock()
+	}
+	addPending := func(pending *atomic.Int64, n int64, flush func()) {
+		if n <= 0 {
+			return
+		}
+		total := pending.Add(n)
+		if total >= udpMetricsFlushBytes {
+			flush()
+		} else if total == n {
+			scheduleFlush()
+		}
+	}
+	stopFlush := func() {
+		flushMu.Lock()
+		flushDone = true
+		if flushTimer != nil && flushTimer.Stop() {
+			flushTimer = nil
+			flushWG.Done()
+		}
+		flushMu.Unlock()
+		flushWG.Wait()
+		flushIn()
+		flushOut()
+	}
+
+	isCloseError := func(err error) bool {
+		select {
+		case <-current.done:
+			return true
+		default:
+			return errors.Is(err, net.ErrClosed)
+		}
+	}
+
+	workConnReaderFn := func() {
+		var lastRefresh time.Time
+		for {
+			if time.Since(lastRefresh) >= udpDeadlineRefresh {
+				lastRefresh = time.Now()
+				_ = payloadConn.SetReadDeadline(lastRefresh.Add(udpReadTimeout))
+				select {
+				case <-current.done:
+					return
+				default:
+				}
+			}
+			var pktLen int
+			enqueued, err := pxy.readQ.Enqueue(current.done, func(dst *msg.UDPPacket) (bool, error) {
+				rawMsg, err := payloadConn.ReadUDPMsg(dst)
+				if err != nil {
+					return false, err
+				}
+				switch m := rawMsg.(type) {
+				case *msg.Ping:
+					if xl.IsTraceEnabled() {
+						xl.Tracef("udp work conn get ping message")
+					}
+				case *msg.UDPPacket:
+					if m != dst {
+						*dst = *m
+					}
+					pktLen = len(dst.Content)
+					if xl.IsTraceEnabled() {
+						xl.Tracef("get udp message from workConn, len: %d", pktLen)
+					}
+					return true, nil
+				}
+				return false, nil
+			})
+			if err != nil {
+				if !isCloseError(err) && !errors.Is(err, io.EOF) {
+					xl.Warnf("read from workConn for udp error: %v", err)
+				}
+				return
+			}
+			if enqueued {
+				addPending(&pendingOut, int64(pktLen), flushOut)
+			} else {
+				select {
+				case <-current.done:
+					return
+				default:
+				}
+			}
+		}
+	}
+
+	workConnSenderFn := func() {
+		defer current.stop()
+		writer.OnFlush = func(n int64) { addPending(&pendingIn, n, flushIn) }
+		writePacket := func(pkt *msg.UDPPacket) error {
+			if xl.IsTraceEnabled() {
+				xl.Tracef("send message to udp workConn, len: %d", len(pkt.Content))
+			}
+			return payloadConn.WriteMsg(pkt)
+		}
+		for {
+			ok, err := pxy.sendQ.ConsumeBatch(current.done, udp.DefaultMaxBatchPackets, func(pkts []*msg.UDPPacket) error {
+				return writer.WriteBatch(pkts, writePacket)
+			})
+			if err != nil && !isCloseError(err) {
+				xl.Warnf("write to workConn for udp error: %v", err)
+			}
+			if !ok || err != nil {
+				return
+			}
+		}
+	}
+
+	// Drain both counters after the reader and sender have stopped.
+	var sender sync.WaitGroup
+	sender.Go(workConnSenderFn)
+	workConnReaderFn()
+	current.stop()
+	sender.Wait()
+	stopFlush()
+	xl.Debugf("udp work connection closed")
 }
 
 func (pxy *UDPProxy) Close() {
@@ -259,14 +346,9 @@ func (pxy *UDPProxy) Close() {
 
 		pxy.BaseProxy.Close()
 		if pxy.workConn != nil {
-			pxy.workConn.Close()
+			pxy.workConn.stop()
 		}
 		pxy.udpConn.Close()
-
-		// all channels only closed here
-		close(pxy.checkCloseCh)
-		close(pxy.readCh)
-		close(pxy.sendCh)
+		pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 	}
-	pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 }

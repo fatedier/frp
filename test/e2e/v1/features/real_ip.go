@@ -20,7 +20,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/rpc"
 )
 
-var _ = ginkgo.Describe("[Feature: Real IP]", func() {
+var _ = ginkgo.Describe("[Feature: Real IP]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("HTTP X-forwarded-For", func() {

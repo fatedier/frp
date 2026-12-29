@@ -44,10 +44,13 @@ func NewManager() *Manager {
 	}
 }
 
-func newPluginRequestContext() (context.Context, *xlog.Logger) {
+func newPluginRequestContext(ctx context.Context) (context.Context, *xlog.Logger) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reqid, _ := util.RandID()
-	xl := xlog.New().AppendPrefix("reqid: " + reqid)
-	ctx := xlog.NewContext(context.Background(), xl)
+	xl := xlog.FromContextSafe(ctx).Spawn().AppendPrefix("reqid: " + reqid)
+	ctx = xlog.NewContext(ctx, xl)
 	return NewReqidContext(ctx, reqid), xl
 }
 
@@ -68,6 +71,7 @@ func logPluginError(xl *xlog.Logger, p Plugin, op string, err error, mode plugin
 }
 
 func handleMutableContent[T any](
+	ctx context.Context,
 	plugins []Plugin,
 	op string,
 	content *T,
@@ -77,18 +81,9 @@ func handleMutableContent[T any](
 		return content, nil
 	}
 
-	var (
-		res = &Response{
-			Reject:   false,
-			Unchange: true,
-		}
-		retContent any
-		err        error
-	)
-	ctx, xl := newPluginRequestContext()
-
+	ctx, xl := newPluginRequestContext(ctx)
 	for _, p := range plugins {
-		res, retContent, err = p.Handle(ctx, op, *content)
+		res, retContent, err := p.Handle(ctx, op, *content)
 		if err != nil {
 			logPluginError(xl, p, op, err, logMode)
 			return nil, errors.New("send " + op + " request to plugin error")
@@ -126,21 +121,21 @@ func (m *Manager) Register(p Plugin) {
 	}
 }
 
-func (m *Manager) Login(content *LoginContent) (*LoginContent, error) {
-	return handleMutableContent(m.loginPlugins, OpLogin, content, pluginErrorLogWarn)
+func (m *Manager) Login(ctx context.Context, content *LoginContent) (*LoginContent, error) {
+	return handleMutableContent(ctx, m.loginPlugins, OpLogin, content, pluginErrorLogWarn)
 }
 
-func (m *Manager) NewProxy(content *NewProxyContent) (*NewProxyContent, error) {
-	return handleMutableContent(m.newProxyPlugins, OpNewProxy, content, pluginErrorLogWarn)
+func (m *Manager) NewProxy(ctx context.Context, content *NewProxyContent) (*NewProxyContent, error) {
+	return handleMutableContent(ctx, m.newProxyPlugins, OpNewProxy, content, pluginErrorLogWarn)
 }
 
-func (m *Manager) CloseProxy(content *CloseProxyContent) error {
+func (m *Manager) CloseProxy(ctx context.Context, content *CloseProxyContent) error {
 	if len(m.closeProxyPlugins) == 0 {
 		return nil
 	}
 
 	errs := make([]string, 0)
-	ctx, xl := newPluginRequestContext()
+	ctx, xl := newPluginRequestContext(ctx)
 
 	for _, p := range m.closeProxyPlugins {
 		_, _, err := p.Handle(ctx, OpCloseProxy, *content)
@@ -156,15 +151,15 @@ func (m *Manager) CloseProxy(content *CloseProxyContent) error {
 	return nil
 }
 
-func (m *Manager) Ping(content *PingContent) (*PingContent, error) {
-	return handleMutableContent(m.pingPlugins, OpPing, content, pluginErrorLogWarn)
+func (m *Manager) Ping(ctx context.Context, content *PingContent) (*PingContent, error) {
+	return handleMutableContent(ctx, m.pingPlugins, OpPing, content, pluginErrorLogWarn)
 }
 
-func (m *Manager) NewWorkConn(content *NewWorkConnContent) (*NewWorkConnContent, error) {
-	return handleMutableContent(m.newWorkConnPlugins, OpNewWorkConn, content, pluginErrorLogWarn)
+func (m *Manager) NewWorkConn(ctx context.Context, content *NewWorkConnContent) (*NewWorkConnContent, error) {
+	return handleMutableContent(ctx, m.newWorkConnPlugins, OpNewWorkConn, content, pluginErrorLogWarn)
 }
 
-func (m *Manager) NewUserConn(content *NewUserConnContent) (*NewUserConnContent, error) {
+func (m *Manager) NewUserConn(ctx context.Context, content *NewUserConnContent) (*NewUserConnContent, error) {
 	// Preserve the pre-refactor log level for NewUserConn plugin errors.
-	return handleMutableContent(m.newUserConnPlugins, OpNewUserConn, content, pluginErrorLogInfo)
+	return handleMutableContent(ctx, m.newUserConnPlugins, OpNewUserConn, content, pluginErrorLogInfo)
 }

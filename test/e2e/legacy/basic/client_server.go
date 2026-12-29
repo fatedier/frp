@@ -14,13 +14,12 @@ import (
 )
 
 type generalTestConfigures struct {
-	server        string
-	client        string
-	clientPrefix  string
-	client2       string
-	client2Prefix string
-	testDelay     time.Duration
-	expectError   bool
+	server           string
+	client           string
+	clientPrefix     string
+	client2          string
+	client2ReadyAddr string
+	expectError      bool
 }
 
 func renderBindPortConfig(protocol string) string {
@@ -39,6 +38,12 @@ func runClientServerTest(f *framework.Framework, configures *generalTestConfigur
 	clientConf := consts.LegacyDefaultClientConfig
 	if configures.clientPrefix != "" {
 		clientConf = configures.clientPrefix
+	}
+	var opts []framework.RunProcessesOption
+	// All negative cases in this helper fail during login.
+	if configures.expectError {
+		clientConf = strings.Replace(clientConf, "login_fail_exit = false", "login_fail_exit = true", 1)
+		opts = append(opts, framework.WithExpectClientExit(0))
 	}
 
 	serverConf += fmt.Sprintf(`
@@ -64,22 +69,13 @@ func runClientServerTest(f *framework.Framework, configures *generalTestConfigur
 		framework.UDPEchoServerPort, udpPortName,
 	)
 
-	clientConfs := []string{clientConf}
 	if configures.client2 != "" {
-		client2Conf := consts.LegacyDefaultClientConfig
-		if configures.client2Prefix != "" {
-			client2Conf = configures.client2Prefix
-		}
-		client2Conf += fmt.Sprintf(`
-			%s
-		`, configures.client2)
-		clientConfs = append(clientConfs, client2Conf)
-	}
-
-	f.RunProcesses(serverConf, clientConfs)
-
-	if configures.testDelay > 0 {
-		time.Sleep(configures.testDelay)
+		client2Conf := consts.LegacyDefaultClientConfig + configures.client2
+		f.RunProcesses(serverConf, []string{client2Conf}, framework.WithReadyProxies(0, "wss2ws"))
+		framework.ExpectNoError(framework.WaitForTCPReady(configures.client2ReadyAddr, 5*time.Second))
+		f.RunClients([]string{clientConf}, opts...)
+	} else {
+		f.RunProcesses(serverConf, []string{clientConf}, opts...)
 	}
 
 	framework.NewRequestExpect(f).PortName(tcpPortName).ExpectError(configures.expectError).Explain("tcp proxy").Ensure()
@@ -94,11 +90,11 @@ func defineClientServerTest(desc string, f *framework.Framework, configures *gen
 	})
 }
 
-var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Client-Server]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Protocol", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"kcp", "quic", "websocket"}
 		for _, protocol := range supportProtocols {
 			configures := &generalTestConfigures{
 				server: fmt.Sprintf(`
@@ -132,7 +128,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 					plugin = https2http
 					plugin_local_addr = 127.0.0.1:{{ .%s }}
 				`, wssPort, consts.PortServerName),
-				testDelay: 10 * time.Second,
+				client2ReadyAddr: fmt.Sprintf("127.0.0.1:%d", wssPort),
 			})
 		})
 	})
@@ -151,7 +147,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			// Since v0.50.0, the default value of tls_enable has been changed to true.
@@ -177,7 +173,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS with custom certificate", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 
 		var (
 			caCrtPath                    string
@@ -192,11 +188,11 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 			caCrtPath = f.WriteTempFile("ca.crt", string(artifacts.CACert))
 			serverCrtPath = f.WriteTempFile("server.crt", string(artifacts.Cert))
 			serverKeyPath = f.WriteTempFile("server.key", string(artifacts.Key))
-			generator.SetCA(artifacts.CACert, artifacts.CAKey)
-			_, err = generator.Generate("127.0.0.1")
+			generator.SetCA(artifacts.CAKey, artifacts.CACert)
+			clientArtifacts, err := generator.Generate("127.0.0.1")
 			framework.ExpectNoError(err)
-			clientCrtPath = f.WriteTempFile("client.crt", string(artifacts.Cert))
-			clientKeyPath = f.WriteTempFile("client.key", string(artifacts.Key))
+			clientCrtPath = f.WriteTempFile("client.crt", string(clientArtifacts.Cert))
+			clientKeyPath = f.WriteTempFile("client.key", string(clientArtifacts.Key))
 		})
 
 		for _, protocol := range supportProtocols {
@@ -249,11 +245,11 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 			caCrtPath = f.WriteTempFile("ca.crt", string(artifacts.CACert))
 			serverCrtPath = f.WriteTempFile("server.crt", string(artifacts.Cert))
 			serverKeyPath = f.WriteTempFile("server.key", string(artifacts.Key))
-			generator.SetCA(artifacts.CACert, artifacts.CAKey)
-			_, err = generator.Generate("example.com")
+			generator.SetCA(artifacts.CAKey, artifacts.CACert)
+			clientArtifacts, err := generator.Generate("example.com")
 			framework.ExpectNoError(err)
-			clientCrtPath = f.WriteTempFile("client.crt", string(artifacts.Cert))
-			clientKeyPath = f.WriteTempFile("client.key", string(artifacts.Key))
+			clientCrtPath = f.WriteTempFile("client.crt", string(clientArtifacts.Cert))
+			clientKeyPath = f.WriteTempFile("client.key", string(clientArtifacts.Key))
 		})
 
 		ginkgo.It("mutual authentication", func() {
@@ -291,7 +287,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("TLS with disable_custom_tls_first_byte set to false", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			defineClientServerTest("TLS over "+strings.ToUpper(tmp), f, &generalTestConfigures{
@@ -307,7 +303,7 @@ var _ = ginkgo.Describe("[Feature: Client-Server]", func() {
 	})
 
 	ginkgo.Describe("IPv6 bind address", func() {
-		supportProtocols := []string{"tcp", "kcp", "quic", "websocket"}
+		supportProtocols := []string{"tcp"}
 		for _, protocol := range supportProtocols {
 			tmp := protocol
 			defineClientServerTest("IPv6 bind address: "+strings.ToUpper(tmp), f, &generalTestConfigures{

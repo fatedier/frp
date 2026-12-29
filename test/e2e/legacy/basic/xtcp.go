@@ -12,7 +12,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: XTCP]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: XTCP]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("Fallback To STCP", func() {

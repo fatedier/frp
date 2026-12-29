@@ -19,10 +19,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	libcrypto "github.com/fatedier/golib/crypto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
@@ -30,6 +33,7 @@ import (
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
 type testConnector struct {
@@ -60,6 +64,154 @@ func (c *trackingConn) Close() error {
 	return c.Conn.Close()
 }
 
+type handshakeDeadlineConn struct {
+	net.Conn
+	writeDeadlines []time.Time
+	readDeadlines  []time.Time
+	writeErr       error
+}
+
+func (c *handshakeDeadlineConn) SetWriteDeadline(d time.Time) error {
+	c.writeDeadlines = append(c.writeDeadlines, d)
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func (c *handshakeDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.readDeadlines = append(c.readDeadlines, d)
+	return c.Conn.SetReadDeadline(d)
+}
+
+func (c *handshakeDeadlineConn) SetDeadline(d time.Time) error {
+	c.readDeadlines = append(c.readDeadlines, d)
+	c.writeDeadlines = append(c.writeDeadlines, d)
+	return c.Conn.SetDeadline(d)
+}
+
+func (c *handshakeDeadlineConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.writeErr = err
+	return n, err
+}
+
+func TestHandshakeWriteDeadline(t *testing.T) {
+	for _, path := range []string{"magic", "work", "login-v1", "login-v2"} {
+		for _, tc := range []struct {
+			name    string
+			timeout int64
+			block   bool
+		}{
+			{"blocked", 1, true},
+			{"cleared", 1, false},
+			{"zero", 0, false},
+			{"negative", -1, false},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					testHandshakeWriteDeadline(t, path, tc.timeout, tc.block)
+				})
+			})
+		}
+	}
+}
+
+func testHandshakeWriteDeadline(t *testing.T, path string, seconds int64, block bool) {
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	conn := &handshakeDeadlineConn{Conn: raw}
+	connector := &testConnector{conn: conn}
+	d := newTestControlSessionDialer(t, wire.ProtocolV1, connector, nil)
+	d.common.Transport.DialServerTimeout = seconds
+	timeout := time.Duration(seconds) * time.Second
+	start := time.Now()
+	done := make(chan error, 1)
+	switch path {
+	case "magic":
+		go func() {
+			_, err := newMessageConnector(connector, wire.ProtocolV2, timeout).Connect()
+			done <- err
+		}()
+	case "work":
+		ctl := &Control{
+			xl: xlog.FromContextSafe(t.Context()),
+			sessionCtx: &SessionContext{
+				Common:    d.common,
+				Auth:      d.auth,
+				Connector: newMessageConnector(connector, wire.ProtocolV1, timeout),
+			},
+		}
+		go func() {
+			ctl.handleReqWorkConn(&msg.ReqWorkConn{})
+			done <- conn.writeErr
+		}()
+	case "login-v1", "login-v2":
+		if path == "login-v2" {
+			d.common.Transport.WireProtocol = wire.ProtocolV2
+		}
+		go func() {
+			_, err := d.exchangeLogin(conn, &msg.Login{})
+			done <- err
+		}()
+	}
+
+	var wantWrites []time.Time
+	if timeout > 0 {
+		wantWrites = []time.Time{start.Add(timeout), {}}
+	}
+	if block {
+		time.Sleep(timeout)
+		synctest.Wait()
+		require.Len(t, done, 1)
+		require.ErrorIs(t, <-done, os.ErrDeadlineExceeded)
+		require.Equal(t, wantWrites, conn.writeDeadlines)
+		require.Empty(t, conn.readDeadlines)
+		return
+	}
+
+	if path == "magic" || path == "login-v2" {
+		magic := make([]byte, len(wire.MagicV2))
+		_, err := io.ReadFull(peer, magic)
+		require.NoError(t, err)
+		require.Equal(t, wire.MagicV2, string(magic))
+	}
+	switch path {
+	case "work":
+		require.NoError(t, msg.ReadMsgInto(peer, &msg.NewWorkConn{}))
+	case "login-v1":
+		require.NoError(t, msg.ReadMsgInto(peer, &msg.Login{}))
+	case "login-v2":
+		// Both remaining writes must share the deadline set before the magic.
+		synctest.Wait()
+		if timeout > 0 {
+			require.Equal(t, wantWrites[:1], conn.writeDeadlines)
+		}
+		wc := wire.NewConn(peer)
+		require.NoError(t, wc.ReadJSONFrame(wire.FrameTypeClientHello, &wire.ClientHello{}))
+		synctest.Wait()
+		if timeout > 0 {
+			require.Equal(t, wantWrites[:1], conn.writeDeadlines)
+		}
+		require.NoError(t, msg.NewV2ReadWriterWithConn(wc).ReadMsgInto(&msg.Login{}))
+	}
+
+	// Inspect the deadline while the client is still waiting for the reply.
+	synctest.Wait()
+	require.Equal(t, wantWrites, conn.writeDeadlines)
+	switch path {
+	case "work":
+		time.Sleep(time.Minute)
+		require.NoError(t, msg.WriteMsg(peer, &msg.StartWorkConn{Error: "stop"}))
+		require.NoError(t, <-done)
+		require.Empty(t, conn.readDeadlines)
+	case "login-v1", "login-v2":
+		require.NoError(t, peer.Close())
+		require.ErrorIs(t, <-done, io.EOF)
+		require.Equal(t, []time.Time{start.Add(10 * time.Second), {}}, conn.readDeadlines)
+	case "magic":
+		require.NoError(t, <-done)
+	}
+}
+
 func newTestControlSessionDialer(t *testing.T, protocol string, connector Connector, clientSpec *msg.ClientSpec) *controlSessionDialer {
 	t.Helper()
 
@@ -67,6 +219,8 @@ func newTestControlSessionDialer(t *testing.T, protocol string, connector Connec
 		Method: v1.AuthMethodToken,
 		Token:  "token",
 	})
+	require.NoError(t, err)
+	block, err := libcrypto.NewBlock(authRuntime.EncryptionKey())
 	require.NoError(t, err)
 
 	return &controlSessionDialer{
@@ -79,6 +233,7 @@ func newTestControlSessionDialer(t *testing.T, protocol string, connector Connec
 			},
 		},
 		auth:       authRuntime,
+		encBlock:   block,
 		clientSpec: clientSpec,
 		connectorCreator: func(context.Context, *v1.ClientCommonConfig) Connector {
 			return connector
@@ -117,6 +272,7 @@ func TestControlSessionDialerDialV1(t *testing.T) {
 	defer sessionCtx.Connector.Close()
 
 	require.Equal(t, "run-v1", sessionCtx.RunID)
+	require.Same(t, dialer.encBlock, sessionCtx.EncryptionBlock)
 	require.Empty(t, sessionCtx.UDPPacketCodec)
 	require.NotNil(t, sessionCtx.Conn)
 	require.NotNil(t, sessionCtx.Connector)

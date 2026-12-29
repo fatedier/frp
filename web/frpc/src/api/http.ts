@@ -1,13 +1,49 @@
 // http.ts - Base HTTP client
 
-class HTTPError extends Error {
+export class HTTPError extends Error {
   status: number
   statusText: string
 
   constructor(status: number, statusText: string, message?: string) {
     super(message || statusText)
+    this.name = 'HTTPError'
     this.status = status
     this.statusText = statusText
+  }
+}
+
+const MAX_ERROR_MESSAGE_LENGTH = 200
+
+function parseErrorMessage(rawText: string, status: number): string {
+  const fallback = `HTTP ${status}`
+  const trimmed = rawText.trim()
+  if (!trimmed) {
+    return fallback
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>
+      const msgCandidate =
+        typeof record.Msg === 'string' && record.Msg.trim() !== ''
+          ? record.Msg.trim()
+          : typeof record.msg === 'string' && record.msg.trim() !== ''
+            ? record.msg.trim()
+            : ''
+      if (msgCandidate) {
+        return msgCandidate
+      }
+    }
+    return fallback
+  } catch {
+    if (trimmed.startsWith('<')) {
+      return fallback
+    }
+    if (trimmed.length > MAX_ERROR_MESSAGE_LENGTH) {
+      return `${trimmed.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3)}...`
+    }
+    return trimmed
   }
 }
 
@@ -19,10 +55,18 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(url, { ...defaultOptions, ...options })
 
   if (!response.ok) {
+    let rawText = ''
+    try {
+      if (typeof response.text === 'function') {
+        rawText = await response.text()
+      }
+    } catch {
+      rawText = ''
+    }
     throw new HTTPError(
       response.status,
       response.statusText,
-      `HTTP ${response.status}`,
+      parseErrorMessage(rawText, response.status),
     )
   }
 

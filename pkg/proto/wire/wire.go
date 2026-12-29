@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync"
 
 	libnet "github.com/fatedier/golib/net"
 )
@@ -30,6 +31,8 @@ const (
 	ProtocolV2 = "v2"
 
 	WireVersionV2 = 2
+
+	FrameHeaderSize = 8
 
 	FrameTypeClientHello uint16 = 1
 	FrameTypeServerHello uint16 = 2
@@ -51,6 +54,7 @@ type Frame struct {
 type Conn struct {
 	rw                  io.ReadWriter
 	maxFramePayloadSize uint32
+	readHeader          [FrameHeaderSize]byte
 }
 
 func NewConn(rw io.ReadWriter) *Conn {
@@ -60,49 +64,89 @@ func NewConn(rw io.ReadWriter) *Conn {
 	}
 }
 
+// ReadFrame reads a header and payload sequentially from the stream.
+// Calls on the same Conn must be serialized, but may run concurrently
+// with WriteFrame if the underlying stream supports concurrent reads and writes.
 func (c *Conn) ReadFrame() (*Frame, error) {
-	header := make([]byte, 8)
-	if _, err := io.ReadFull(c.rw, header); err != nil {
+	frame, _, err := c.ReadFrameInto([]byte{})
+	if err != nil {
 		return nil, err
 	}
+	return &frame, nil
+}
 
-	frameType := binary.BigEndian.Uint16(header[0:2])
-	flags := binary.BigEndian.Uint16(header[2:4])
-	length := binary.BigEndian.Uint32(header[4:8])
+// ReadFrameInto returns a frame whose payload aliases the returned buffer.
+// Serialize reads as for ReadFrame and finish using the payload before reusing the buffer.
+func (c *Conn) ReadFrameInto(buf []byte) (Frame, []byte, error) {
+	frameType, flags, length, err := c.readFrameHeader()
+	if err != nil {
+		return Frame{}, buf, err
+	}
+	if cap(buf) < int(length) {
+		buf = make([]byte, length)
+	}
+	payload := buf[:length:length]
+	if _, err := io.ReadFull(c.rw, payload); err != nil {
+		return Frame{}, buf, err
+	}
+	return Frame{Type: frameType, Flags: flags, Payload: payload}, buf, nil
+}
+
+func (c *Conn) readFrameHeader() (frameType uint16, flags uint16, length uint32, err error) {
+	header := c.readHeader[:]
+	if _, err = io.ReadFull(c.rw, header); err != nil {
+		return 0, 0, 0, err
+	}
+	frameType = binary.BigEndian.Uint16(header[0:2])
+	flags = binary.BigEndian.Uint16(header[2:4])
+	length = binary.BigEndian.Uint32(header[4:8])
 	if flags != 0 {
-		return nil, fmt.Errorf("unsupported frame flags: %d", flags)
+		return 0, 0, 0, fmt.Errorf("unsupported frame flags: %d", flags)
 	}
 	if length > c.maxFramePayloadSize {
-		return nil, fmt.Errorf("frame payload length %d exceeds limit %d", length, c.maxFramePayloadSize)
+		return 0, 0, 0, fmt.Errorf("frame payload length %d exceeds limit %d", length, c.maxFramePayloadSize)
 	}
-
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(c.rw, payload); err != nil {
-		return nil, err
-	}
-	return &Frame{
-		Type:    frameType,
-		Flags:   flags,
-		Payload: payload,
-	}, nil
+	return frameType, flags, length, nil
 }
+
+var frameWritePool = sync.Pool{New: func() any { return new([]byte) }}
 
 func (c *Conn) WriteFrame(f *Frame) error {
 	if f.Flags != 0 {
 		return fmt.Errorf("unsupported frame flags: %d", f.Flags)
 	}
-	if len(f.Payload) > int(c.maxFramePayloadSize) {
-		return fmt.Errorf("frame payload length %d exceeds limit %d", len(f.Payload), c.maxFramePayloadSize)
-	}
+	return c.writeFrame(f.Type, f.Payload, nil)
+}
 
-	header := make([]byte, 8)
-	binary.BigEndian.PutUint16(header[0:2], f.Type)
-	binary.BigEndian.PutUint16(header[2:4], f.Flags)
-	binary.BigEndian.PutUint32(header[4:8], uint32(len(f.Payload)))
-	if _, err := c.rw.Write(header); err != nil {
-		return err
+// WriteFrameWithHeadroom overwrites the first FrameHeaderSize bytes of buf
+// with a frame header (flags set to zero) and writes the entire buffer.
+func (c *Conn) WriteFrameWithHeadroom(frameType uint16, buf []byte) error {
+	if len(buf) < FrameHeaderSize {
+		return fmt.Errorf("frame buffer too short: %d", len(buf))
 	}
-	_, err := c.rw.Write(f.Payload)
+	return c.writeFrame(frameType, buf[FrameHeaderSize:], buf)
+}
+
+// If buf is non-nil, payload already occupies buf[FrameHeaderSize:].
+func (c *Conn) writeFrame(frameType uint16, payload, buf []byte) error {
+	if len(payload) > int(c.maxFramePayloadSize) {
+		return fmt.Errorf("frame payload length %d exceeds limit %d", len(payload), c.maxFramePayloadSize)
+	}
+	if buf == nil {
+		// The payload limit bounds each borrowed buffer. io.Writer must not retain it.
+		scratch := frameWritePool.Get().(*[]byte)
+		defer frameWritePool.Put(scratch)
+		size := FrameHeaderSize + len(payload)
+		if cap(*scratch) < size {
+			*scratch = make([]byte, size)
+		}
+		buf = (*scratch)[:size:size]
+		copy(buf[FrameHeaderSize:], payload)
+	}
+	binary.BigEndian.PutUint16(buf[0:2], frameType)
+	binary.BigEndian.PutUint16(buf[2:4], 0)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(payload)))
+	_, err := c.rw.Write(buf)
 	return err
 }
 

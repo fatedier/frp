@@ -16,6 +16,7 @@ package http
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/fatedier/frp/pkg/util/log"
 )
@@ -32,9 +33,14 @@ func (rw *responseWriter) WriteHeader(code int) {
 
 func NewRequestLogger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Infof("http request: [%s]", r.URL.Path)
+		path := r.URL.Path
+		if path == "/metrics" || path == "/favicon.ico" || strings.HasPrefix(path, "/static/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		rw := &responseWriter{ResponseWriter: w, code: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		log.Infof("http response [%s]: code [%d]", r.URL.Path, rw.code)
+		log.Infof("http request [%s %s]: code [%d]", r.Method, path, rw.code)
 	})
 }

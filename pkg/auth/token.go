@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -22,6 +23,12 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/util/util"
+)
+
+var (
+	_ Setter          = (*TokenAuthSetterVerifier)(nil)
+	_ Verifier        = (*TokenAuthSetterVerifier)(nil)
+	_ SessionVerifier = (*TokenAuthSetterVerifier)(nil)
 )
 
 type TokenAuthSetterVerifier struct {
@@ -61,14 +68,14 @@ func (auth *TokenAuthSetterVerifier) SetNewWorkConn(newWorkConnMsg *msg.NewWorkC
 	return nil
 }
 
-func (auth *TokenAuthSetterVerifier) VerifyLogin(m *msg.Login) error {
+func (auth *TokenAuthSetterVerifier) VerifyLogin(_ context.Context, m *msg.Login) (SessionVerifier, error) {
 	if !util.ConstantTimeEqString(util.GetAuthKey(auth.token, m.Timestamp), m.PrivilegeKey) {
-		return fmt.Errorf("token in login doesn't match token from configuration")
+		return nil, fmt.Errorf("token in login doesn't match token from configuration")
 	}
-	return nil
+	return auth, nil
 }
 
-func (auth *TokenAuthSetterVerifier) VerifyPing(m *msg.Ping) error {
+func (auth *TokenAuthSetterVerifier) VerifyPing(_ context.Context, m *msg.Ping) error {
 	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeHeartBeats) {
 		return nil
 	}
@@ -79,7 +86,7 @@ func (auth *TokenAuthSetterVerifier) VerifyPing(m *msg.Ping) error {
 	return nil
 }
 
-func (auth *TokenAuthSetterVerifier) VerifyNewWorkConn(m *msg.NewWorkConn) error {
+func (auth *TokenAuthSetterVerifier) VerifyNewWorkConn(_ context.Context, m *msg.NewWorkConn) error {
 	if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
 		return nil
 	}

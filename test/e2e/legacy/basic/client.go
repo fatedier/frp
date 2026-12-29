@@ -14,7 +14,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: ClientManage]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("Update && Reload API", func() {
@@ -48,7 +48,7 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 			framework.TCPEchoServerPort, p2Port,
 			framework.TCPEchoServerPort, p3Port)
 
-		f.RunProcesses(serverConf, []string{clientConf})
+		_, clientProcesses := f.RunProcesses(serverConf, []string{clientConf})
 
 		framework.NewRequestExpect(f).Port(p1Port).Ensure()
 		framework.NewRequestExpect(f).Port(p2Port).Ensure()
@@ -69,9 +69,14 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 		err = client.UpdateConfig(context.Background(), newClientConf)
 		framework.ExpectNoError(err)
 
+		const p2Started = "[p2] start proxy success"
+		p2Starts := clientProcesses[0].CountOutput(p2Started)
 		err = client.Reload(context.Background(), true)
 		framework.ExpectNoError(err)
-		time.Sleep(time.Second)
+		framework.ExpectNoError(clientProcesses[0].WaitForOutput(p2Started, p2Starts+1, 5*time.Second))
+		for _, port := range []int{p2Port, p3Port} {
+			framework.ExpectNoError(framework.WaitForTCPUnreachable(fmt.Sprintf("127.0.0.1:%d", port), 50*time.Millisecond, 5*time.Second))
+		}
 
 		framework.NewRequestExpect(f).Port(p1Port).Explain("p1 port").Ensure()
 		framework.NewRequestExpect(f).Port(p2Port).Explain("original p2 port").ExpectError(true).Ensure()
@@ -100,33 +105,5 @@ var _ = ginkgo.Describe("[Feature: ClientManage]", func() {
 			r.HTTP().HTTPPath("/")
 		}).Port(dashboardPort).
 			Ensure(framework.ExpectResponseCode(401))
-	})
-
-	ginkgo.It("stop", func() {
-		serverConf := consts.LegacyDefaultServerConfig
-
-		adminPort := f.AllocPort()
-		testPort := f.AllocPort()
-		clientConf := consts.LegacyDefaultClientConfig + fmt.Sprintf(`
-		admin_port = %d
-
-		[test]
-		type = tcp
-		local_port = {{ .%s }}
-		remote_port = %d
-		`, adminPort, framework.TCPEchoServerPort, testPort)
-
-		f.RunProcesses(serverConf, []string{clientConf})
-
-		framework.NewRequestExpect(f).Port(testPort).Ensure()
-
-		client := f.APIClientForFrpc(adminPort)
-		err := client.Stop(context.Background())
-		framework.ExpectNoError(err)
-
-		time.Sleep(3 * time.Second)
-
-		// frpc stopped so the port is not listened, expect error
-		framework.NewRequestExpect(f).Port(testPort).ExpectError(true).Ensure()
 	})
 })

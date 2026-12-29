@@ -57,10 +57,11 @@ func NewStaticFilePlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 
 	router := mux.NewRouter()
 	router.Use(netpkg.NewHTTPAuthMiddleware(opts.HTTPUser, opts.HTTPPassword).SetAuthFailDelay(200 * time.Millisecond).Middleware)
-	router.PathPrefix(prefix).Handler(netpkg.MakeHTTPGzipHandler(http.StripPrefix(prefix, http.FileServer(http.Dir(opts.LocalPath))))).Methods("GET")
+	router.PathPrefix(prefix).Handler(netpkg.MakeHTTPGzipHandler(http.StripPrefix(prefix, http.FileServer(http.Dir(opts.LocalPath))))).Methods("GET", "HEAD")
 	sp.s = &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		_ = sp.s.Serve(listener)
@@ -69,8 +70,9 @@ func NewStaticFilePlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 }
 
 func (sp *StaticFilePlugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
-	wrapConn := netpkg.WrapReadWriteCloserToConn(connInfo.Conn, connInfo.UnderlyingConn)
-	_ = sp.l.PutConn(wrapConn)
+	if err := sp.l.PutConn(connInfo.Conn); err != nil {
+		_ = connInfo.Conn.Close()
+	}
 }
 
 func (sp *StaticFilePlugin) Name() string {

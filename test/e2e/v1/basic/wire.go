@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/onsi/ginkgo/v2"
 
@@ -14,7 +13,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/port"
 )
 
-var _ = ginkgo.Describe("[Feature: WireProtocol]", func() {
+var _ = ginkgo.Describe("[Feature: WireProtocol]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.It("v1 tcp and udp proxies", func() {
@@ -205,7 +204,7 @@ var _ = ginkgo.Describe("[Feature: WireProtocol]", func() {
 	})
 })
 
-var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", func() {
+var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	for _, tc := range []struct {
@@ -252,7 +251,7 @@ var _ = ginkgo.Describe("[Feature: BinaryUDPPacket]", func() {
 			type = "https2http"
 			localAddr = "127.0.0.1:{{ .%s }}"
 			`, wssPort, consts.PortServerName),
-			testDelay: 10 * time.Second,
+			client2ReadyAddr: fmt.Sprintf("127.0.0.1:%d", wssPort),
 		})
 	})
 

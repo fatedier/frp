@@ -15,6 +15,8 @@
 package transport
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -31,6 +33,27 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestNewServerTLSConfigRandomCertificate(t *testing.T) {
+	cfg, err := NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+	require.NoError(t, err)
+	require.IsType(t, &ecdsa.PublicKey{}, cert.PublicKey)
+	require.Equal(t, elliptic.P256(), cert.PublicKey.(*ecdsa.PublicKey).Curve)
+	require.Positive(t, cert.SerialNumber.Sign())
+	require.LessOrEqual(t, cert.SerialNumber.BitLen(), 128)
+	require.NoError(t, cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature))
+}
+
+func BenchmarkNewRandomTLSKeyPair(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := newRandomTLSKeyPair(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func newSelfSignedCert(t *testing.T, name string) (tls.Certificate, []byte) {
 	t.Helper()

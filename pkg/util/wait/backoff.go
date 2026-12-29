@@ -15,6 +15,7 @@
 package wait
 
 import (
+	"math"
 	"math/rand/v2"
 	"time"
 
@@ -35,13 +36,13 @@ type BackoffManager interface {
 
 type FastBackoffOptions struct {
 	Duration           time.Duration
-	Factor             float64
+	Factor             float64 // Non-positive factors leave the base unchanged.
 	Jitter             float64
-	MaxDuration        time.Duration
+	MaxDuration        time.Duration // Caps the base before jitter is applied.
 	InitDurationIfFail time.Duration
 
-	// If FastRetryCount > 0, then within the FastRetryWindow time window,
-	// the retry will be performed with a delay of FastRetryDelay for the first FastRetryCount calls.
+	// The first FastRetryCount failures in each window use FastRetryDelay.
+	// The first failure starts the window. A non-positive window never renews.
 	FastRetryCount  int
 	FastRetryDelay  time.Duration
 	FastRetryJitter float64
@@ -54,6 +55,8 @@ type fastBackoffImpl struct {
 
 	lastCalledTime      time.Time
 	consecutiveErrCount int
+	baseDuration        time.Duration
+	lastDelay           time.Duration
 
 	fastRetryCutoffTime     time.Time
 	countsInFastRetryWindow int
@@ -68,96 +71,120 @@ func newFastBackoffManagerWithClock(options FastBackoffOptions, clk clock.Passiv
 		clk = clock.RealClock{}
 	}
 	return &fastBackoffImpl{
-		options:                 options,
-		clock:                   clk,
-		countsInFastRetryWindow: 1,
+		options: options,
+		clock:   clk,
 	}
 }
 
 func (f *fastBackoffImpl) Backoff(previousDuration time.Duration, previousConditionError bool) time.Duration {
-	if f.lastCalledTime.IsZero() {
-		f.lastCalledTime = f.clock.Now()
-		return f.options.Duration
-	}
 	now := f.clock.Now()
 	f.lastCalledTime = now
 
-	if previousConditionError {
-		f.consecutiveErrCount++
-	} else {
+	if !previousConditionError {
 		f.consecutiveErrCount = 0
+		f.baseDuration = 0
+		f.lastDelay = 0
+		return f.options.Duration
 	}
+	f.consecutiveErrCount++
 
-	if f.options.FastRetryCount > 0 && previousConditionError {
-		f.countsInFastRetryWindow++
-		if f.countsInFastRetryWindow <= f.options.FastRetryCount {
-			return Jitter(f.options.FastRetryDelay, f.options.FastRetryJitter)
-		}
-		if now.After(f.fastRetryCutoffTime) {
-			// reset
+	if f.options.FastRetryCount > 0 {
+		if f.options.FastRetryWindow > 0 && !now.Before(f.fastRetryCutoffTime) {
 			f.fastRetryCutoffTime = now.Add(f.options.FastRetryWindow)
 			f.countsInFastRetryWindow = 0
 		}
+		if f.countsInFastRetryWindow < f.options.FastRetryCount {
+			f.countsInFastRetryWindow++
+			f.baseDuration = f.options.FastRetryDelay
+			f.lastDelay = Jitter(f.baseDuration, f.options.FastRetryJitter)
+			return f.lastDelay
+		}
 	}
 
-	if previousConditionError {
-		var duration time.Duration
-		if f.consecutiveErrCount == 1 {
-			duration = util.EmptyOr(f.options.InitDurationIfFail, previousDuration)
-		} else {
-			duration = previousDuration
-		}
-
-		duration = util.EmptyOr(duration, time.Second)
-		if f.options.Factor != 0 {
-			duration = time.Duration(float64(duration) * f.options.Factor)
-		}
-		if f.options.Jitter > 0 {
-			duration = Jitter(duration, f.options.Jitter)
-		}
-		if f.options.MaxDuration > 0 && duration > f.options.MaxDuration {
-			duration = f.options.MaxDuration
-		}
-		return duration
+	f.baseDuration = f.nextBaseDuration(previousDuration)
+	f.lastDelay = f.baseDuration
+	if f.options.Jitter > 0 {
+		f.lastDelay = Jitter(f.baseDuration, f.options.Jitter)
 	}
-	return f.options.Duration
+	return f.lastDelay
 }
 
-func BackoffUntil(f func() (bool, error), backoff BackoffManager, sliding bool, stopCh <-chan struct{}) {
-	var delay time.Duration
-	previousError := false
+func (f *fastBackoffImpl) nextBaseDuration(previousDuration time.Duration) time.Duration {
+	// BackoffUntil feeds back the jittered delay. Only a different, nonzero
+	// duration from a direct caller overrides the stored base during a retry.
+	base := f.baseDuration
+	if f.consecutiveErrCount == 1 {
+		base = util.EmptyOr(f.options.InitDurationIfFail, previousDuration)
+	} else if previousDuration != 0 && previousDuration != f.lastDelay {
+		base = previousDuration
+	}
+	base = util.EmptyOr(base, time.Second)
 
-	ticker := time.NewTicker(backoff.Backoff(delay, previousError))
-	defer ticker.Stop()
+	if factor := f.options.Factor; factor > 0 && factor != 1 {
+		scaled := float64(base) * factor
+		if scaled >= math.MaxInt64 {
+			base = math.MaxInt64
+		} else {
+			base = time.Duration(scaled)
+		}
+	}
+	if f.options.MaxDuration > 0 {
+		return min(base, f.options.MaxDuration)
+	}
+	return base
+}
+
+// BackoffUntil runs f until it reports done or stopCh closes. A sliding
+// interval starts after f returns. A non-sliding interval includes f's runtime.
+func BackoffUntil(f func() (bool, error), backoff BackoffManager, sliding bool, stopCh <-chan struct{}) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	var delay time.Duration
+	var previousError bool
+	startTimer := func() bool {
+		select {
+		case <-stopCh:
+			return false
+		default:
+		}
+
+		delay = backoff.Backoff(delay, previousError)
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
+		return true
+	}
 
 	for {
+		if !sliding && !startTimer() {
+			return
+		}
 		select {
 		case <-stopCh:
 			return
 		default:
 		}
 
-		if !sliding {
-			delay = backoff.Backoff(delay, previousError)
-		}
-
-		if done, err := f(); done {
+		done, err := f()
+		if done {
 			return
-		} else if err != nil {
-			previousError = true
-		} else {
-			previousError = false
 		}
+		previousError = err != nil
 
-		if sliding {
-			delay = backoff.Backoff(delay, previousError)
+		if sliding && !startTimer() {
+			return
 		}
-
-		ticker.Reset(delay)
 		select {
 		case <-stopCh:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -171,8 +198,11 @@ func Jitter(duration time.Duration, maxFactor float64) time.Duration {
 	if maxFactor <= 0.0 {
 		maxFactor = 1.0
 	}
-	wait := duration + time.Duration(rand.Float64()*maxFactor*float64(duration))
-	return wait
+	extra := rand.Float64() * maxFactor * float64(duration)
+	if duration > 0 && extra >= float64(math.MaxInt64-duration) {
+		return math.MaxInt64
+	}
+	return duration + time.Duration(extra)
 }
 
 func Until(f func(), period time.Duration, stopCh <-chan struct{}) {

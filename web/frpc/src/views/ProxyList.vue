@@ -67,12 +67,15 @@
 
       <!-- Store Tab List -->
       <div v-if="activeTab === 'store'" v-loading="proxyStore.storeLoading">
-        <div v-if="!proxyStore.storeEnabled" class="store-disabled">
+        <div
+          v-if="proxyStore.storeChecked && !proxyStore.storeEnabled"
+          class="store-disabled"
+        >
           <p>Store is not enabled. Add the following to your frpc configuration:</p>
           <pre class="config-hint">[store]
 path = "./frpc_store.json"</pre>
         </div>
-        <template v-else>
+        <template v-else-if="proxyStore.storeEnabled">
           <div v-if="filteredStoreProxies.length > 0" class="proxy-list">
             <ProxyCard
               v-for="p in filteredStoreProxies"
@@ -90,6 +93,10 @@ path = "./frpc_store.json"</pre>
             <p class="empty-hint">Click "New Proxy" to create one.</p>
           </div>
         </template>
+        <div v-else-if="!proxyStore.storeLoading" class="empty-state">
+          <p class="empty-text">Failed to load store proxies</p>
+          <p class="empty-hint">{{ proxyStore.storeError || 'Please try refreshing.' }}</p>
+        </div>
       </div>
     </div>
 
@@ -107,7 +114,7 @@ path = "./frpc_store.json"</pre>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive, onMounted } from 'vue'
+import { ref, computed, reactive, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search, Refresh } from '@element-plus/icons-vue'
@@ -118,7 +125,7 @@ import ProxyCard from '../components/ProxyCard.vue'
 import ConfirmDialog from '@shared/components/ConfirmDialog.vue'
 import { useProxyStore } from '../stores/proxy'
 import { useResponsive } from '../composables/useResponsive'
-import type { ProxyStatus } from '../types'
+import { normalizeProxyStatusGroup, type ProxyStatus } from '../types'
 
 const { isMobile } = useResponsive()
 
@@ -195,12 +202,14 @@ const storeTypeOptions = computed(() => {
     .map((t) => ({ label: t.toUpperCase(), value: t }))
 })
 
-// Filtered computeds — Status tab uses proxyStore.proxies (runtime only)
+// Filtered computeds - Status tab uses proxyStore.proxies (runtime only)
 const filteredStatus = computed(() => {
   let result = proxyStore.proxies as ProxyStatus[]
 
   if (statusFilter.value) {
-    result = result.filter((p) => p.status === statusFilter.value)
+    result = result.filter(
+      (p) => normalizeProxyStatusGroup(p.status) === statusFilter.value,
+    )
   }
 
   if (typeFilter.value) {
@@ -241,11 +250,27 @@ const filteredStoreProxies = computed(() => {
 })
 
 // Data fetching
-const refreshData = () => {
+const loadStatus = () => {
   proxyStore.fetchStatus().catch((err: any) => {
-    ElMessage.error('Failed to get status: ' + err.message)
+    ElMessage.error(
+      'Failed to get status: ' + (err?.message || 'Unknown error'),
+    )
   })
-  proxyStore.fetchStoreProxies()
+}
+
+const loadStoreProxies = () => {
+  proxyStore.fetchStoreProxies().catch((err: any) => {
+    ElMessage.error(
+      'Failed to load store proxies: ' + (err?.message || 'Unknown error'),
+    )
+  })
+}
+
+const refreshData = () => {
+  loadStatus()
+  if (activeTab.value === 'store') {
+    loadStoreProxies()
+  }
 }
 
 // Navigation
@@ -282,13 +307,19 @@ const doDelete = async () => {
     await proxyStore.deleteProxy(deleteDialog.name)
     ElMessage.success('Proxy deleted')
     deleteDialog.visible = false
-    proxyStore.fetchStatus()
+    loadStatus()
   } catch (err: any) {
     ElMessage.error('Delete failed: ' + (err.message || 'Unknown error'))
   } finally {
     deleteDialog.loading = false
   }
 }
+
+watch(activeTab, (tab) => {
+  if (tab === 'store') {
+    loadStoreProxies()
+  }
+})
 
 onMounted(() => {
   refreshData()

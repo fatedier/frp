@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"reflect"
@@ -40,8 +41,8 @@ type Manager struct {
 	closed bool
 	mu     sync.RWMutex
 
-	encryptionKey []byte
-	clientCfg     *v1.ClientCommonConfig
+	encryptionBlock cipher.Block
+	clientCfg       *v1.ClientCommonConfig
 
 	ctx            context.Context
 	udpPacketCodec string
@@ -50,20 +51,20 @@ type Manager struct {
 func NewManager(
 	ctx context.Context,
 	clientCfg *v1.ClientCommonConfig,
-	encryptionKey []byte,
+	encryptionBlock cipher.Block,
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
 	udpPacketCodec string,
 ) *Manager {
 	return &Manager{
-		proxies:        make(map[string]*Wrapper),
-		msgTransporter: msgTransporter,
-		vnetController: vnetController,
-		closed:         false,
-		encryptionKey:  encryptionKey,
-		clientCfg:      clientCfg,
-		ctx:            ctx,
-		udpPacketCodec: udpPacketCodec,
+		proxies:         make(map[string]*Wrapper),
+		msgTransporter:  msgTransporter,
+		vnetController:  vnetController,
+		closed:          false,
+		encryptionBlock: encryptionBlock,
+		clientCfg:       clientCfg,
+		ctx:             ctx,
+		udpPacketCodec:  udpPacketCodec,
 	}
 }
 
@@ -89,6 +90,10 @@ func (pm *Manager) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn, 
 func (pm *Manager) Close() {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
+	if pm.closed {
+		return
+	}
+	pm.closed = true
 	for _, pxy := range pm.proxies {
 		pxy.Stop()
 	}
@@ -151,7 +156,7 @@ func (pm *Manager) PreparePluginReload() func() {
 	targets := make([]target, 0, len(pm.proxies))
 	for _, pw := range pm.proxies {
 		pw.mu.RLock()
-		if pw.Phase == ProxyPhaseRunning {
+		if pw.Phase != ProxyPhaseClosed {
 			if p := pw.reloadablePluginLocked(); p != nil {
 				targets = append(targets, target{pw: pw, p: p})
 			}
@@ -162,7 +167,7 @@ func (pm *Manager) PreparePluginReload() func() {
 	return func() {
 		for _, t := range targets {
 			t.pw.mu.RLock()
-			current := t.pw.Phase == ProxyPhaseRunning && t.pw.reloadablePluginLocked() == t.p
+			current := t.pw.Phase != ProxyPhaseClosed && t.pw.reloadablePluginLocked() == t.p
 			t.pw.mu.RUnlock()
 			if !current {
 				continue
@@ -175,12 +180,16 @@ func (pm *Manager) PreparePluginReload() func() {
 }
 
 func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.closed {
+		return
+	}
+
 	xl := xlog.FromContextSafe(pm.ctx)
 	proxyCfgsMap := lo.KeyBy(proxyCfgs, func(c v1.ProxyConfigurer) string {
 		return c.GetBaseConfig().Name
 	})
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
 
 	delPxyNames := make([]string, 0)
 	for name, pxy := range pm.proxies {
@@ -204,7 +213,7 @@ func (pm *Manager) UpdateAll(proxyCfgs []v1.ProxyConfigurer) {
 	for _, cfg := range proxyCfgs {
 		name := cfg.GetBaseConfig().Name
 		if _, ok := pm.proxies[name]; !ok {
-			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionKey, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec)
+			pxy := NewWrapper(pm.ctx, cfg, pm.clientCfg, pm.encryptionBlock, pm.HandleEvent, pm.msgTransporter, pm.vnetController, pm.udpPacketCodec)
 			if pm.inWorkConnCallback != nil {
 				pxy.SetInWorkConnCallback(pm.inWorkConnCallback)
 			}

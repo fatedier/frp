@@ -52,6 +52,13 @@ type XTCPVisitor struct {
 }
 
 func (sv *XTCPVisitor) Run() (err error) {
+	if sv.cfg.BindPort > 0 {
+		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
+		if err != nil {
+			return
+		}
+	}
+
 	sv.ctx, sv.cancel = context.WithCancel(sv.ctx)
 
 	if sv.cfg.Protocol == "kcp" {
@@ -60,11 +67,7 @@ func (sv *XTCPVisitor) Run() (err error) {
 		sv.session = NewQUICTunnelSession(sv.clientCfg)
 	}
 
-	if sv.cfg.BindPort > 0 {
-		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
-		if err != nil {
-			return
-		}
+	if sv.l != nil {
 		go sv.acceptLoop(sv.l, "xtcp local", sv.handleConn)
 	}
 
@@ -99,12 +102,27 @@ func (sv *XTCPVisitor) processTunnelStartEvents() {
 		case <-sv.ctx.Done():
 			return
 		case <-sv.startTunnelCh:
-			start := time.Now()
-			sv.makeNatHole()
-			duration := time.Since(start)
-			// avoid too frequently
-			if duration < 10*time.Second {
-				time.Sleep(10*time.Second - duration)
+		}
+
+		// A start request may have waited through a successful attempt and its cooldown.
+		if sv.session.IsAlive() {
+			continue
+		}
+
+		start := time.Now()
+		sv.makeNatHole()
+		if sv.ctx.Err() != nil {
+			return
+		}
+
+		// Space the start of consecutive attempts at least 10 seconds apart.
+		if remaining := 10*time.Second - time.Since(start); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-sv.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 		}
 	}
@@ -115,23 +133,28 @@ func (sv *XTCPVisitor) keepTunnelOpenWorker() {
 	ticker := time.NewTicker(time.Duration(sv.cfg.MinRetryInterval) * time.Second)
 	defer ticker.Stop()
 
-	sv.startTunnelCh <- struct{}{}
+	select {
+	case <-sv.ctx.Done():
+		return
+	case sv.startTunnelCh <- struct{}{}:
+	}
 	for {
 		select {
 		case <-sv.ctx.Done():
 			return
 		case <-ticker.C:
-			xl.Debugf("keepTunnelOpenWorker try to check tunnel...")
-			conn, err := sv.getTunnelConn(sv.ctx)
-			if err != nil {
-				xl.Warnf("keepTunnelOpenWorker get tunnel connection error: %v", err)
-				_ = sv.retryLimiter.Wait(sv.ctx)
-				continue
-			}
+		}
+		if sv.session.IsAlive() {
 			xl.Debugf("keepTunnelOpenWorker check success")
-			if conn != nil {
-				conn.Close()
-			}
+			continue
+		}
+		// Request a rebuild now, then throttle subsequent retries.
+		select {
+		case sv.startTunnelCh <- struct{}{}:
+		default:
+		}
+		if err := sv.retryLimiter.Wait(sv.ctx); err != nil {
+			return
 		}
 	}
 }
@@ -165,7 +188,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 	}
 	tunnelConn, err := sv.openTunnel(ctx)
 	if err != nil {
-		xl.Errorf("open tunnel error: %v", err)
+		xl.Warnf("open tunnel error: %v", err)
 		tunnelErr = err
 
 		// no fallback, just return
@@ -175,23 +198,23 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 
 		xl.Debugf("try to transfer connection to visitor: %s", sv.cfg.FallbackTo)
 		if err := sv.helper.TransferConn(sv.cfg.FallbackTo, userConn); err != nil {
-			xl.Errorf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
+			xl.Warnf("transfer connection to visitor %s error: %v", sv.cfg.FallbackTo, err)
 			return
 		}
 		isConnTransferred = true
 		return
 	}
 
-	muxConnRWCloser, recycleFn, err := wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
+	muxConn, err := sv.wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
-		xl.Errorf("%v", err)
+		xl.Warnf("%v", err)
 		tunnelConn.Close()
 		tunnelErr = err
 		return
 	}
-	defer recycleFn()
+	defer muxConn.Close()
 
-	_, _, errs := libio.Join(userConn, muxConnRWCloser)
+	_, _, errs := libio.Join(userConn, muxConn)
 	xl.Debugf("join connections closed")
 	if len(errs) > 0 {
 		xl.Tracef("join connections errors: %v", errs)
@@ -199,47 +222,64 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 }
 
 // openTunnel will open a tunnel connection to the target server.
-func (sv *XTCPVisitor) openTunnel(ctx context.Context) (conn net.Conn, err error) {
+func (sv *XTCPVisitor) openTunnel(ctx context.Context) (net.Conn, error) {
 	xl := xlog.FromContextSafe(sv.ctx)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-sv.ctx.Done():
-			return nil, sv.ctx.Err()
-		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return nil, fmt.Errorf("open tunnel timeout")
-			}
-			return nil, ctx.Err()
-		case <-timer.C:
-			conn, err = sv.getTunnelConn(ctx)
-			if err != nil {
-				if !errors.Is(err, ErrNoTunnelSession) {
-					xl.Warnf("get tunnel connection error: %v", err)
-				}
-				timer.Reset(500 * time.Millisecond)
-				continue
-			}
+	for sv.ctx.Err() == nil && ctx.Err() == nil {
+		// Subscribe before OpenConn so a concurrent Init can't be missed.
+		changed := sv.session.Changed()
+		if changed == nil {
+			break
+		}
+		conn, err := sv.getTunnelConn(ctx)
+		if err == nil {
 			return conn, nil
 		}
+		if sv.ctx.Err() != nil || ctx.Err() != nil {
+			break
+		}
+
+		// Keep a start request pending during an attempt and its cooldown.
+		// A failed handle already signaled a change when it was detached.
+		var start chan<- struct{}
+		if errors.Is(err, ErrNoTunnelSession) {
+			start = sv.startTunnelCh
+		} else {
+			xl.Warnf("get tunnel connection error: %v", err)
+		}
+		select {
+		case <-sv.ctx.Done():
+		case <-ctx.Done():
+		case <-changed:
+		case start <- struct{}{}:
+		}
 	}
+	if err := sv.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("open tunnel timeout")
+		}
+		return nil, err
+	}
+	return nil, net.ErrClosed
 }
 
 func (sv *XTCPVisitor) getTunnelConn(ctx context.Context) (net.Conn, error) {
 	conn, err := sv.session.OpenConn(ctx)
-	if err == nil {
-		return conn, nil
+	if err == nil || sv.ctx.Err() != nil {
+		return conn, err
 	}
-	sv.session.Close()
 
-	select {
-	case sv.startTunnelCh <- struct{}{}:
-	default:
+	_, reset := err.(*tunnelResetError)
+	if reset || (errors.Is(err, ErrNoTunnelSession) && ctx.Err() == nil) {
+		select {
+		case sv.startTunnelCh <- struct{}{}:
+		default:
+		}
 	}
 	return nil, err
 }
@@ -272,7 +312,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
+	xl.Debugf("nathole prepare success, nat type: %s, behavior: %s, addresses: %v, assistedAddresses: %v",
 		prepareResult.NatType, prepareResult.Behavior, prepareResult.Addrs, prepareResult.AssistedAddrs)
 
 	listenConn := prepareResult.ListenConn
@@ -298,7 +338,7 @@ func (sv *XTCPVisitor) makeNatHole() {
 		return
 	}
 
-	xl.Infof("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
+	xl.Debugf("get natHoleRespMsg, sid [%s], protocol [%s], candidate address %v, assisted address %v, detectBehavior: %+v",
 		natHoleRespMsg.Sid, natHoleRespMsg.Protocol, natHoleRespMsg.CandidateAddrs,
 		natHoleRespMsg.AssistedAddrs, natHoleRespMsg.DetectBehavior)
 
@@ -311,87 +351,195 @@ func (sv *XTCPVisitor) makeNatHole() {
 	listenConn = newListenConn
 	xl.Infof("establishing nat hole connection successful, sid [%s], remoteAddr [%s]", natHoleRespMsg.Sid, raddr)
 
-	if err := sv.session.Init(listenConn, raddr); err != nil {
-		listenConn.Close()
+	if err := sv.session.Init(sv.ctx, listenConn, raddr); err != nil {
 		xl.Warnf("init tunnel session error: %v", err)
 		return
 	}
 }
 
 type TunnelSession interface {
-	Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error
+	// Init takes ownership of listenConn even on failure.
+	Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error
+	// Changed returns a channel closed on the next handle change, or nil after Close.
+	Changed() <-chan struct{}
+	// IsAlive releases a disconnected tunnel without preventing a later Init.
+	IsAlive() bool
 	OpenConn(context.Context) (net.Conn, error)
 	Close()
 }
 
+// A handle owns one multiplexed connection and its UDP socket.
+type tunnelHandle interface {
+	open(context.Context) (net.Conn, error)
+	isClosed() bool
+	close()
+}
+
+type tunnelState struct {
+	mu      sync.RWMutex
+	current tunnelHandle
+	changed chan struct{}
+	closed  bool
+}
+
+func (s *tunnelState) Changed() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed == nil && !s.closed {
+		s.changed = make(chan struct{})
+	}
+	return s.changed
+}
+
+func (s *tunnelState) setCurrentLocked(h tunnelHandle) {
+	s.current = h
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
+func (s *tunnelState) publish(ctx context.Context, next tunnelHandle) error {
+	s.mu.Lock()
+	err := ctx.Err()
+	if s.closed {
+		err = net.ErrClosed
+	}
+	discard := next
+	if err == nil {
+		discard = s.current
+		s.setCurrentLocked(next)
+	}
+	s.mu.Unlock()
+
+	if discard != nil {
+		discard.close()
+	}
+	return err
+}
+
+func (s *tunnelState) IsAlive() bool {
+	for {
+		s.mu.RLock()
+		h := s.current
+		s.mu.RUnlock()
+		if h == nil {
+			return false
+		}
+		if !h.isClosed() {
+			return true
+		}
+		if s.retire(h) {
+			return false
+		}
+		// A concurrent Init may have published a healthy replacement.
+	}
+}
+
+// Only the caller that detached a failed handle should request a rebuild.
+type tunnelResetError struct{ error }
+
+func (e *tunnelResetError) Unwrap() error { return e.error }
+
+func (s *tunnelState) OpenConn(ctx context.Context) (net.Conn, error) {
+	s.mu.RLock()
+	h := s.current
+	s.mu.RUnlock()
+	if h == nil {
+		return nil, ErrNoTunnelSession
+	}
+
+	conn, err := h.open(ctx)
+	if err == nil || (ctx.Err() != nil && !h.isClosed()) {
+		return conn, err
+	}
+
+	if s.retire(h) {
+		return nil, &tunnelResetError{err}
+	}
+	return nil, err
+}
+
+// Only the caller that detaches the current handle owns its cleanup.
+func (s *tunnelState) retire(h tunnelHandle) bool {
+	s.mu.Lock()
+	if s.current != h {
+		s.mu.Unlock()
+		return false
+	}
+	s.setCurrentLocked(nil)
+	s.mu.Unlock()
+	h.close()
+	return true
+}
+
+func (s *tunnelState) Close() {
+	s.mu.Lock()
+	s.closed = true
+	h := s.current
+	s.setCurrentLocked(nil)
+	s.mu.Unlock()
+	if h != nil {
+		h.close()
+	}
+}
+
 type KCPTunnelSession struct {
+	tunnelState
+}
+
+type kcpTunnelHandle struct {
 	session *fmux.Session
 	lConn   *net.UDPConn
-	mu      sync.RWMutex
 }
 
 func NewKCPTunnelSession() TunnelSession {
 	return &KCPTunnelSession{}
 }
 
-func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
-	listenConn.Close()
-	laddr, _ := net.ResolveUDPAddr("udp", listenConn.LocalAddr().String())
-	lConn, err := net.DialUDP("udp", laddr, raddr)
+func newXTCPYamuxConfig() *fmux.Config {
+	return netpkg.NewYamuxConfig(10*time.Second, io.Discard)
+}
+
+func (ks *KCPTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+	remote, err := netpkg.NewKCPConnFromUDP(listenConn, false, raddr.String())
 	if err != nil {
-		return fmt.Errorf("dial udp error: %v", err)
-	}
-	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String())
-	if err != nil {
-		lConn.Close()
+		listenConn.Close()
 		return fmt.Errorf("create kcp connection from udp connection error: %v", err)
 	}
 
-	fmuxCfg := fmux.DefaultConfig()
-	fmuxCfg.KeepAliveInterval = 10 * time.Second
-	fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-	fmuxCfg.LogOutput = io.Discard
-	session, err := fmux.Client(remote, fmuxCfg)
+	session, err := fmux.Client(remote, newXTCPYamuxConfig())
 	if err != nil {
 		remote.Close()
+		listenConn.Close()
 		return fmt.Errorf("initial client session error: %v", err)
 	}
-	ks.mu.Lock()
-	ks.session = session
-	ks.lConn = lConn
-	ks.mu.Unlock()
-	return nil
+	return ks.publish(ctx, &kcpTunnelHandle{session: session, lConn: listenConn})
 }
 
-func (ks *KCPTunnelSession) OpenConn(_ context.Context) (net.Conn, error) {
-	ks.mu.RLock()
-	defer ks.mu.RUnlock()
-	session := ks.session
-	if session == nil {
-		return nil, ErrNoTunnelSession
+func (h *kcpTunnelHandle) open(ctx context.Context) (net.Conn, error) {
+	// yamux.Open cannot be canceled once it starts.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return session.Open()
+	return h.session.Open()
 }
 
-func (ks *KCPTunnelSession) Close() {
-	ks.mu.Lock()
-	defer ks.mu.Unlock()
-	if ks.session != nil {
-		_ = ks.session.Close()
-		ks.session = nil
-	}
-	if ks.lConn != nil {
-		_ = ks.lConn.Close()
-		ks.lConn = nil
-	}
+func (h *kcpTunnelHandle) isClosed() bool { return h.session.IsClosed() }
+
+func (h *kcpTunnelHandle) close() {
+	_ = h.session.Close()
+	_ = h.lConn.Close()
 }
 
 type QUICTunnelSession struct {
+	tunnelState
+	clientCfg *v1.ClientCommonConfig
+}
+
+type quicTunnelHandle struct {
 	session    *quic.Conn
 	listenConn *net.UDPConn
-	mu         sync.RWMutex
-
-	clientCfg *v1.ClientCommonConfig
 }
 
 func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
@@ -400,51 +548,46 @@ func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
 	}
 }
 
-func (qs *QUICTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
+func (qs *QUICTunnelSession) Init(ctx context.Context, listenConn *net.UDPConn, raddr *net.UDPAddr) error {
 	tlsConfig, err := transport.NewClientTLSConfig("", "", "", raddr.String())
 	if err != nil {
+		listenConn.Close()
 		return fmt.Errorf("create tls config error: %v", err)
 	}
 	tlsConfig.NextProtos = []string{"frp"}
-	quicConn, err := quic.Dial(context.Background(), listenConn, raddr, tlsConfig,
-		&quic.Config{
-			MaxIdleTimeout:     time.Duration(qs.clientCfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-			MaxIncomingStreams: int64(qs.clientCfg.Transport.QUIC.MaxIncomingStreams),
-			KeepAlivePeriod:    time.Duration(qs.clientCfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-		})
-	if err != nil {
-		return fmt.Errorf("dial quic error: %v", err)
+	dialCtx := ctx
+	cfg := &quic.Config{}
+	if qs.clientCfg != nil {
+		if timeout := qs.clientCfg.Transport.DialServerTimeout; timeout > 0 {
+			var cancel context.CancelFunc
+			dialCtx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+			defer cancel()
+		}
+		opts := qs.clientCfg.Transport.QUIC
+		cfg.MaxIdleTimeout = time.Duration(opts.MaxIdleTimeout) * time.Second
+		cfg.MaxIncomingStreams = int64(opts.MaxIncomingStreams)
+		cfg.KeepAlivePeriod = time.Duration(opts.KeepalivePeriod) * time.Second
 	}
-	qs.mu.Lock()
-	qs.session = quicConn
-	qs.listenConn = listenConn
-	qs.mu.Unlock()
-	return nil
+	quicConn, err := quic.Dial(dialCtx, listenConn, raddr, tlsConfig, cfg)
+	if err != nil {
+		// quic.Dial leaves a caller-supplied UDP socket open.
+		listenConn.Close()
+		return fmt.Errorf("dial quic error: %w", err)
+	}
+	return qs.publish(ctx, &quicTunnelHandle{session: quicConn, listenConn: listenConn})
 }
 
-func (qs *QUICTunnelSession) OpenConn(ctx context.Context) (net.Conn, error) {
-	qs.mu.RLock()
-	defer qs.mu.RUnlock()
-	session := qs.session
-	if session == nil {
-		return nil, ErrNoTunnelSession
-	}
-	stream, err := session.OpenStreamSync(ctx)
+func (h *quicTunnelHandle) open(ctx context.Context) (net.Conn, error) {
+	stream, err := h.session.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return netpkg.QuicStreamToNetConn(stream, session), nil
+	return netpkg.QuicStreamToNetConn(stream, h.session), nil
 }
 
-func (qs *QUICTunnelSession) Close() {
-	qs.mu.Lock()
-	defer qs.mu.Unlock()
-	if qs.session != nil {
-		_ = qs.session.CloseWithError(0, "")
-		qs.session = nil
-	}
-	if qs.listenConn != nil {
-		_ = qs.listenConn.Close()
-		qs.listenConn = nil
-	}
+func (h *quicTunnelHandle) isClosed() bool { return h.session.Context().Err() != nil }
+
+func (h *quicTunnelHandle) close() {
+	_ = h.session.CloseWithError(0, "")
+	_ = h.listenConn.Close()
 }

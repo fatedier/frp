@@ -16,14 +16,13 @@ package proxy
 
 import (
 	"context"
+	"crypto/cipher"
 	"fmt"
 	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/fatedier/golib/errors"
 
 	"github.com/fatedier/frp/client/event"
 	"github.com/fatedier/frp/client/health"
@@ -96,7 +95,7 @@ func NewWrapper(
 	ctx context.Context,
 	cfg v1.ProxyConfigurer,
 	clientCfg *v1.ClientCommonConfig,
-	encryptionKey []byte,
+	encryptionBlock cipher.Block,
 	eventHandler event.Handler,
 	msgTransporter transport.MessageTransporter,
 	vnetController *vnet.Controller,
@@ -129,7 +128,7 @@ func NewWrapper(
 		xl.Tracef("enable health check monitor")
 	}
 
-	pw.pxy = NewProxy(pw.ctx, pw.Cfg, clientCfg, encryptionKey, pw.msgTransporter, pw.vnetController, udpPacketCodec)
+	pw.pxy = newProxy(pw.ctx, pw.Cfg, clientCfg, nil, encryptionBlock, pw.msgTransporter, pw.vnetController, udpPacketCodec)
 	return pw
 }
 
@@ -176,7 +175,6 @@ func (pw *Wrapper) Stop() {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 	close(pw.closeCh)
-	close(pw.healthNotifyCh)
 	pw.pxy.Close()
 	if pw.monitor != nil {
 		pw.monitor.Stop()
@@ -241,27 +239,19 @@ func (pw *Wrapper) checkWorker() {
 }
 
 func (pw *Wrapper) statusNormalCallback() {
-	xl := pw.xl
 	atomic.StoreUint32(&pw.health, 0)
-	_ = errors.PanicToError(func() {
-		select {
-		case pw.healthNotifyCh <- struct{}{}:
-		default:
-		}
-	})
-	xl.Infof("health check success")
+	select {
+	case pw.healthNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (pw *Wrapper) statusFailedCallback() {
-	xl := pw.xl
 	atomic.StoreUint32(&pw.health, 1)
-	_ = errors.PanicToError(func() {
-		select {
-		case pw.healthNotifyCh <- struct{}{}:
-		default:
-		}
-	})
-	xl.Infof("health check failed")
+	select {
+	case pw.healthNotifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (pw *Wrapper) InWorkConn(workConn net.Conn, m *msg.StartWorkConn) {
@@ -271,7 +261,9 @@ func (pw *Wrapper) InWorkConn(workConn net.Conn, m *msg.StartWorkConn) {
 	running := pw.Phase == ProxyPhaseRunning
 	pw.mu.RUnlock()
 	if pxy != nil && running {
-		xl.Debugf("start a new work connection, localAddr: %s remoteAddr: %s", workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+		if xl.IsDebugEnabled() {
+			xl.Debugf("start a new work connection, localAddr: %s remoteAddr: %s", workConn.LocalAddr().String(), workConn.RemoteAddr().String())
+		}
 		go pxy.InWorkConn(workConn, m)
 	} else {
 		workConn.Close()

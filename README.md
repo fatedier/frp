@@ -1,6 +1,6 @@
 # frp
 
-[![Build Status](https://circleci.com/gh/fatedier/frp.svg?style=shield)](https://circleci.com/gh/fatedier/frp)
+[![Build Status](https://github.com/fatedier/frp/actions/workflows/ci.yml/badge.svg)](https://github.com/fatedier/frp/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/tag/fatedier/frp.svg?label=release)](https://github.com/fatedier/frp/releases)
 [![GitHub Releases Stats](https://img.shields.io/github/downloads/fatedier/frp/total.svg?logo=github)](https://somsubhra.github.io/github-release-stats/?username=fatedier&repository=frp)
 
@@ -1237,7 +1237,7 @@ customDomains = ["test2"]
 localPort = 8080
 ```
 
-In the above configuration - frps can be contacted on port 1337 with a HTTP CONNECT header such as:
+In the above configuration - frps can be contacted on port 1337 with an HTTP CONNECT header such as:
 
 ```
 CONNECT test1 HTTP/1.1\r\n\r\n

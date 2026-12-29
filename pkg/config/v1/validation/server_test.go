@@ -23,6 +23,25 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 )
 
+func TestValidateServerHTTPPluginTimeout(t *testing.T) {
+	cfg := &v1.ServerConfig{HTTPPlugins: []v1.HTTPPluginOptions{
+		{Ops: []string{"Login"}},
+		{Ops: []string{"Ping"}, TimeoutSeconds: 7},
+		{Ops: []string{"NewProxy"}, TimeoutSeconds: -1},
+	}}
+	require.NoError(t, cfg.Complete())
+	require.Equal(t, 30, cfg.HTTPPlugins[0].TimeoutSeconds)
+	require.Equal(t, 7, cfg.HTTPPlugins[1].TimeoutSeconds)
+	require.Equal(t, -1, cfg.HTTPPlugins[2].TimeoutSeconds)
+
+	validator := NewConfigValidator(nil)
+	_, err := validator.ValidateServerConfig(cfg)
+	require.ErrorContains(t, err, "httpPlugins[2].timeoutSeconds")
+	cfg.HTTPPlugins[2].TimeoutSeconds = 0
+	_, err = validator.ValidateServerConfig(cfg)
+	require.NoError(t, err)
+}
+
 func TestValidateServerConfigMaxPoolCount(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

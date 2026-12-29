@@ -88,12 +88,28 @@ const doUpload = async () => {
 
   uploading.value = true
   try {
-    await clientStore.saveConfig(configContent.value)
-    await clientStore.reload()
+    try {
+      await clientStore.saveConfig(configContent.value)
+    } catch (err: any) {
+      ElMessage.error(
+        'Save configuration failed: ' + (err?.message || 'Unknown error'),
+      )
+      return
+    }
+
+    try {
+      await clientStore.reload()
+    } catch (err: any) {
+      ElMessage.error(
+        'Configuration saved, but reload failed: ' +
+          (err?.message || 'Unknown error'),
+      )
+      confirmVisible.value = false
+      return
+    }
+
     ElMessage.success('Configuration updated and reloaded successfully')
     confirmVisible.value = false
-  } catch (err: any) {
-    ElMessage.error('Update failed: ' + err.message)
   } finally {
     uploading.value = false
   }
