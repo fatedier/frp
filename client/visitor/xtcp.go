@@ -104,6 +104,11 @@ func (sv *XTCPVisitor) processTunnelStartEvents() {
 		case <-sv.startTunnelCh:
 		}
 
+		// A start request may have waited through a successful attempt and its cooldown.
+		if sv.session.IsAlive() {
+			continue
+		}
+
 		start := time.Now()
 		sv.makeNatHole()
 		if sv.ctx.Err() != nil {
