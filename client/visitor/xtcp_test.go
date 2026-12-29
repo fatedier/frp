@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -450,7 +451,7 @@ type xtcpPipeSession struct {
 }
 
 func (s *xtcpPipeSession) Init(ctx context.Context, _ *net.UDPConn, _ *net.UDPAddr) error {
-	return s.publish(ctx, &xtcpOpenHandle{func(context.Context) (net.Conn, error) {
+	return s.publish(ctx, &xtcpOpenHandle{openConn: func(context.Context) (net.Conn, error) {
 		conn, peer := net.Pipe()
 		s.t.Cleanup(func() { _ = peer.Close() })
 		return conn, nil
@@ -459,11 +460,12 @@ func (s *xtcpPipeSession) Init(ctx context.Context, _ *net.UDPConn, _ *net.UDPAd
 
 type xtcpOpenHandle struct {
 	openConn func(context.Context) (net.Conn, error)
+	closed   atomic.Bool
 }
 
 func (h *xtcpOpenHandle) open(ctx context.Context) (net.Conn, error) { return h.openConn(ctx) }
-func (*xtcpOpenHandle) isClosed() bool                               { return false }
-func (*xtcpOpenHandle) close()                                       {}
+func (h *xtcpOpenHandle) isClosed() bool                             { return h.closed.Load() }
+func (h *xtcpOpenHandle) close()                                     { h.closed.Store(true) }
 
 func newXTCPOpenVisitor(t *testing.T) *XTCPVisitor {
 	ctx, cancel := context.WithCancel(t.Context())
@@ -515,7 +517,9 @@ func TestXTCPOpenTunnelBroadcast(t *testing.T) {
 
 func TestXTCPOpenTunnelInitDuringMiss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		sv := newXTCPOpenVisitor(t)
+		sv, attempts := newXTCPStartVisitor(t)
+		// Capture getTunnelConn's stale send so openTunnel still has to wake on Changed.
+		sv.startTunnelCh = make(chan struct{}, 1)
 		sv.session = rebuildOnMiss{sv.session, sync.OnceFunc(func() {
 			require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
 		})}
@@ -524,6 +528,11 @@ func TestXTCPOpenTunnelInitDuringMiss(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, conn.Close())
 		require.Zero(t, time.Since(start))
+
+		require.Len(t, sv.startTunnelCh, 1)
+		go sv.processTunnelStartEvents()
+		synctest.Wait()
+		require.Empty(t, attempts)
 	})
 }
 
@@ -531,7 +540,7 @@ func TestXTCPOpenTunnelStaleHandle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sv := newXTCPOpenVisitor(t)
 		resume := make(chan struct{})
-		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{func(context.Context) (net.Conn, error) {
+		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{openConn: func(context.Context) (net.Conn, error) {
 			<-resume
 			return nil, net.ErrClosed
 		}}
@@ -548,11 +557,7 @@ func TestXTCPOpenTunnelRetry(t *testing.T) {
 	for _, phase := range []string{"before worker", "during cooldown"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				attempts := make(xtcpPreCheckSender, 2)
-				sv := newXTCPOpenVisitor(t)
-				sv.clientCfg = &v1.ClientCommonConfig{}
-				sv.cfg = &v1.XTCPVisitorConfig{}
-				sv.helper = &visitorHelperImpl{msgTransporter: transport.NewMessageTransporter(attempts)}
+				sv, attempts := newXTCPStartVisitor(t)
 				if phase == "during cooldown" {
 					go sv.processTunnelStartEvents()
 					sv.startTunnelCh <- struct{}{}
@@ -587,7 +592,7 @@ func TestXTCPOpenTunnelTimeout(t *testing.T) {
 		require.Equal(t, 20*time.Second, time.Since(start))
 
 		// A caller deadline during a healthy stream open leaves the handle intact.
-		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{func(ctx context.Context) (net.Conn, error) {
+		sv.session.(*xtcpPipeSession).current = &xtcpOpenHandle{openConn: func(ctx context.Context) (net.Conn, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
@@ -795,6 +800,67 @@ func (s xtcpPreCheckSender) Send(msg.Message) error {
 	return nil // let PreCheck time out after 5 seconds
 }
 
+func newXTCPStartVisitor(t *testing.T) (*XTCPVisitor, xtcpPreCheckSender) {
+	t.Helper()
+	attempts := make(xtcpPreCheckSender, 2)
+	sv := newXTCPOpenVisitor(t)
+	sv.clientCfg = &v1.ClientCommonConfig{}
+	sv.cfg = &v1.XTCPVisitorConfig{}
+	sv.helper = &visitorHelperImpl{msgTransporter: transport.NewMessageTransporter(attempts)}
+	return sv, attempts
+}
+
+func TestXTCPStaleTunnelStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv, attempts := newXTCPStartVisitor(t)
+		require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+		session := sv.session.(*xtcpPipeSession)
+		current := session.current
+		go sv.processTunnelStartEvents()
+
+		sv.startTunnelCh <- struct{}{}
+		synctest.Wait()
+		require.Empty(t, attempts)
+		require.Same(t, current, session.current)
+		require.False(t, current.isClosed())
+
+		// Skipping a stale request must not start another cooldown.
+		current.close()
+		start := time.Now()
+		sv.startTunnelCh <- struct{}{}
+		synctest.Wait()
+		require.Len(t, attempts, 1)
+		require.Equal(t, start, <-attempts)
+	})
+}
+
+func TestXTCPKeepTunnelOpenEarlyOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sv, attempts := newXTCPStartVisitor(t)
+		sv.cfg.KeepTunnelOpen = true
+		sv.cfg.MinRetryInterval = 30
+		sv.retryLimiter = rate.NewLimiter(rate.Every(time.Hour), 1)
+		go sv.processTunnelStartEvents()
+		check := startXTCPOpens(sv.ctx, t, sv, 1)
+		require.Len(t, attempts, 1)
+		first := <-attempts
+
+		// The worker's initial send blocks while the user-initiated attempt runs.
+		go sv.keepTunnelOpenWorker()
+		synctest.Wait()
+		require.NoError(t, sv.session.Init(sv.ctx, nil, nil))
+		check(nil)
+		session := sv.session.(*xtcpPipeSession)
+		current := session.current
+
+		time.Sleep(10*time.Second - time.Since(first))
+		synctest.Wait()
+		require.Empty(t, attempts)
+		require.Same(t, current, session.current)
+		require.False(t, current.isClosed())
+	})
+}
+
 func TestXTCPProcessTunnelStartEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := make(xtcpPreCheckSender)
@@ -804,6 +870,7 @@ func TestXTCPProcessTunnelStartEvents(t *testing.T) {
 				helper:    &visitorHelperImpl{msgTransporter: transport.NewMessageTransporter(attempts)},
 			},
 			cfg:           &v1.XTCPVisitorConfig{},
+			session:       NewKCPTunnelSession(),
 			startTunnelCh: make(chan struct{}),
 		}
 		stop := startXTCPWorker(t, sv, sv.processTunnelStartEvents)
