@@ -15,6 +15,7 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -219,7 +220,21 @@ func parseAuthorizedKeys(data []byte) (map[string]string, error) {
 		}
 
 		keys[string(pubKey.Marshal())] = strings.TrimSpace(comment)
-		data = rest
+		data = skipBlankAndCommentLines(rest)
 	}
 	return keys, nil
+}
+
+// skipBlankAndCommentLines drops leading blank lines and comments.
+// ssh.ParseAuthorizedKey skips them as well, but returns an error if no key follows.
+func skipBlankAndCommentLines(data []byte) []byte {
+	for len(data) > 0 {
+		line, rest, _ := bytes.Cut(data, []byte("\n"))
+		line = bytes.Trim(bytes.TrimSuffix(line, []byte("\r")), " \t")
+		if len(line) > 0 && line[0] != '#' {
+			break
+		}
+		data = rest
+	}
+	return data
 }
