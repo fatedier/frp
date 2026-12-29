@@ -16,9 +16,13 @@ package client
 
 import (
 	"context"
+	"crypto/cipher"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	libcrypto "github.com/fatedier/golib/crypto"
 
 	"github.com/fatedier/frp/client/proxy"
 	"github.com/fatedier/frp/client/visitor"
@@ -43,6 +47,8 @@ type SessionContext struct {
 	Conn *msg.Conn
 	// Auth runtime used for login, heartbeats, and encryption.
 	Auth *auth.ClientAuth
+	// Shared by wire v1 control and encrypted work connections.
+	EncryptionBlock cipher.Block
 	// Connector is used to create message connections to frps.
 	Connector MessageConnector
 	// Virtual net controller
@@ -65,7 +71,8 @@ type Control struct {
 	// manage all visitors
 	vm *visitor.Manager
 
-	doneCh chan struct{}
+	doneCh           chan struct{}
+	closeSessionOnce sync.Once
 
 	// of time.Time, last time got the Pong message
 	lastPong atomic.Value
@@ -81,6 +88,15 @@ type Control struct {
 }
 
 func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, error) {
+	block := sessionCtx.EncryptionBlock
+	if block == nil {
+		var err error
+		block, err = libcrypto.NewBlock(sessionCtx.Auth.EncryptionKey())
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// new xlog instance
 	ctl := &Control{
 		ctx:        ctx,
@@ -97,7 +113,7 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext) (*Control, erro
 	ctl.pm = proxy.NewManager(
 		ctl.ctx,
 		sessionCtx.Common,
-		sessionCtx.Auth.EncryptionKey(),
+		block,
 		ctl.msgTransporter,
 		sessionCtx.VnetController,
 		sessionCtx.UDPPacketCodec,
@@ -137,7 +153,11 @@ func (ctl *Control) handleReqWorkConn(_ msg.Message) {
 		workConn.Close()
 		return
 	}
-	if err = workConn.WriteMsg(m); err != nil {
+	timeout := time.Duration(ctl.sessionCtx.Common.Transport.DialServerTimeout) * time.Second
+	err = withWriteDeadline(workConn, timeout, func() error {
+		return workConn.WriteMsg(m)
+	})
+	if err != nil {
 		xl.Warnf("work connection write to server error: %v", err)
 		workConn.Close()
 		return
@@ -199,10 +219,15 @@ func (ctl *Control) handlePong(m msg.Message) {
 	xl.Debugf("receive heartbeat from server")
 }
 
-// closeSession closes the control connection.
+// closeSession stops the control dispatcher and closes the control connection and connector.
 func (ctl *Control) closeSession() {
-	ctl.sessionCtx.Conn.Close()
-	ctl.sessionCtx.Connector.Close()
+	ctl.closeSessionOnce.Do(func() {
+		if ctl.msgDispatcher != nil {
+			ctl.msgDispatcher.Stop()
+		}
+		ctl.sessionCtx.Conn.Close()
+		ctl.sessionCtx.Connector.Close()
+	})
 }
 
 func (ctl *Control) Close() error {
@@ -210,10 +235,34 @@ func (ctl *Control) Close() error {
 }
 
 func (ctl *Control) GracefulClose(d time.Duration) error {
+	if d <= 0 {
+		ctl.closeSession()
+		ctl.pm.Close()
+		ctl.vm.Close()
+		return nil
+	}
+
+	deadline := time.Now().Add(d)
+	timeoutTimer := time.AfterFunc(d, ctl.closeSession)
+	defer timeoutTimer.Stop()
 	ctl.pm.Close()
 	ctl.vm.Close()
 
-	time.Sleep(d)
+	if timeoutTimer.Stop() {
+		var dispatcherDone <-chan struct{}
+		if ctl.msgDispatcher != nil {
+			dispatcherDone = ctl.msgDispatcher.Done()
+		}
+		if remaining := time.Until(deadline); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctl.doneCh:
+			case <-dispatcherDone:
+			}
+		}
+	}
 
 	ctl.closeSession()
 	return nil

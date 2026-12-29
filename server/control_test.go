@@ -17,21 +17,25 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	goliblog "github.com/fatedier/golib/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
+	"github.com/fatedier/frp/pkg/util/log"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/proxy"
 	"github.com/fatedier/frp/server/registry"
@@ -193,21 +197,190 @@ func TestControlCloseAndReplacedAreIdempotent(t *testing.T) {
 	require.Equal(t, int64(0), metrics.closedClients())
 }
 
-func TestControlHeartbeatTimeoutInterruptsRead(t *testing.T) {
-	manager := NewControlManager(registry.NewClientRegistry())
+func newHeartbeatTestControl(t *testing.T, timeout int64) (*Control, *deadlineReadConn, *countingServerMetrics) {
+	t.Helper()
 	metrics := newCountingServerMetrics()
 	ctl, conn := newLifecycleTestControl(t, "heartbeat", "heartbeat", metrics)
-	ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout = 1
-	ctl.lastPing.Store(time.Now().Add(-2 * time.Second))
+	ctl.sessionCtx.ServerCfg.Transport.HeartbeatTimeout = timeout
+	mustAddAndActivate(t, NewControlManager(registry.NewClientRegistry()), ctl)
+	return ctl, conn, metrics
+}
 
-	mustAddAndActivate(t, manager, ctl)
-	require.True(t, ctl.Start())
-	waitForSignal(t, conn.readStarted, "control reader to start")
-	waitForControlDone(t, ctl)
+func captureHeartbeatLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var logs strings.Builder
+	t.Cleanup(log.SetLogger(log.WarnLevel, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+	return &logs
+}
 
-	require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
-	require.Equal(t, int64(1), metrics.newClients())
-	require.Equal(t, int64(1), metrics.closedClients())
+func TestControlHeartbeatTimeoutInterruptsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeStart time.Duration
+		wantDelay   time.Duration
+	}{
+		{"normal", 0, time.Second},
+		{"delayed start", 250 * time.Millisecond, 750 * time.Millisecond},
+		{"already expired", 2 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureHeartbeatLogs(t)
+				ctl, conn, metrics := newHeartbeatTestControl(t, 1)
+				time.Sleep(tc.beforeStart)
+				start := time.Now()
+				require.True(t, ctl.Start())
+				waitForSignal(t, conn.readStarted, "control reader to start")
+				waitForControlDone(t, ctl)
+
+				require.Equal(t, tc.wantDelay, time.Since(start))
+				require.Contains(t, logs.String(), "[W] heartbeat timeout\n")
+				require.Equal(t, 1, strings.Count(logs.String(), "heartbeat timeout"))
+				require.Nil(t, ctl.heartbeatTimer)
+				require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
+				require.Equal(t, int64(1), metrics.newClients())
+				require.Equal(t, int64(1), metrics.closedClients())
+			})
+		})
+	}
+}
+
+type blockingHeartbeatLog struct {
+	strings.Builder
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (w *blockingHeartbeatLog) Write(p []byte) (int, error) {
+	if w.Len() == 0 {
+		close(w.entered)
+		<-w.resume
+	}
+	return w.Builder.Write(p)
+}
+
+func TestControlHeartbeatBlockedLogDoesNotBlockClose(t *testing.T) {
+	var logs blockingHeartbeatLog
+	t.Cleanup(log.SetLogger(log.WarnLevel, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+	synctest.Test(t, func(t *testing.T) {
+		logs.entered = make(chan struct{})
+		logs.resume = make(chan struct{})
+		defer close(logs.resume)
+
+		ctl, _, _ := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		waitForSignal(t, logs.entered, "heartbeat warning to block")
+
+		// A mutex wait would prevent synctest from advancing if the lock regresses.
+		require.True(t, ctl.lifecycleMu.TryLock(), "heartbeat warning holds lifecycleMu")
+		ctl.lifecycleMu.Unlock()
+		require.NoError(t, ctl.Close())
+	})
+	require.Equal(t, 1, strings.Count(logs.String(), "[W] heartbeat timeout\n"))
+}
+
+func TestControlHeartbeatPingRenewsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctl, _, _ := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		timer := ctl.heartbeatTimer
+		for _, delay := range []time.Duration{time.Second - time.Nanosecond, 600 * time.Millisecond, 600 * time.Millisecond} {
+			time.Sleep(delay)
+			synctest.Wait()
+			require.NoError(t, ctl.ctx.Err())
+			require.Same(t, timer, ctl.heartbeatTimer)
+			ctl.handlePing(&msg.Ping{})
+		}
+		lastPing := time.Now()
+		waitForControlDone(t, ctl)
+		require.Equal(t, time.Second, time.Since(lastPing))
+	})
+}
+
+func TestControlHeartbeatTimeoutBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout int64
+	}{
+		{"zero", 0},
+		{"negative", -1},
+		{"overflow", math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctl, _, _ := newHeartbeatTestControl(t, tc.timeout)
+				require.True(t, ctl.Start())
+				require.Equal(t, tc.timeout > 0, ctl.heartbeatTimer != nil)
+				time.Sleep(24 * time.Hour)
+				synctest.Wait()
+				require.NoError(t, ctl.ctx.Err())
+				require.NoError(t, ctl.Close())
+				ctl.WaitClosed()
+			})
+		})
+	}
+}
+
+func TestControlHeartbeatTimerCleanup(t *testing.T) {
+	for _, action := range []string{"close before start", "close", "replace", "worker exit"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logs := captureHeartbeatLogs(t)
+				ctl, conn, _ := newHeartbeatTestControl(t, 1)
+				require.Nil(t, ctl.heartbeatTimer)
+				if action == "close before start" {
+					require.NoError(t, ctl.Close())
+					require.False(t, ctl.Start())
+				} else {
+					require.True(t, ctl.Start())
+					synctest.Wait()
+					timer := ctl.heartbeatTimer
+					require.NotNil(t, timer)
+					switch action {
+					case "close":
+						require.NoError(t, ctl.Close())
+					case "replace":
+						replacement, _ := newLifecycleTestControl(t, "heartbeat", "heartbeat", newCountingServerMetrics())
+						ctl.Replaced(replacement)
+					case "worker exit":
+						require.NoError(t, conn.Close())
+					}
+					ctl.WaitClosed()
+					require.False(t, timer.Stop(), "heartbeat timer was still active")
+				}
+				require.Nil(t, ctl.heartbeatTimer)
+				time.Sleep(2 * time.Second)
+				// A callback already dispatched when Stop ran must also be harmless.
+				ctl.checkHeartbeat(time.Second)
+				require.NotContains(t, logs.String(), "heartbeat timeout")
+			})
+		})
+	}
+}
+
+func TestControlHeartbeatConcurrentPingAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureHeartbeatLogs(t)
+		ctl, conn, metrics := newHeartbeatTestControl(t, 1)
+		require.True(t, ctl.Start())
+		time.Sleep(time.Second - time.Nanosecond)
+		ctl.handlePing(&msg.Ping{})
+		// Race a second Ping and Close with the original timer's callback.
+		time.AfterFunc(time.Nanosecond, func() { ctl.handlePing(&msg.Ping{}) })
+		time.AfterFunc(time.Nanosecond, func() { _ = ctl.Close() })
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Nil(t, ctl.heartbeatTimer)
+		require.NotContains(t, logs.String(), "heartbeat timeout")
+		require.Equal(t, []string{"deadline", "close"}, conn.eventsSnapshot())
+		require.Equal(t, int64(1), metrics.newClients())
+		require.Equal(t, int64(1), metrics.closedClients())
+	})
+}
+
+func TestControlHeartbeatRecordPingAllocs(t *testing.T) {
+	ctl, _, _ := newHeartbeatTestControl(t, 1)
+	require.Zero(t, testing.AllocsPerRun(100, ctl.recordPing))
 }
 
 func TestControlStartReplacementRacePairsMetrics(t *testing.T) {
@@ -302,6 +475,250 @@ func TestControlManagerPreservesClientIDConflict(t *testing.T) {
 	require.Equal(t, "run-one", info.RunID)
 }
 
+type blockingRemoteAddrConn struct {
+	net.Conn
+	entered chan<- struct{}
+	resume  <-chan struct{}
+}
+
+func (c *blockingRemoteAddrConn) RemoteAddr() net.Addr {
+	c.entered <- struct{}{}
+	<-c.resume
+	return c.Conn.RemoteAddr()
+}
+
+type activationResult struct {
+	ctl    *Control
+	active bool
+	err    error
+}
+
+// Pause each Activate inside RemoteAddr before it updates the registry.
+func blockActivations(t *testing.T, manager *ControlManager, ctls ...*Control) (func(), <-chan activationResult) {
+	t.Helper()
+	entered := make(chan struct{}, len(ctls))
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(release)
+	results := make(chan activationResult, len(ctls))
+	for _, ctl := range ctls {
+		ctl.sessionCtx.Conn.Conn = &blockingRemoteAddrConn{Conn: ctl.sessionCtx.Conn.Conn, entered: entered, resume: resume}
+		go func() {
+			active, err := manager.Activate(ctl)
+			results <- activationResult{ctl, active, err}
+		}()
+	}
+	for range ctls {
+		waitForSignal(t, entered, "Activate to reach RemoteAddr")
+	}
+	return release, results
+}
+
+func TestControlManagerConcurrentActivateClientIDConflict(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	controls := make([]*Control, 32)
+	for i := range controls {
+		ctl, _ := newLifecycleTestControl(t, fmt.Sprintf("run-%d", i), "shared", metrics)
+		ctl.sessionCtx.LoginMsg.User = "user"
+		require.NoError(t, manager.Add(ctl))
+		controls[i] = ctl
+	}
+	release, results := blockActivations(t, manager, controls...)
+	release()
+
+	var winner *Control
+	for range controls {
+		result := waitForResult(t, results, "competing activation")
+		require.True(t, result.active)
+		if result.err != nil {
+			require.EqualError(t, result.err, "client_id [shared] for user [user] is already online")
+			continue
+		}
+		require.Nil(t, winner, "multiple controls registered the same client")
+		winner = result.ctl
+	}
+	require.NotNil(t, winner)
+	info, ok := clientRegistry.GetByKey("user.shared")
+	require.True(t, ok)
+	require.True(t, info.Online)
+	require.Equal(t, winner.RunID(), info.RunID)
+	require.Equal(t, uint64(winner.ID()), info.ControlID)
+	for _, ctl := range controls {
+		if ctl != winner {
+			require.True(t, manager.Remove(ctl))
+		}
+	}
+	require.Equal(t, []registry.ClientInfo{info}, clientRegistry.List())
+	require.True(t, manager.Remove(winner))
+	info, ok = clientRegistry.GetByKey("user.shared")
+	require.True(t, ok)
+	require.False(t, info.Online)
+}
+
+func TestControlManagerActivateAllowsOtherRunAndBlocksClose(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	running, _ := newLifecycleTestControl(t, "running", "other", metrics)
+	mustAddAndActivate(t, manager, running)
+	require.True(t, running.Start())
+	pending, _ := newLifecycleTestControl(t, "pending", "client", metrics)
+	require.NoError(t, manager.Add(pending))
+	release, activated := blockActivations(t, manager, pending)
+
+	if manager.mu.TryLock() {
+		manager.mu.Unlock()
+		t.Fatal("Activate did not hold the manager lock during RemoteAddr")
+	}
+	found := make(chan bool, 1)
+	go func() {
+		ctl, ok := manager.GetByID(running.RunID())
+		found <- ok && ctl == running
+	}()
+	conn := newCountingCloseConn()
+	work := proxy.NewWorkConn(msg.NewConn(conn, msg.NewV1ReadWriter(conn)))
+	registered := make(chan error, 1)
+	go func() { registered <- manager.RegisterWorkConn(running, work) }()
+	require.True(t, waitForResult(t, found, "GetByID for another run"))
+	require.NoError(t, waitForResult(t, registered, "RegisterWorkConn for another run"))
+	require.Len(t, running.workConnCh, 1)
+
+	// Close is the only writer. A queued writer prevents new readers.
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	require.Eventually(t, func() bool {
+		if !manager.mu.TryRLock() {
+			return true
+		}
+		manager.mu.RUnlock()
+		return false
+	}, 3*time.Second, time.Millisecond, "Close did not queue for the manager lock")
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned while Activate was blocked: %v", err)
+	default:
+	}
+	release()
+	result := waitForResult(t, activated, "activation")
+	require.NoError(t, result.err)
+	require.True(t, result.active)
+	require.NoError(t, waitForResult(t, closed, "manager shutdown"))
+	waitForSignal(t, running.doneCh, "running control shutdown")
+	require.Equal(t, int64(1), conn.closeCount.Load())
+	require.Nil(t, currentControlForTest(manager, pending.RunID()))
+	late, _ := newLifecycleTestControl(t, "late", "late", metrics)
+	require.ErrorContains(t, manager.Add(late), "closed")
+	active, err := manager.Activate(pending)
+	require.NoError(t, err)
+	require.False(t, active)
+	info, ok := clientRegistry.GetByKey("client")
+	require.True(t, ok)
+	require.False(t, info.Online)
+	require.Empty(t, info.RunID)
+	require.Zero(t, info.ControlID)
+}
+
+func TestControlManagerConcurrentLifecycle(t *testing.T) {
+	clientRegistry := registry.NewClientRegistry()
+	manager := NewControlManager(clientRegistry)
+	metrics := newCountingServerMetrics()
+	current := make([]*Control, 8)
+	for i := range current {
+		runID := fmt.Sprintf("run-%d", i)
+		ctl, _ := newLifecycleTestControl(t, runID, runID, metrics)
+		require.NoError(t, manager.Add(ctl))
+		current[i] = ctl
+	}
+
+	// Keep replacing live entries before racing shutdown in the final round.
+	const rounds = 12
+	for round := range rounds {
+		closing := round == rounds-1
+		next := make([]*Control, len(current))
+		for i, old := range current {
+			// Race registration on pending controls and routing on running ones.
+			if (round+i)%2 == 0 {
+				active, err := manager.Activate(old)
+				require.NoError(t, err)
+				require.True(t, active)
+				require.True(t, old.Start())
+			}
+			next[i], _ = newLifecycleTestControl(t, old.RunID(), old.RunID(), metrics)
+		}
+
+		start := make(chan struct{})
+		release := sync.OnceFunc(func() { close(start) })
+		t.Cleanup(release)
+		var wg sync.WaitGroup
+		launch := func(f func()) {
+			wg.Go(func() {
+				<-start
+				f()
+			})
+		}
+		for i, old := range current {
+			launch(func() {
+				if err := manager.Add(next[i]); err != nil {
+					if !closing || err.Error() != "control manager is closed" {
+						t.Errorf("Add: %v", err)
+					}
+					return
+				}
+				next[i].WaitForHandoff()
+			})
+			launch(func() {
+				if manager.Remove(old) {
+					_ = old.Close()
+				}
+			})
+			for range 4 {
+				launch(func() {
+					if _, err := manager.Activate(old); err != nil {
+						t.Errorf("Activate: %v", err)
+					}
+				})
+				launch(func() {
+					ctl, ok := manager.GetByID(old.RunID())
+					if ok && ctl != old {
+						t.Error("GetByID returned a pending replacement")
+					}
+					conn := newCountingCloseConn()
+					work := proxy.NewWorkConn(msg.NewConn(conn, msg.NewV1ReadWriter(conn)))
+					if err := manager.RegisterWorkConn(old, work); err != nil {
+						_ = work.Close()
+					}
+				})
+			}
+		}
+		if closing {
+			launch(func() { _ = manager.Close() })
+		}
+		release()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		waitForSignal(t, done, "concurrent control operations")
+		for _, old := range current {
+			waitForSignal(t, old.doneCh, "previous control to finish")
+		}
+		current = next
+	}
+	for _, ctl := range current {
+		require.Nil(t, currentControlForTest(manager, ctl.RunID()))
+	}
+	records := clientRegistry.List()
+	require.Len(t, records, len(current))
+	for _, info := range records {
+		require.False(t, info.Online)
+		require.Empty(t, info.RunID)
+		require.Zero(t, info.ControlID)
+	}
+}
+
 func TestControlManagerFailedLoginWriteReleasesRunWithoutStarting(t *testing.T) {
 	clientRegistry := registry.NewClientRegistry()
 	manager := NewControlManager(clientRegistry)
@@ -342,6 +759,8 @@ func TestControlManagerCloseWaitsForInFlightLoginRun(t *testing.T) {
 
 	writeEntered := make(chan struct{})
 	resumeWrite := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeWrite) })
+	t.Cleanup(resume)
 	loginDone := make(chan struct {
 		committed bool
 		err       error
@@ -368,7 +787,7 @@ func TestControlManagerCloseWaitsForInFlightLoginRun(t *testing.T) {
 	default:
 	}
 
-	close(resumeWrite)
+	resume()
 	result := <-loginDone
 	require.NoError(t, result.err)
 	require.True(t, result.committed)

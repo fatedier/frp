@@ -15,17 +15,24 @@
 package auth
 
 import (
+	"context"
+
 	"github.com/fatedier/frp/pkg/msg"
 )
 
 var AlwaysPassVerifier = &alwaysPass{}
 
-var _ Verifier = &alwaysPass{}
+var (
+	_ Verifier        = (*alwaysPass)(nil)
+	_ SessionVerifier = (*alwaysPass)(nil)
+)
 
 type alwaysPass struct{}
 
-func (*alwaysPass) VerifyLogin(*msg.Login) error { return nil }
+func (a *alwaysPass) VerifyLogin(context.Context, *msg.Login) (SessionVerifier, error) {
+	return a, nil
+}
 
-func (*alwaysPass) VerifyPing(*msg.Ping) error { return nil }
+func (*alwaysPass) VerifyPing(context.Context, *msg.Ping) error { return nil }
 
-func (*alwaysPass) VerifyNewWorkConn(*msg.NewWorkConn) error { return nil }
+func (*alwaysPass) VerifyNewWorkConn(context.Context, *msg.NewWorkConn) error { return nil }

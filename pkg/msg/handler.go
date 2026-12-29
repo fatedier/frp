@@ -139,9 +139,9 @@ func (d *Dispatcher) Run() {
 	go d.readLoop()
 }
 
-// stop rejects new sends and interrupts ReadMsg when supported by rw. Done remains
+// Stop rejects new sends and interrupts ReadMsg when supported by rw. Done remains
 // owned by readLoop so the control owner cannot clean up while a handler is running.
-func (d *Dispatcher) stop() {
+func (d *Dispatcher) Stop() {
 	d.stopOnce.Do(func() {
 		close(d.stopCh)
 		if conn, ok := d.rw.(interface{ SetReadDeadline(time.Time) error }); ok {
@@ -160,7 +160,7 @@ func (d *Dispatcher) sendLoop() {
 			return
 		case m := <-d.sendCh:
 			if err := d.rw.WriteMsg(m); err != nil {
-				d.stop()
+				d.Stop()
 				return
 			}
 		}
@@ -169,7 +169,7 @@ func (d *Dispatcher) sendLoop() {
 
 func (d *Dispatcher) readLoop() {
 	defer close(d.doneCh)
-	defer d.stop()
+	defer d.Stop()
 	for {
 		m, err := d.rw.ReadMsg()
 		if err != nil {

@@ -17,8 +17,6 @@
 package client
 
 import (
-	"crypto/tls"
-	"net/http"
 	"net/http/httputil"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -41,11 +39,7 @@ func NewHTTP2HTTPSPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 		opts: opts,
 	}
 
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-
-	rp := newHTTPBridgeReverseProxy(
+	rp, tr := newHTTPBridgeReverseProxy(
 		func(r *httputil.ProxyRequest) {
 			r.Out.Header["X-Forwarded-For"] = r.In.Header["X-Forwarded-For"]
 			r.Out.Header["X-Forwarded-Host"] = r.In.Header["X-Forwarded-Host"]
@@ -53,9 +47,9 @@ func NewHTTP2HTTPSPlugin(_ PluginContext, options v1.ClientPluginOptions) (Plugi
 			req := r.Out
 			rewriteHTTPPluginRequest(req, "https", p.opts.LocalAddr, p.opts.HostHeaderRewrite, p.opts.RequestHeaders)
 		},
-		tr,
+		true,
 	)
-	p.httpBridgePlugin = newHTTPBridgePluginServer(rp, false)
+	p.httpBridgePlugin = newHTTPBridgePluginServer(rp, tr, false)
 
 	return p, nil
 }

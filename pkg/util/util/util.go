@@ -43,7 +43,7 @@ func RandIDWithLen(idLen int) (id string, err error) {
 		return
 	}
 
-	id = fmt.Sprintf("%x", b)
+	id = hex.EncodeToString(b)
 	return id[:idLen], nil
 }
 

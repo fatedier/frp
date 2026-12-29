@@ -84,6 +84,30 @@ func TestLoadServerConfig(t *testing.T) {
 	}
 }
 
+func TestLoadServerHTTPPluginTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		wantSeconds   int
+	}{
+		{"old.toml", "[[httpPlugins]]\nname = \"auth\"\nops = [\"Login\"]", 30},
+		{"old.json", `{"httpPlugins":[{"name":"auth","ops":["Login"]}]}`, 30},
+		{"old.ini", "[common]\n[plugin.auth]\nops = Login", 30},
+		{"custom.toml", "[[httpPlugins]]\nname = \"auth\"\nops = [\"Login\"]\ntimeoutSeconds = 7", 7},
+		{"zero.json", `{"httpPlugins":[{"name":"auth","ops":["Login"],"timeoutSeconds":0}]}`, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name)
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+			cfg, legacy, err := LoadServerConfig(path, true)
+			require.NoError(t, err)
+			require.Equal(t, strings.HasSuffix(tc.name, ".ini"), legacy)
+			require.Equal(t, []v1.HTTPPluginOptions{{
+				Name: "auth", Ops: []string{"Login"}, TimeoutSeconds: tc.wantSeconds,
+			}}, cfg.HTTPPlugins)
+		})
+	}
+}
+
 // Test that loading in strict mode fails when the config is invalid.
 func TestLoadServerConfigStrictMode(t *testing.T) {
 	tests := []struct {
@@ -155,7 +179,7 @@ remotePort = 6000
 
 	proxyStr += `unknown = "unknown"`
 	err = LoadConfigure([]byte(proxyStr), &clientCfg, true)
-	require.Error(err)
+	require.ErrorContains(err, "decode proxy at index 0: unmarshal ProxyConfig error:")
 
 	visitorStr := `
 serverPort = 7000
@@ -171,7 +195,7 @@ serverName = "server"
 
 	visitorStr += `unknown = "unknown"`
 	err = LoadConfigure([]byte(visitorStr), &clientCfg, true)
-	require.Error(err)
+	require.ErrorContains(err, "decode visitor at index 0: unmarshal VisitorConfig error:")
 
 	pluginStr := `
 serverPort = 7000
@@ -299,6 +323,14 @@ proxies:
 	require.Len(clientCfg.Proxies, 1)
 	require.Equal("test", clientCfg.Proxies[0].ProxyConfigurer.GetBaseConfig().Name)
 	require.Equal("stcp", clientCfg.Proxies[0].ProxyConfigurer.GetBaseConfig().Type)
+}
+
+func TestClientConfigurersNilSlices(t *testing.T) {
+	require.Nil(t, CompleteProxyConfigurers(nil))
+	require.Nil(t, CompleteVisitorConfigurers(nil))
+	proxies, visitors := FilterClientConfigurers(nil, nil, nil)
+	require.Equal(t, []v1.ProxyConfigurer{}, proxies)
+	require.Equal(t, []v1.VisitorConfigurer{}, visitors)
 }
 
 func TestFilterClientConfigurers_PreserveRawNamesAndNoMutation(t *testing.T) {
@@ -451,24 +483,64 @@ func TestFilterClientConfigurers_FilterByStartAndEnabled(t *testing.T) {
 	proxyDropByEnabled.Enabled = &disabled
 
 	common := &v1.ClientCommonConfig{
-		Start: []string{"keep"},
+		Start: []string{"keep", "drop-by-enabled"},
 	}
 
+	visitorKeep := &v1.STCPVisitorConfig{}
+	visitorKeep.Name = "keep"
+	visitorDisabled := &v1.STCPVisitorConfig{}
+	visitorDisabled.Name = "drop-by-enabled"
+	visitorDisabled.Enabled = &disabled
 	proxies, visitors := FilterClientConfigurers(common, []v1.ProxyConfigurer{
 		proxyKeep,
 		proxyDropByStart,
 		proxyDropByEnabled,
-	}, nil)
-	require.Len(visitors, 0)
+	}, []v1.VisitorConfigurer{visitorKeep, &v1.STCPVisitorConfig{}, visitorDisabled})
+	require.Equal([]v1.VisitorConfigurer{visitorKeep}, visitors)
 	require.Len(proxies, 1)
 	require.Equal("keep", proxies[0].GetBaseConfig().Name)
 }
 
+func TestLoadClientConfigResult_IncludesInBracketedDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "frp[dev]")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	t.Chdir(dir)
+
+	for _, tc := range []struct {
+		ext   string
+		main  string
+		proxy string
+	}{
+		{
+			ext:   "toml",
+			main:  `includes = ["proxy-*.toml"]`,
+			proxy: "[[proxies]]\nname = \"web\"\ntype = \"tcp\"\nlocalPort = 80\nremotePort = 8080\n",
+		},
+		{
+			ext:   "ini",
+			main:  "[common]\nincludes = proxy-*.ini\n",
+			proxy: "[web]\ntype = tcp\nlocal_port = 80\nremote_port = 8080\n",
+		},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			require := require.New(t)
+			path := "frpc." + tc.ext
+			require.NoError(os.WriteFile(path, []byte(tc.main), 0o600))
+			require.NoError(os.WriteFile("proxy-web."+tc.ext, []byte(tc.proxy), 0o600))
+
+			result, err := LoadClientConfigResult(path, true)
+			require.NoError(err)
+			require.Len(result.Proxies, 1)
+			require.Equal("web", result.Proxies[0].GetBaseConfig().Name)
+		})
+	}
+}
+
 func TestLoadClientConfigResult_DuplicateNames(t *testing.T) {
 	tests := []struct {
-		name      string
-		content   string
-		errSubstr string
+		name    string
+		content string
+		wantErr string
 	}{
 		{
 			name: "duplicate proxy names",
@@ -488,7 +560,7 @@ type = "tcp"
 localPort = 3306
 remotePort = 6001
 `,
-			errSubstr: "proxy name [dup] is duplicated",
+			wantErr: "proxy name [dup] is duplicated",
 		},
 		{
 			name: "duplicate visitor names",
@@ -510,7 +582,15 @@ serverName = "b"
 secretKey = "secret"
 bindPort = 9002
 `,
-			errSubstr: "visitor name [dup] is duplicated",
+			wantErr: "visitor name [dup] is duplicated",
+		},
+		{
+			name: "proxy duplicates take precedence",
+			content: `
+proxies = [{name = "p", type = "tcp"}, {name = "p", type = "tcp"}]
+visitors = [{name = "v", type = "stcp"}, {name = "v", type = "stcp"}]
+`,
+			wantErr: "proxy name [p] is duplicated",
 		},
 		{
 			name: "unique names",
@@ -560,10 +640,10 @@ bindPort = 9001
 			require.NoError(os.WriteFile(path, []byte(tc.content), 0o600))
 
 			_, err := LoadClientConfigResult(path, false)
-			if tc.errSubstr == "" {
+			if tc.wantErr == "" {
 				require.NoError(err)
 			} else {
-				require.ErrorContains(err, tc.errSubstr)
+				require.EqualError(err, tc.wantErr)
 			}
 		})
 	}

@@ -60,39 +60,33 @@ func OpenTun(ctx context.Context, addr string) (TunDevice, error) {
 }
 
 type tunDeviceWrapper struct {
-	dev           tun.Device
-	bufferSize    int
-	readBuffers   [][]byte
-	packetBuffers [][]byte
-	sizeBuffer    []int
+	dev         tun.Device
+	bufferSize  int
+	readBuffers [][]byte
+	sizeBuffer  []int
+	packetIdx   int
+	packetCount int
 }
 
 func (d *tunDeviceWrapper) Read(p []byte) (int, error) {
-	if len(d.packetBuffers) > 0 {
-		n := copy(p, d.packetBuffers[0])
-		d.packetBuffers = d.packetBuffers[1:]
-		return n, nil
-	}
-
-	n, err := d.dev.Read(d.readBuffers, d.sizeBuffer, offset)
-	if err != nil {
-		return 0, err
-	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-
-	for i := range n {
-		if d.sizeBuffer[i] <= 0 {
-			continue
+	for {
+		for d.packetIdx < d.packetCount {
+			i := d.packetIdx
+			d.packetIdx++
+			if size := d.sizeBuffer[i]; size > 0 {
+				return copy(p, d.readBuffers[i][offset:offset+size]), nil
+			}
 		}
-		d.packetBuffers = append(d.packetBuffers, d.readBuffers[i][offset:offset+d.sizeBuffer[i]])
+
+		n, err := d.dev.Read(d.readBuffers, d.sizeBuffer, offset)
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, io.EOF
+		}
+		d.packetIdx, d.packetCount = 0, n
 	}
-
-	dataSize := copy(p, d.packetBuffers[0])
-	d.packetBuffers = d.packetBuffers[1:]
-
-	return dataSize, nil
 }
 
 func (d *tunDeviceWrapper) Write(p []byte) (int, error) {

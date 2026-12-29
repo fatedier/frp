@@ -1,6 +1,7 @@
 package util
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,27 @@ func TestRandId(t *testing.T) {
 	require.NoError(err)
 	t.Log(id)
 	require.Equal(16, len(id))
+}
+
+func TestRandIDWithLen(t *testing.T) {
+	for _, size := range []int{-1, 0, 1, 8, 15, 16, 17} {
+		id, err := RandIDWithLen(size)
+		require.NoError(t, err)
+		require.Len(t, id, max(size, 0))
+		require.Regexp(t, "^[0-9a-f]*$", id)
+	}
+}
+
+func BenchmarkRandIDWithLen(b *testing.B) {
+	for _, size := range []int{0, 8, 15, 16} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := RandIDWithLen(size); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestGetAuthKey(t *testing.T) {

@@ -17,6 +17,7 @@ package controller
 import (
 	"github.com/fatedier/frp/pkg/nathole"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/tcpmux"
 	"github.com/fatedier/frp/pkg/util/vhost"
 	"github.com/fatedier/frp/server/group"
@@ -61,14 +62,26 @@ type ResourceController struct {
 
 	// All server manager plugin
 	PluginManager *plugin.Manager
+
+	// Shared coarse monotonic clock for streaming proxy traffic stats throttling
+	StatsClock *netpkg.CoarseClock
 }
 
 func (rc *ResourceController) Close() error {
+	if rc.TCPPortManager != nil {
+		rc.TCPPortManager.Close()
+	}
+	if rc.UDPPortManager != nil {
+		rc.UDPPortManager.Close()
+	}
 	if rc.VhostHTTPSMuxer != nil {
 		rc.VhostHTTPSMuxer.Close()
 	}
 	if rc.TCPMuxHTTPConnectMuxer != nil {
 		rc.TCPMuxHTTPConnectMuxer.Close()
+	}
+	if rc.StatsClock != nil {
+		rc.StatsClock.Stop()
 	}
 	return nil
 }

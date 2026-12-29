@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/fatedier/frp/pkg/proto/wire"
@@ -40,14 +42,14 @@ type binaryUDPAddr struct {
 }
 
 // EncodeUDPPacketBinary encodes the body of a V2 binary UDP packet message.
-// RemoteAddr is required by the UDP forwarding path.
+// The caller owns the returned bytes. RemoteAddr is required by the UDP forwarding path.
 func EncodeUDPPacketBinary(packet *UDPPacket) ([]byte, error) {
-	return encodeUDPPacketBinary(packet, 0)
+	var buf []byte
+	return encodeUDPPacketBinary(packet, 0, &buf)
 }
 
-// encodeUDPPacketBinary encodes the packet body after headroom free bytes at
-// the start of the returned buffer.
-func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
+// encodeUDPPacketBinary leaves headroom bytes before the body in scratch.
+func encodeUDPPacketBinary(packet *UDPPacket, headroom int, scratch *[]byte) ([]byte, error) {
 	if packet == nil {
 		return nil, fmt.Errorf("nil UDP packet")
 	}
@@ -58,8 +60,8 @@ func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 		return nil, fmt.Errorf("UDP payload length %d exceeds limit %d", len(packet.Content), MaxUDPPayloadSize)
 	}
 
-	var flags byte
-	var localAddr, remoteAddr binaryUDPAddr
+	flags := udpPacketFlagRemoteAddr
+	var localAddr binaryUDPAddr
 	bodyLen := 1 + 2 + len(packet.Content)
 	if packet.LocalAddr != nil {
 		flags |= udpPacketFlagLocalAddr
@@ -70,9 +72,7 @@ func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 		}
 		bodyLen += binaryUDPAddrLen(localAddr)
 	}
-	flags |= udpPacketFlagRemoteAddr
-	var err error
-	remoteAddr, err = validateBinaryUDPAddr(packet.RemoteAddr)
+	remoteAddr, err := validateBinaryUDPAddr(packet.RemoteAddr)
 	if err != nil {
 		return nil, fmt.Errorf("remote address: %w", err)
 	}
@@ -81,7 +81,11 @@ func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 		return nil, fmt.Errorf("v2 frame payload length %d exceeds limit %d", 2+bodyLen, wire.DefaultMaxFramePayloadSize)
 	}
 
-	buf := make([]byte, headroom+bodyLen)
+	size := headroom + bodyLen
+	if cap(*scratch) < size {
+		*scratch = make([]byte, size)
+	}
+	buf := (*scratch)[:size:size]
 	body := buf[headroom:]
 	body[0] = flags
 	offset := 1
@@ -98,6 +102,16 @@ func encodeUDPPacketBinary(packet *UDPPacket, headroom int) ([]byte, error) {
 // DecodeUDPPacketBinary decodes a V2 binary UDP packet body and returns data
 // that does not alias the input frame buffer.
 func DecodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
+	packet, err := decodeUDPPacketBinary(body)
+	if err != nil {
+		return nil, err
+	}
+	packet.Content = slices.Clone(packet.Content)
+	return packet, nil
+}
+
+// decodeUDPPacketBinary borrows Content from body. Addresses own their IP bytes.
+func decodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
 	if len(body) < 3 {
 		return nil, fmt.Errorf("UDP packet body too short: %d", len(body))
 	}
@@ -143,7 +157,9 @@ func DecodeUDPPacketBinary(body []byte) (*UDPPacket, error) {
 	if remaining > payloadLen {
 		return nil, fmt.Errorf("trailing UDP packet bytes: %d", remaining-payloadLen)
 	}
-	packet.Content = append([]byte(nil), body[offset:offset+payloadLen]...)
+	if payloadLen > 0 {
+		packet.Content = slices.Clip(body[offset:])
+	}
 	return packet, nil
 }
 
@@ -266,6 +282,8 @@ func (rw *V2BinaryUDPPacketReadWriter) ReadMsgInto(out Message) error {
 	return DecodeV2MessageFrameInto(frame, out)
 }
 
+var udpPacketWritePool = sync.Pool{New: func() any { return new([]byte) }}
+
 func (rw *V2BinaryUDPPacketReadWriter) WriteMsg(message Message) error {
 	var packet *UDPPacket
 	switch typed := message.(type) {
@@ -280,13 +298,15 @@ func (rw *V2BinaryUDPPacketReadWriter) WriteMsg(message Message) error {
 		}
 		return rw.conn.WriteFrame(frame)
 	}
-	// Encode after 2 bytes of headroom for the message type, so the body is not copied.
-	payload, err := encodeUDPPacketBinary(packet, 2)
+	// The encoder bounds the buffer by the frame limit. io.Writer must not retain it.
+	scratch := udpPacketWritePool.Get().(*[]byte)
+	defer udpPacketWritePool.Put(scratch)
+	buf, err := encodeUDPPacketBinary(packet, wire.FrameHeaderSize+2, scratch)
 	if err != nil {
 		return err
 	}
-	binary.BigEndian.PutUint16(payload[:2], V2TypeUDPPacketBinary)
-	return rw.conn.WriteFrame(&wire.Frame{Type: wire.FrameTypeMessage, Payload: payload})
+	binary.BigEndian.PutUint16(buf[wire.FrameHeaderSize:], V2TypeUDPPacketBinary)
+	return rw.conn.WriteFrameWithHeadroom(wire.FrameTypeMessage, buf)
 }
 
 func decodeV2BinaryUDPPacketFrame(frame *wire.Frame) (*UDPPacket, error) {
@@ -299,7 +319,8 @@ func decodeV2BinaryUDPPacketFrame(frame *wire.Frame) (*UDPPacket, error) {
 	if binary.BigEndian.Uint16(frame.Payload[:2]) != V2TypeUDPPacketBinary {
 		return nil, unexpectedV2UDPPacketType(frame)
 	}
-	return DecodeUDPPacketBinary(frame.Payload[2:])
+	// ReadFrame gives each packet its own payload, so Content can keep that slice.
+	return decodeUDPPacketBinary(frame.Payload[2:])
 }
 
 func isV2MessageType(frame *wire.Frame, typeID uint16) bool {

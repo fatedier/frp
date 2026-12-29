@@ -63,21 +63,11 @@ const (
 func NewVirtualNetPlugin(pluginCtx PluginContext, options v1.VisitorPluginOptions) (Plugin, error) {
 	opts := options.(*v1.VirtualNetVisitorPluginOptions)
 
-	p := &VirtualNetPlugin{
-		pluginCtx: pluginCtx,
-		routes:    make([]net.IPNet, 0),
-	}
-	if pluginCtx.VnetController != nil {
-		p.routeController = pluginCtx.VnetController
-	}
-
-	p.ctx, p.cancel = context.WithCancel(pluginCtx.Ctx)
-
 	if opts.DestinationIP == "" {
 		return nil, errors.New("destinationIP is required")
 	}
 
-	// Parse DestinationIP and create a host route.
+	// Parse DestinationIP and create a host route before creating a cancelable context.
 	ip := net.ParseIP(opts.DestinationIP)
 	if ip == nil {
 		return nil, fmt.Errorf("invalid destination IP address [%s]", opts.DestinationIP)
@@ -89,7 +79,16 @@ func NewVirtualNetPlugin(pluginCtx PluginContext, options v1.VisitorPluginOption
 	} else {
 		mask = net.CIDRMask(128, 128) // /128 for IPv6
 	}
-	p.routes = append(p.routes, net.IPNet{IP: ip, Mask: mask})
+
+	p := &VirtualNetPlugin{
+		pluginCtx: pluginCtx,
+		routes:    []net.IPNet{{IP: ip, Mask: mask}},
+	}
+	if pluginCtx.VnetController != nil {
+		p.routeController = pluginCtx.VnetController
+	}
+
+	p.ctx, p.cancel = context.WithCancel(pluginCtx.Ctx)
 
 	return p, nil
 }
@@ -108,7 +107,7 @@ func (p *VirtualNetPlugin) Start() {
 	if len(p.routes) > 0 {
 		routeStr = p.routes[0].String()
 	}
-	xl.Infof("starting VirtualNetPlugin for visitor [%s], attempting to register routes for %s", p.pluginCtx.Name, routeStr)
+	xl.Infof("starting VirtualNetPlugin, route [%s]", routeStr)
 
 	go p.run()
 }
@@ -125,18 +124,16 @@ func (p *VirtualNetPlugin) run() {
 
 		select {
 		case <-p.ctx.Done():
-			xl.Infof("VirtualNetPlugin run loop for visitor [%s] stopping (context cancelled before pipe creation).", p.pluginCtx.Name)
 			p.cleanupCurrentControllerConn(xl)
 			return
 		default:
 		}
 
 		controllerConn, pluginConn := net.Pipe()
-		xl.Infof("attempting to register client route for visitor [%s]", p.pluginCtx.Name)
 		if !p.registerControllerConn(controllerConn, pluginConn) {
-			xl.Infof("VirtualNetPlugin run loop for visitor [%s] stopping (context cancelled before route registration).", p.pluginCtx.Name)
 			return
 		}
+		xl.Debugf("registered client route")
 
 		// Wrap with CloseNotifyConn which supports both close notification and error recording
 		var closeErr error
@@ -145,8 +142,6 @@ func (p *VirtualNetPlugin) run() {
 			close(currentCloseSignal) // Signal the run loop on close.
 		})
 
-		xl.Infof("successfully registered client route for visitor [%s]. Starting connection handler with CloseNotifyConn.", p.pluginCtx.Name)
-
 		// Pass the CloseNotifyConn to the visitor for handling.
 		// The visitor can call CloseWithError to record the failure reason.
 		p.pluginCtx.SendConnToVisitor(pluginNotifyConn)
@@ -154,7 +149,6 @@ func (p *VirtualNetPlugin) run() {
 		// Wait for context cancellation or connection close.
 		select {
 		case <-p.ctx.Done():
-			xl.Infof("VirtualNetPlugin run loop stopping for visitor [%s] (context cancelled while waiting).", p.pluginCtx.Name)
 			p.cleanupControllerConn(xl, controllerConn)
 			return
 		case <-currentCloseSignal:
@@ -162,19 +156,17 @@ func (p *VirtualNetPlugin) run() {
 			var reconnectDelay time.Duration
 			if closeErr != nil {
 				p.consecutiveErrors++
-				xl.Warnf("connection closed with error for visitor [%s] (consecutive errors: %d): %v",
-					p.pluginCtx.Name, p.consecutiveErrors, closeErr)
+				xl.Warnf("connection closed with error (consecutive errors: %d): %v", p.consecutiveErrors, closeErr)
 
 				// Exponential backoff: 60s, 120s, 240s, 300s (capped)
 				reconnectDelay = virtualNetReconnectDelay(p.consecutiveErrors)
 			} else {
 				// Reset consecutive errors on successful connection
 				if p.consecutiveErrors > 0 {
-					xl.Infof("connection closed normally for visitor [%s], resetting error counter (was %d)",
-						p.pluginCtx.Name, p.consecutiveErrors)
+					xl.Debugf("connection closed normally, resetting error counter (was %d)", p.consecutiveErrors)
 					p.consecutiveErrors = 0
 				} else {
-					xl.Infof("connection closed normally for visitor [%s]", p.pluginCtx.Name)
+					xl.Debugf("connection closed normally")
 				}
 				reconnectDelay = 10 * time.Second
 			}
@@ -182,16 +174,13 @@ func (p *VirtualNetPlugin) run() {
 			// The visitor closed the plugin side. Close the controller side.
 			p.cleanupControllerConn(xl, controllerConn)
 
-			xl.Infof("waiting %v before attempting reconnection for visitor [%s]...", reconnectDelay, p.pluginCtx.Name)
+			xl.Debugf("reconnecting in %v", reconnectDelay)
 			select {
 			case <-time.After(reconnectDelay):
 			case <-p.ctx.Done():
-				xl.Infof("VirtualNetPlugin reconnection delay interrupted for visitor [%s]", p.pluginCtx.Name)
 				return
 			}
 		}
-
-		xl.Infof("re-establishing virtual connection for visitor [%s]...", p.pluginCtx.Name)
 	}
 }
 
@@ -247,9 +236,8 @@ func (p *VirtualNetPlugin) cleanupControllerConnLocked(xl *xlog.Logger, controll
 
 	if p.routeController != nil &&
 		p.routeController.UnregisterClientRoute(p.pluginCtx.Name, controllerConn) {
-		xl.Infof("unregistered client route for visitor [%s]", p.pluginCtx.Name)
+		xl.Debugf("unregistered client route")
 	}
-	xl.Debugf("cleaning up controllerConn for visitor [%s]", p.pluginCtx.Name)
 	_ = controllerConn.Close()
 	if p.controllerConn == controllerConn {
 		p.controllerConn = nil
@@ -260,7 +248,7 @@ func (p *VirtualNetPlugin) cleanupControllerConnLocked(xl *xlog.Logger, controll
 // Close initiates the plugin shutdown.
 func (p *VirtualNetPlugin) Close() error {
 	xl := xlog.FromContextSafe(p.pluginCtx.Ctx)
-	xl.Infof("closing VirtualNetPlugin for visitor [%s]", p.pluginCtx.Name)
+	xl.Infof("closing VirtualNetPlugin")
 
 	// Signal the run loop goroutine to stop.
 	p.cancel()
@@ -268,7 +256,6 @@ func (p *VirtualNetPlugin) Close() error {
 	// Unregister and close the current connection while holding the same lock
 	// used to check cancellation and register a route in run.
 	p.cleanupCurrentControllerConn(xl)
-	xl.Infof("finished cleaning up connections during close for visitor [%s]", p.pluginCtx.Name)
 
 	return nil
 }

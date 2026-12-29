@@ -16,13 +16,14 @@ package visitor
 
 import (
 	"context"
+	"crypto/cipher"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"sync"
 	"time"
 
-	libio "github.com/fatedier/golib/io"
+	libcrypto "github.com/fatedier/golib/crypto"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
@@ -74,7 +75,8 @@ func NewVisitor(
 	clientCfg *v1.ClientCommonConfig,
 	helper Helper,
 ) (Visitor, error) {
-	xl := xlog.FromContextSafe(ctx).Spawn().AppendPrefix(cfg.GetBaseConfig().Name)
+	base := cfg.GetBaseConfig()
+	xl := xlog.FromContextSafe(ctx).Spawn().AppendPrefix(base.Name)
 	ctx = xlog.NewContext(ctx, xl)
 	var visitor Visitor
 	baseVisitor := BaseVisitor{
@@ -83,18 +85,25 @@ func NewVisitor(
 		ctx:        ctx,
 		internalLn: netpkg.NewInternalListener(),
 	}
-	if cfg.GetBaseConfig().Plugin.Type != "" {
+	if base.Transport.UseEncryption {
+		block, err := libcrypto.NewBlock([]byte(base.SecretKey))
+		if err != nil {
+			return nil, fmt.Errorf("derive visitor encryption block: %w", err)
+		}
+		baseVisitor.encBlock = block
+	}
+	if base.Plugin.Type != "" {
 		p, err := plugin.Create(
-			cfg.GetBaseConfig().Plugin.Type,
+			base.Plugin.Type,
 			plugin.PluginContext{
-				Name:           cfg.GetBaseConfig().Name,
+				Name:           base.Name,
 				Ctx:            ctx,
 				VnetController: helper.VNetController(),
 				SendConnToVisitor: func(conn net.Conn) {
 					_ = baseVisitor.AcceptConn(conn)
 				},
 			},
-			cfg.GetBaseConfig().Plugin.VisitorPluginOptions,
+			base.Plugin.VisitorPluginOptions,
 		)
 		if err != nil {
 			return nil, err
@@ -125,6 +134,7 @@ func NewVisitor(
 
 type BaseVisitor struct {
 	clientCfg  *v1.ClientCommonConfig
+	encBlock   cipher.Block
 	helper     Helper
 	l          net.Listener
 	internalLn *netpkg.InternalListener
@@ -143,7 +153,11 @@ func (v *BaseVisitor) acceptLoop(l net.Listener, name string, handleConn func(ne
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			xl.Warnf("%s listener closed", name)
+			if errors.Is(err, net.ErrClosed) {
+				xl.Debugf("%s listener closed", name)
+			} else {
+				xl.Warnf("%s listener accept error: %v", name, err)
+			}
 			return
 		}
 		go handleConn(conn)
@@ -178,7 +192,13 @@ func (v *BaseVisitor) dialRawVisitorConn(cfg *v1.VisitorBaseConfig) (net.Conn, e
 		UseEncryption:  cfg.Transport.UseEncryption,
 		UseCompression: cfg.Transport.UseCompression,
 	}
-	err = visitorConn.WriteMsg(newVisitorConnMsg)
+	err = func() error {
+		if timeout := time.Duration(v.clientCfg.Transport.DialServerTimeout) * time.Second; timeout > 0 {
+			_ = visitorConn.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = visitorConn.SetWriteDeadline(time.Time{}) }()
+		}
+		return visitorConn.WriteMsg(newVisitorConnMsg)
+	}()
 	if err != nil {
 		visitorConn.Close()
 		return nil, fmt.Errorf("send newVisitorConnMsg to server error: %v", err)
@@ -200,18 +220,16 @@ func (v *BaseVisitor) dialRawVisitorConn(cfg *v1.VisitorBaseConfig) (net.Conn, e
 	return visitorConn, nil
 }
 
-func wrapVisitorConn(conn io.ReadWriteCloser, cfg *v1.VisitorBaseConfig) (io.ReadWriteCloser, func(), error) {
-	rwc := conn
+func (v *BaseVisitor) wrapVisitorConn(conn net.Conn, cfg *v1.VisitorBaseConfig) (net.Conn, error) {
 	if cfg.Transport.UseEncryption {
 		var err error
-		rwc, err = libio.WithEncryption(rwc, []byte(cfg.SecretKey))
+		conn, err = netpkg.WithEncryptionBlockConn(conn, v.encBlock)
 		if err != nil {
-			return nil, func() {}, fmt.Errorf("create encryption stream error: %v", err)
+			return nil, fmt.Errorf("create encryption stream error: %w", err)
 		}
 	}
-	recycleFn := func() {}
 	if cfg.Transport.UseCompression {
-		rwc, recycleFn = libio.WithCompressionFromPool(rwc)
+		conn = netpkg.WithCompressionConn(conn)
 	}
-	return rwc, recycleFn, nil
+	return conn, nil
 }

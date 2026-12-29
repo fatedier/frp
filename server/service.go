@@ -17,6 +17,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -70,7 +71,10 @@ const (
 // established. It is a variable so tests can shorten it.
 var connWriteTimeout = 5 * time.Second
 
-var errControlReplaced = errors.New("control was replaced during login")
+var (
+	errControlReplaced = errors.New("control was replaced during login")
+	errCreateControl   = errors.New("unexpected error when creating new controller")
+)
 
 func init() {
 	crypto.DefaultSalt = "frp"
@@ -94,7 +98,10 @@ type Service struct {
 	kcpListener net.Listener
 
 	// Accept connections using quic
-	quicListener *quic.Listener
+	quicListener  *quic.Listener
+	quicTransport *quic.Transport
+	quicConn      *net.UDPConn
+	quicSessionWG sync.WaitGroup
 
 	// Accept connections using websocket
 	websocketListener net.Listener
@@ -133,7 +140,8 @@ type Service struct {
 	sshTunnelGateway *ssh.Gateway
 
 	// Auth runtime and encryption materials
-	auth *auth.ServerAuth
+	auth     *auth.ServerAuth
+	encBlock cipher.Block
 
 	tlsConfig *tls.Config
 
@@ -161,8 +169,13 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	encBlock, err := crypto.NewBlock(authRuntime.EncryptionKey())
+	if err != nil {
+		return nil, fmt.Errorf("derive server encryption block: %w", err)
+	}
 
 	clientRegistry := registry.NewClientRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
 	svr := &Service{
 		ctlManager:     NewControlManager(clientRegistry),
 		clientRegistry: clientRegistry,
@@ -170,13 +183,16 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		pluginManager:  plugin.NewManager(),
 		rc: &controller.ResourceController{
 			VisitorManager: visitor.NewManager(),
+			StatsClock:     netpkg.NewCoarseClock(netpkg.DefaultCoarseClockResolution),
 		},
 		sshTunnelListener: netpkg.NewInternalListener(),
 		httpVhostRouter:   vhost.NewRouters(),
 		auth:              authRuntime,
+		encBlock:          encBlock,
 		tlsConfig:         tlsConfig,
 		cfg:               cfg,
-		ctx:               context.Background(),
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 	initialized := false
 	defer func() {
@@ -194,7 +210,12 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			return nil, fmt.Errorf("create server listener error, %v", err)
 		}
 
-		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(l, cfg.TCPMuxPassthrough, vhostReadWriteTimeout)
+		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(
+			l,
+			cfg.TCPMuxPassthrough,
+			vhostReadWriteTimeout,
+			tcpmux.WithNotFoundPage(vhost.NewNotFoundPage(cfg.Custom404Page)),
+		)
 		if err != nil {
 			_ = l.Close()
 			return nil, fmt.Errorf("create vhost tcpMuxer error, %v", err)
@@ -214,9 +235,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	// Init TCP mux group controller
 	svr.rc.TCPMuxGroupCtl = group.NewTCPMuxGroupCtl(svr.rc.TCPMuxHTTPConnectMuxer)
-
-	// Init 404 not found page
-	vhost.NotFoundPagePath = cfg.Custom404Page
 
 	var (
 		httpMuxOn  bool
@@ -261,16 +279,30 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	if cfg.QUICBindPort > 0 {
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.QUICBindPort))
+		udpAddr, err := net.ResolveUDPAddr("udp", address)
+		if err != nil {
+			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
+		}
+		udpConn, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
+		}
 		quicTLSCfg := tlsConfig.Clone()
 		quicTLSCfg.NextProtos = []string{"frp"}
-		svr.quicListener, err = quic.ListenAddr(address, quicTLSCfg, &quic.Config{
+		tr := &quic.Transport{Conn: udpConn}
+		ln, err := tr.Listen(quicTLSCfg, &quic.Config{
 			MaxIdleTimeout:     time.Duration(cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
 			MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 		})
 		if err != nil {
+			_ = tr.Close()
+			_ = udpConn.Close()
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
 		}
+		svr.quicConn = udpConn
+		svr.quicTransport = tr
+		svr.quicListener = ln
 		log.Infof("frps quic listen on %s", address)
 	}
 
@@ -294,6 +326,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if cfg.VhostHTTPPort > 0 {
 		rp := vhost.NewHTTPReverseProxy(vhost.HTTPReverseProxyOptions{
 			ResponseHeaderTimeoutS: cfg.VhostHTTPTimeout,
+			NotFoundPagePath:       cfg.Custom404Page,
 		}, svr.httpVhostRouter)
 		svr.rc.HTTPReverseProxy = rp
 
@@ -305,6 +338,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			Addr:              address,
 			Handler:           rp,
 			ReadHeaderTimeout: 60 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			Protocols:         protocols,
 		}
 		var l net.Listener
@@ -411,15 +445,11 @@ func metricsCollectors(cfg *v1.ServerConfig) (mem bool, prometheus bool) {
 }
 
 func (svr *Service) Run(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
 	svr.lifecycleMu.Lock()
 	if svr.closed {
 		svr.lifecycleMu.Unlock()
-		cancel()
 		return
 	}
-	svr.ctx = ctx
-	svr.cancel = cancel
 	svr.lifecycleMu.Unlock()
 	defer svr.Close()
 	if ctx.Err() != nil {
@@ -438,7 +468,7 @@ func (svr *Service) Run(ctx context.Context) {
 			log.Warnf("webServer /metrics is deprecated; configure metricsServer.port instead")
 		}
 		if svr.cfg.MetricsServer.Port == 0 {
-			log.Infof("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
+			log.Warnf("webServer /healthz is deprecated; health probes can migrate to metricsServer.port")
 		}
 		go func() {
 			log.Infof("dashboard listen on %s", svr.webServer.Address())
@@ -476,6 +506,13 @@ func (svr *Service) Run(ctx context.Context) {
 		go svr.sshTunnelGateway.Run()
 	}
 
+	if svr.rc.VhostHTTPSMuxer != nil {
+		go svr.rc.VhostHTTPSMuxer.Run()
+	}
+	if svr.rc.TCPMuxHTTPConnectMuxer != nil {
+		go svr.rc.TCPMuxHTTPConnectMuxer.Run()
+	}
+
 	svr.HandleListener(svr.listener, false)
 
 	<-svr.ctx.Done()
@@ -498,7 +535,7 @@ func (svr *Service) closeResources() {
 		svr.kcpListener.Close()
 	}
 	if svr.quicListener != nil {
-		svr.quicListener.Close()
+		_ = svr.quicListener.Close()
 	}
 	if svr.websocketListener != nil {
 		svr.websocketListener.Close()
@@ -523,6 +560,9 @@ func (svr *Service) closeResources() {
 		// Close even if Serve has not registered its listener yet.
 		svr.httpVhostListener.Close()
 	}
+	if svr.rc != nil && svr.rc.HTTPReverseProxy != nil {
+		svr.rc.HTTPReverseProxy.Close()
+	}
 	if svr.sshTunnelGateway != nil {
 		svr.sshTunnelGateway.Close()
 	}
@@ -531,6 +571,13 @@ func (svr *Service) closeResources() {
 		svr.muxer.Close()
 	}
 	svr.ctlManager.Close()
+	svr.quicSessionWG.Wait()
+	if svr.quicTransport != nil {
+		_ = svr.quicTransport.Close()
+	}
+	if svr.quicConn != nil {
+		_ = svr.quicConn.Close()
+	}
 }
 
 func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool, session io.Closer, gate *preLoginGate) {
@@ -551,14 +598,14 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			Login:         *m,
 			ClientAddress: conn.RemoteAddr().String(),
 		}
-		retContent, err := svr.pluginManager.Login(content)
+		retContent, err := svr.pluginManager.Login(svr.ctx, content)
 		var ctl *Control
 		if err == nil {
 			m = &retContent.Login
 			controlConn := acceptedConn.conn
 			if !internal {
 				var controlRW io.ReadWriter
-				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.auth.EncryptionKey())
+				controlRW, err = acceptedConn.newControlReadWriter(conn, svr.auth.EncryptionKey(), svr.encBlock)
 				if err == nil {
 					controlConn = acceptedConn.messageConnFor(controlRW)
 				}
@@ -575,7 +622,10 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 		}
 
 		if err != nil {
-			xl.Warnf("register control error: %v", err)
+			// RegisterControl already logged the underlying creation error.
+			if !errors.Is(err, errCreateControl) {
+				xl.Warnf("register control error: %v", err)
+			}
 			if ctl != nil {
 				svr.ctlManager.Remove(ctl)
 			}
@@ -588,7 +638,11 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 				xl.Warnf("write login error response error: %v", writeErr)
 			}
 			if ctl != nil {
-				_ = ctl.Close()
+				if errors.Is(err, errControlReplaced) {
+					_ = ctl.Close()
+				} else {
+					_ = ctl.closeStream()
+				}
 			} else {
 				conn.Close()
 			}
@@ -615,6 +669,7 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			acceptedConn.wireProtocol,
 			acceptedConn.clientHelloPresent,
 		); err != nil {
+			xl.Warnf("[%s] register work conn error: %v", m.RunID, err)
 			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
 				return acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
 					Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
@@ -625,7 +680,8 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			conn.Close()
 		}
 	case *msg.NewVisitorConn:
-		if err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol); err != nil {
+		prepared, err := svr.prepareVisitorConn(conn, m, acceptedConn.wireProtocol)
+		if err != nil {
 			xl.Warnf("register visitor conn error: %v", err)
 			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
 				return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
@@ -636,14 +692,23 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 				xl.Warnf("write visitor conn error response error: %v", writeErr)
 			}
 			conn.Close()
-		} else {
-			_ = acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
+			return
+		}
+		if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+			return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
 				ProxyName: m.ProxyName,
 				Error:     "",
 			})
+		}); writeErr != nil {
+			xl.Warnf("write visitor conn response error: %v", writeErr)
+			prepared.Cancel()
+			return
+		}
+		if err := prepared.Commit(); err != nil {
+			xl.Warnf("commit visitor conn error: %v", err)
 		}
 	default:
-		log.Warnf("error message type for the new connection [%s]", conn.RemoteAddr().String())
+		log.Debugf("error message type for the new connection [%v]", conn.RemoteAddr())
 		conn.Close()
 	}
 }
@@ -711,7 +776,7 @@ func (ac *acceptedConnection) messageConnFor(rw io.ReadWriter) *msg.Conn {
 	return msg.NewConn(ac.conn, msg.NewReadWriter(rw, ac.wireProtocol))
 }
 
-func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte) (io.ReadWriter, error) {
+func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte, block cipher.Block) (io.ReadWriter, error) {
 	if ac.wireProtocol == wire.ProtocolV2 {
 		if ac.cryptoContext == nil {
 			return nil, fmt.Errorf("missing v2 crypto negotiation")
@@ -724,7 +789,7 @@ func (ac *acceptedConnection) newControlReadWriter(rw io.ReadWriter, key []byte)
 			ac.cryptoContext.TranscriptHash,
 		)
 	}
-	return netpkg.NewCryptoReadWriter(rw, key)
+	return netpkg.NewCryptoReadWriterWithBlock(rw, block)
 }
 
 func (ac *acceptedConnection) readFirstV2Msg(conn net.Conn, wireConn *wire.Conn) (msg.Message, error) {
@@ -786,6 +851,11 @@ func (ac *acceptedConnection) handleClientHello(conn net.Conn, wireConn *wire.Co
 	return nil
 }
 
+func (svr *Service) yamuxConfig(ctx context.Context) *fmux.Config {
+	interval := time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
+	return netpkg.NewYamuxConfig(interval, xlog.NewTraceWriter(xlog.FromContextSafe(ctx)))
+}
+
 // HandleListener accepts connections from client and call handleConnection to handle them.
 // If internal is true, it means that this listener is used for internal communication like ssh tunnel gateway.
 // TODO(fatedier): Pass some parameters of listener/connection through context to avoid passing too many parameters.
@@ -794,52 +864,54 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
-			log.Warnf("listener for incoming connections from client closed")
+			// The golib mux listeners return an untyped error on service shutdown.
+			svr.lifecycleMu.Lock()
+			closed := svr.closed
+			svr.lifecycleMu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) ||
+				errors.Is(err, netpkg.ErrKCPListenerClosed) || errors.Is(err, netpkg.ErrWebsocketListenerClosed) {
+				log.Debugf("listener for incoming connections from client closed: %v", err)
+			} else {
+				log.Warnf("accept client connection error: %v", err)
+			}
 			return
 		}
-		// inject xlog object into net.Conn context
-		xl := xlog.New()
-		ctx := context.Background()
-
-		c = netpkg.NewContextConn(xlog.NewContext(ctx, xl), c)
 
 		// Start a new goroutine to handle connection.
-		go func(ctx context.Context, frpConn net.Conn) {
+		go func(frpConn net.Conn) {
+			// Keep mutable log prefixes out of the context shared by mux streams.
+			ctx := context.Background()
+			remoteAddr := frpConn.RemoteAddr()
 			if !internal {
-				log.Tracef("start check TLS connection...")
+				log.Tracef("start check TLS connection from [%v]", remoteAddr)
 				originConn := frpConn
 				forceTLS := svr.cfg.Transport.TLS.Force
 				var isTLS, custom bool
 				var err error
 				frpConn, isTLS, custom, err = netpkg.CheckAndEnableTLSServerConnWithTimeout(frpConn, svr.tlsConfig, forceTLS, connReadTimeout)
 				if err != nil {
-					log.Warnf("checkAndEnableTLSServerConnWithTimeout error: %v", err)
+					log.Debugf("checkAndEnableTLSServerConnWithTimeout error from [%v]: %v", remoteAddr, err)
 					originConn.Close()
 					return
 				}
-				log.Tracef("check TLS connection success, isTLS: %v custom: %v internal: %v", isTLS, custom, internal)
+				log.Tracef("check TLS connection from [%v] success, isTLS: %v custom: %v internal: %v", remoteAddr, isTLS, custom, internal)
 			}
 
 			if lo.FromPtr(svr.cfg.Transport.TCPMux) && !internal {
-				fmuxCfg := fmux.DefaultConfig()
-				fmuxCfg.KeepAliveInterval = time.Duration(svr.cfg.Transport.TCPMuxKeepaliveInterval) * time.Second
-				// Use trace level for yamux logs
-				fmuxCfg.LogOutput = xlog.NewTraceWriter(xlog.FromContextSafe(ctx))
-				fmuxCfg.MaxStreamWindowSize = 6 * 1024 * 1024
-				session, err := fmux.Server(frpConn, fmuxCfg)
+				session, err := fmux.Server(frpConn, svr.yamuxConfig(ctx))
 				if err != nil {
-					log.Warnf("failed to create mux connection: %v", err)
+					log.Warnf("failed to create mux connection from [%v]: %v", remoteAddr, err)
 					frpConn.Close()
 					return
 				}
-				gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+				gate := newPreLoginGate(xlog.FromContextSafe(ctx), fmt.Sprint(remoteAddr), func() {
 					_ = session.Close()
 				})
 
 				for {
 					stream, err := session.AcceptStream()
 					if err != nil {
-						log.Debugf("accept new mux stream error: %v", err)
+						log.Debugf("accept new mux stream error from [%v]: %v", remoteAddr, err)
 						gate.close()
 						session.Close()
 						return
@@ -852,39 +924,69 @@ func (svr *Service) HandleListener(l net.Listener, internal bool) {
 			} else {
 				svr.handleConnection(ctx, frpConn, internal, nil, nil)
 			}
-		}(ctx, c)
+		}(c)
 	}
 }
 
+type quicSessionCloser struct{ *quic.Conn }
+
+func (c quicSessionCloser) Close() error {
+	return c.CloseWithError(0, "")
+}
+
 func (svr *Service) HandleQUICListener(l *quic.Listener) {
+	svrCtx := svr.ctx
+	if svrCtx == nil {
+		svrCtx = context.Background()
+	}
 	// Listen for incoming connections from client.
 	for {
-		c, err := l.Accept(context.Background())
+		c, err := l.Accept(svrCtx)
 		if err != nil {
-			log.Warnf("quic listener for incoming connections from client closed")
+			if errors.Is(err, quic.ErrServerClosed) || svrCtx.Err() != nil {
+				log.Debugf("quic listener for incoming connections from client closed: %v", err)
+			} else {
+				log.Warnf("accept quic client connection error: %v", err)
+			}
 			return
 		}
+		svr.lifecycleMu.Lock()
+		if svr.closed {
+			svr.lifecycleMu.Unlock()
+			_ = c.CloseWithError(0, "")
+			return
+		}
+		tracked := svr.cancel != nil
+		if tracked {
+			svr.quicSessionWG.Add(1)
+		}
+		svr.lifecycleMu.Unlock()
+
 		// Start a new goroutine to handle connection.
 		go func(ctx context.Context, frpConn *quic.Conn) {
+			if tracked {
+				defer svr.quicSessionWG.Done()
+			}
+			session := quicSessionCloser{frpConn}
 			gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
-				_ = frpConn.CloseWithError(0, "")
+				_ = session.Close()
 			})
+			defer func() {
+				gate.close()
+				_ = session.Close()
+			}()
 			for {
-				stream, err := frpConn.AcceptStream(context.Background())
+				stream, err := frpConn.AcceptStream(svrCtx)
 				if err != nil {
 					log.Debugf("accept new quic mux stream error: %v", err)
-					gate.close()
-					_ = frpConn.CloseWithError(0, "")
 					return
 				}
 				if !gate.allowStream() {
 					continue
 				}
-				// The QUIC connection itself bounds the streams, so no yamux
-				// session is passed to handleConnection.
-				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
+				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, session, gate)
 			}
-		}(context.Background(), c)
+		}(c.Context(), c)
 	}
 }
 
@@ -921,8 +1023,11 @@ func (svr *Service) RegisterControl(
 		return nil, fmt.Errorf("invalid run id: %w", err)
 	}
 
-	ctx := netpkg.NewContextFromConn(ctlConn)
-	xl := xlog.FromContextSafe(ctx)
+	ctx := svr.ctx
+	if ctx == nil {
+		ctx = netpkg.NewContextFromConn(ctlConn)
+	}
+	xl := netpkg.NewLogFromConn(ctlConn)
 	xl.AppendPrefix(loginMsg.RunID)
 	ctx = xlog.NewContext(ctx, xl)
 	xl.Infof("client login info: ip [%s] version [%s] hostname [%s] os [%s] arch [%s]",
@@ -933,27 +1038,28 @@ func (svr *Service) RegisterControl(
 	if internal && loginMsg.ClientSpec.AlwaysAuthPass {
 		authVerifier = auth.AlwaysPassVerifier
 	}
-	if err := authVerifier.VerifyLogin(loginMsg); err != nil {
+	sessionVerifier, err := authVerifier.VerifyLogin(ctx, loginMsg)
+	if err != nil {
 		return nil, err
 	}
 
 	ctl, err := NewControl(ctx, &SessionContext{
-		RC:             svr.rc,
-		PxyManager:     svr.pxyManager,
-		PluginManager:  svr.pluginManager,
-		AuthVerifier:   authVerifier,
-		EncryptionKey:  svr.auth.EncryptionKey(),
-		Conn:           ctlConn,
-		Session:        session,
-		LoginMsg:       loginMsg,
-		ServerCfg:      svr.cfg,
-		WireProtocol:   wireProtocol,
-		UDPPacketCodec: udpPacketCodec,
+		RC:              svr.rc,
+		PxyManager:      svr.pxyManager,
+		PluginManager:   svr.pluginManager,
+		AuthVerifier:    sessionVerifier,
+		EncryptionBlock: svr.encBlock,
+		Conn:            ctlConn,
+		Session:         session,
+		LoginMsg:        loginMsg,
+		ServerCfg:       svr.cfg,
+		WireProtocol:    wireProtocol,
+		UDPPacketCodec:  udpPacketCodec,
 	})
 	if err != nil {
 		xl.Warnf("create new controller error: %v", err)
 		// don't return detailed errors to client
-		return nil, fmt.Errorf("unexpected error when creating new controller")
+		return nil, errCreateControl
 	}
 
 	if err := svr.ctlManager.Add(ctl); err != nil {
@@ -982,10 +1088,8 @@ func (svr *Service) RegisterWorkConn(
 	if workClientHelloPresent {
 		return fmt.Errorf("ClientHello is not allowed on work connections")
 	}
-	xl := netpkg.NewLogFromConn(workConn)
 	ctl, exist := svr.ctlManager.GetByID(newMsg.RunID)
 	if !exist {
-		xl.Warnf("no client control found for run id [%s]", newMsg.RunID)
 		return fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
 	}
 	if workWireProtocol != ctl.sessionCtx.WireProtocol {
@@ -1001,26 +1105,28 @@ func (svr *Service) RegisterWorkConn(
 		},
 		NewWorkConn: *newMsg,
 	}
-	retContent, err := svr.pluginManager.NewWorkConn(content)
+	retContent, err := svr.pluginManager.NewWorkConn(ctl.ctx, content)
 	if err == nil {
 		newMsg = &retContent.NewWorkConn
 		// Check auth.
-		err = ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(newMsg)
+		err = ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(ctl.ctx, newMsg)
 	}
 	if err != nil {
-		xl.Warnf("invalid NewWorkConn with run id [%s]", newMsg.RunID)
 		return err
 	}
 	return svr.ctlManager.RegisterWorkConn(ctl, proxy.NewWorkConn(workConn))
 }
 
-func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) error {
+func (svr *Service) prepareVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) (*visitor.PreparedConn, error) {
+	var prepared *visitor.PreparedConn
 	admit := func(visitorUser, visitorWireProtocol, visitorUDPPacketCodec string) error {
 		if visitorWireProtocol == "" {
 			visitorWireProtocol = wireProtocol
 		}
-		return svr.rc.VisitorManager.NewConn(newMsg.ProxyName, visitorConn, newMsg.Timestamp, newMsg.SignKey,
+		var err error
+		prepared, err = svr.rc.VisitorManager.PrepareConn(newMsg.ProxyName, visitorConn, newMsg.Timestamp, newMsg.SignKey,
 			newMsg.UseEncryption, newMsg.UseCompression, visitorUser, visitorWireProtocol, visitorUDPPacketCodec)
+		return err
 	}
 	// TODO(deprecation): Compatible with old versions, can be without runID, user is empty. In later versions, it will be mandatory to include runID.
 	// If runID is required, it is not compatible with versions prior to v0.50.0.
@@ -1032,12 +1138,23 @@ func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVis
 			return admit(visitorUser, controlWireProtocol, controlUDPPacketCodec)
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !admitted {
-			return fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
+			return nil, fmt.Errorf("no client control found for run id [%s]", newMsg.RunID)
 		}
-		return nil
+		return prepared, nil
 	}
-	return admit("", wireProtocol, "")
+	if err := admit("", wireProtocol, ""); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (svr *Service) RegisterVisitorConn(visitorConn net.Conn, newMsg *msg.NewVisitorConn, wireProtocol string) error {
+	prepared, err := svr.prepareVisitorConn(visitorConn, newMsg, wireProtocol)
+	if err != nil {
+		return err
+	}
+	return prepared.Commit()
 }

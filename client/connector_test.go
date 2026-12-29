@@ -17,14 +17,21 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	fmux "github.com/fatedier/yamux"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/quic-go/quic-go/qlogwriter"
@@ -32,7 +39,20 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
+	"github.com/fatedier/frp/pkg/util/xlog"
 )
+
+func TestConnectorYamuxConfig(t *testing.T) {
+	c := &defaultConnectorImpl{ctx: t.Context(), cfg: &v1.ClientCommonConfig{}}
+	c.cfg.Transport.TCPMuxKeepaliveInterval = 17
+	cfg := c.yamuxConfig()
+	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
+	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
+	require.Equal(t, 17*time.Second, cfg.KeepAliveInterval)
+	require.IsType(t, xlog.LogWriter{}, cfg.LogOutput)
+	require.NoError(t, fmux.VerifyConfig(cfg))
+}
 
 func TestNewConnector(t *testing.T) {
 	for _, protocol := range []string{"quic", "QuIc", "tcp", "kcp", "websocket", "wss", ""} {
@@ -48,6 +68,250 @@ func TestNewConnector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectorConfigErrors(t *testing.T) {
+	for _, protocol := range []string{"tcp", "quic"} {
+		t.Run(protocol, func(t *testing.T) {
+			cfg := &v1.ClientCommonConfig{ServerAddr: "127.0.0.1"}
+			cfg.Transport.Protocol = protocol
+			cfg.Transport.TCPMux = new(true)
+			cfg.Transport.TLS.Enable = new(true)
+			cfg.Transport.TLS.TrustedCaFile = filepath.Join(t.TempDir(), "missing.crt")
+			c := NewConnector(t.Context(), cfg)
+			defer c.Close()
+			err := c.Open()
+			require.ErrorContains(t, err, "build tls configuration")
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+	t.Run("proxy url", func(t *testing.T) {
+		cfg := &v1.ClientCommonConfig{}
+		cfg.Transport.ProxyURL = "http://%zz"
+		c := NewConnector(t.Context(), cfg)
+		defer c.Close()
+		_, err := c.Connect()
+		require.ErrorContains(t, err, "parse proxy url")
+		var parseErr *url.Error
+		require.ErrorAs(t, err, &parseErr)
+	})
+}
+
+func TestDefaultConnectorTLSConfigCache(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &v1.ClientCommonConfig{ServerAddr: "example.com"}
+	opts := &cfg.Transport.TLS
+	opts.Enable = new(true)
+	opts.CertFile = filepath.Join(dir, "client.crt")
+	opts.KeyFile = filepath.Join(dir, "client.key")
+	opts.TrustedCaFile = filepath.Join(dir, "ca.crt")
+	writeCerts := func() []byte {
+		t.Helper()
+		server, err := transport.NewServerTLSConfig("", "", "")
+		require.NoError(t, err)
+		cert := server.Certificates[0]
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		require.NoError(t, err)
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+		require.NoError(t, os.WriteFile(opts.CertFile, certPEM, 0o600))
+		require.NoError(t, os.WriteFile(opts.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600))
+		require.NoError(t, os.WriteFile(opts.TrustedCaFile, certPEM, 0o600))
+		return cert.Certificate[0]
+	}
+
+	original := writeCerts()
+	c := NewConnector(t.Context(), cfg).(*defaultConnectorImpl)
+	first, err := c.tlsConfig()
+	require.NoError(t, err)
+	require.Equal(t, cfg.ServerAddr, first.ServerName)
+	require.NotNil(t, first.ClientSessionCache)
+	require.Equal(t, original, first.Certificates[0].Certificate[0])
+
+	require.NoError(t, os.Remove(opts.TrustedCaFile))
+	next := NewConnector(t.Context(), cfg).(*defaultConnectorImpl)
+	_, err = next.tlsConfig()
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.Remove(opts.CertFile))
+	require.NoError(t, os.Remove(opts.KeyFile))
+	cached, err := c.tlsConfig()
+	require.NoError(t, err)
+	require.Same(t, first, cached)
+
+	replacement := writeCerts()
+	reloaded, err := next.tlsConfig()
+	require.NoError(t, err)
+	require.NotSame(t, first, reloaded)
+	require.NotSame(t, first.ClientSessionCache, reloaded.ClientSessionCache)
+	require.Equal(t, replacement, reloaded.Certificates[0].Certificate[0])
+	require.False(t, first.RootCAs.Equal(reloaded.RootCAs))
+}
+
+func newTestTLSConnector(t testing.TB, version uint16) Connector {
+	t.Helper()
+	server, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	server.MinVersion, server.MaxVersion = version, version
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", server)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = conn.Write([]byte{1})
+			}()
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	cfg := &v1.ClientCommonConfig{ServerAddr: addr.IP.String(), ServerPort: addr.Port}
+	cfg.Transport.Protocol = "tcp"
+	cfg.Transport.TCPMux = new(false)
+	cfg.Transport.TLS.Complete()
+	c := NewConnector(t.Context(), cfg)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Open())
+	return c
+}
+
+func dialTestTLS(t testing.TB, c Connector) tls.ConnectionState {
+	t.Helper()
+	conn, err := c.Connect()
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	// Read application data so TLS 1.3 processes the post-handshake ticket.
+	_, err = io.ReadFull(conn, make([]byte, 1))
+	require.NoError(t, err)
+	return conn.(*tls.Conn).ConnectionState()
+}
+
+func TestDefaultConnectorTLSSessionResumption(t *testing.T) {
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		t.Run(tls.VersionName(version), func(t *testing.T) {
+			c := newTestTLSConnector(t, version)
+			first := dialTestTLS(t, c)
+			require.Equal(t, version, first.Version)
+			require.False(t, first.DidResume)
+			require.True(t, dialTestTLS(t, c).DidResume)
+		})
+	}
+}
+
+func TestDefaultConnectorConcurrentTLS(t *testing.T) {
+	c := newTestTLSConnector(t, tls.VersionTLS13)
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			require.True(t, dialTestTLS(t, c).HandshakeComplete)
+			require.True(t, dialTestTLS(t, c).DidResume)
+		})
+	}
+}
+
+func TestRealConnectStalledHandshake(t *testing.T) {
+	t.Parallel()
+	for _, protocol := range []string{"tcp", "websocket"} {
+		for _, mode := range []string{"timeout", "cancel"} {
+			t.Run(protocol+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				require.NoError(t, err)
+				defer ln.Close()
+				require.NoError(t, ln.SetDeadline(time.Now().Add(3*time.Second)))
+				addr := ln.Addr().(*net.TCPAddr)
+				cfg := &v1.ClientCommonConfig{ServerAddr: addr.IP.String(), ServerPort: addr.Port}
+				cfg.Transport.Protocol = protocol
+				if protocol == "tcp" {
+					cfg.Transport.TLS.Complete()
+				}
+				if mode == "timeout" {
+					cfg.Transport.DialServerTimeout = 1
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c := &defaultConnectorImpl{ctx: ctx, cfg: cfg}
+				result := make(chan error, 1)
+				go func() {
+					conn, err := c.realConnect()
+					if conn != nil {
+						conn.Close()
+					}
+					result <- err
+				}()
+
+				// Wait for the TLS ClientHello or HTTP upgrade request, then withhold the response.
+				peer, err := ln.Accept()
+				require.NoError(t, err)
+				defer peer.Close()
+				require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+				_, err = io.ReadFull(peer, make([]byte, 1))
+				require.NoError(t, err)
+				if mode == "cancel" {
+					cancel()
+					require.ErrorIs(t, waitConnectorResult(t, result, time.Second), context.Canceled)
+					return
+				}
+				var netErr net.Error
+				require.ErrorAs(t, waitConnectorResult(t, result, 3*time.Second), &netErr)
+				require.True(t, netErr.Timeout())
+			})
+		}
+	}
+}
+
+func TestRealConnectClearsHandshakeDeadline(t *testing.T) {
+	t.Parallel()
+	server, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", server)
+	require.NoError(t, err)
+	ws := netpkg.NewWebsocketListener(ln)
+	defer ws.Close()
+	addr := ln.Addr().(*net.TCPAddr)
+	cfg := &v1.ClientCommonConfig{ServerAddr: addr.IP.String(), ServerPort: addr.Port}
+	cfg.Transport.Protocol = "wss"
+	cfg.Transport.DialServerTimeout = 1
+	c := &defaultConnectorImpl{ctx: t.Context(), cfg: cfg}
+	conn, err := c.realConnect()
+	require.NoError(t, err)
+	defer conn.Close()
+	peer, err := ws.Accept()
+	require.NoError(t, err)
+	defer peer.Close()
+
+	// Exercise both directions after the original handshake deadline has passed.
+	time.Sleep(time.Second)
+	require.NoError(t, peer.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = conn.Write([]byte("ping"))
+	require.NoError(t, err)
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(peer, buf)
+	require.NoError(t, err)
+	require.Equal(t, "ping", string(buf))
+	_, err = peer.Write([]byte("pong"))
+	require.NoError(t, err)
+	_, err = io.ReadFull(conn, buf)
+	require.NoError(t, err)
+	require.Equal(t, "pong", string(buf))
+}
+
+func BenchmarkDefaultConnectorTLS(b *testing.B) {
+	c := newTestTLSConnector(b, tls.VersionTLS13)
+	dialTestTLS(b, c)
+	b.ReportAllocs()
+	resumed := 0
+	for b.Loop() {
+		if dialTestTLS(b, c).DidResume {
+			resumed++
+		}
+	}
+	b.ReportMetric(float64(resumed)/float64(b.N), "resumed/op")
 }
 
 func listenQUICLoopbackUDP(t *testing.T, network string) *net.UDPConn {
@@ -134,11 +398,16 @@ func requireUDP4PortReleased(t *testing.T, client net.Addr) {
 
 func waitQUICResult(t *testing.T, result <-chan error) error {
 	t.Helper()
+	return waitConnectorResult(t, result, time.Second)
+}
+
+func waitConnectorResult(t *testing.T, result <-chan error, limit time.Duration) error {
+	t.Helper()
 	select {
 	case err := <-result:
 		return err
-	case <-time.After(time.Second):
-		t.Fatal("QUIC operation did not return promptly after Close")
+	case <-time.After(limit):
+		t.Fatalf("connector operation did not return within %s", limit)
 		return nil
 	}
 }
@@ -263,10 +532,49 @@ func (*quicDialParent) Value(any) any { return nil }
 
 func (p *quicDialParent) AfterFunc(f func()) func() bool {
 	p.children.Add(1)
-	stop := context.AfterFunc(p.Context, f)
+	// A timeout and the deferred cancel can both unregister the same child.
+	release := sync.OnceFunc(func() { p.children.Add(-1) })
+	stop := context.AfterFunc(p.Context, func() {
+		release()
+		f()
+	})
 	return func() bool {
-		p.children.Add(-1)
+		release()
 		return stop()
+	}
+}
+
+func TestQUICConnectorStalledDial(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"timeout", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			socket := listenQUICLoopbackUDP(t, "udp4")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			parent := &quicDialParent{Context: ctx}
+			cfg := quicClientConfig(socket.LocalAddr())
+			cfg.Transport.DialServerTimeout = 1
+			c := NewConnector(parent, cfg).(*quicConnector)
+			defer c.Close()
+			result := make(chan error, 1)
+			go func() { result <- c.Open() }()
+
+			require.NoError(t, socket.SetReadDeadline(time.Now().Add(2*time.Second)))
+			_, _, err := socket.ReadFromUDP(make([]byte, 2048))
+			require.NoError(t, err)
+			require.Equal(t, int32(1), parent.children.Load())
+			if mode == "cancel" {
+				cancel()
+				require.ErrorIs(t, waitQUICResult(t, result), context.Canceled)
+			} else {
+				require.ErrorIs(t, waitConnectorResult(t, result, 3*time.Second), context.DeadlineExceeded)
+				require.NoError(t, ctx.Err())
+			}
+			require.Empty(t, c.dialCancels)
+			require.Zero(t, parent.children.Load())
+			require.Nil(t, c.conn)
+			require.Nil(t, c.transport)
+		})
 	}
 }
 
@@ -463,6 +771,79 @@ func (tr streamsBlockedTrace) RecordEvent(event qlogwriter.Event) {
 			default:
 			}
 		}
+	}
+}
+
+func TestQUICConnectorBlockedStream(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		timeout int64
+		cancel  bool
+	}{
+		{"timeout", 1, false},
+		{"cancel", 0, true},
+		{"cancel-before-timeout", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocked := make(streamsBlockedTrace, 1)
+			listener := newQUICListener(t, "udp4", &quic.Config{
+				MaxIncomingStreams: 1,
+				Tracer:             func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return blocked },
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			parent := &quicDialParent{Context: ctx}
+			cfg := quicClientConfig(listener.Addr())
+			cfg.Transport.DialServerTimeout = tc.timeout
+			c := NewConnector(parent, cfg).(*quicConnector)
+			defer c.Close()
+			require.NoError(t, c.Open())
+			require.Zero(t, parent.children.Load())
+			conn := c.conn
+			peer, err := listener.Accept(ctx)
+			require.NoError(t, err)
+			defer peer.CloseWithError(0, "")
+			first, err := c.Connect()
+			require.NoError(t, err)
+			defer first.Close()
+			result := make(chan error, 1)
+			go func() {
+				_, err := c.Connect()
+				result <- err
+			}()
+			select {
+			case <-blocked:
+			case err := <-result:
+				t.Fatalf("second Connect returned before blocking: %v", err)
+			case <-ctx.Done():
+				t.Fatal("peer did not receive STREAMS_BLOCKED")
+			}
+			if tc.cancel {
+				cancel()
+				require.ErrorIs(t, waitQUICResult(t, result), context.Canceled)
+				return
+			}
+			require.ErrorIs(t, waitConnectorResult(t, result, 3*time.Second), context.DeadlineExceeded)
+			require.NoError(t, ctx.Err())
+			require.NoError(t, conn.Context().Err())
+
+			// Finish both directions of the first stream to return the peer's credit.
+			_, err = first.Write([]byte("ping"))
+			require.NoError(t, err)
+			incoming, err := peer.AcceptStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, incoming.Close())
+			require.NoError(t, first.Close())
+			require.NoError(t, incoming.SetReadDeadline(time.Now().Add(time.Second)))
+			data, err := io.ReadAll(incoming)
+			require.NoError(t, err)
+			require.Equal(t, "ping", string(data))
+			next, err := c.Connect()
+			require.NoError(t, err)
+			require.NoError(t, next.Close())
+			require.Same(t, conn, c.conn)
+		})
 	}
 }
 

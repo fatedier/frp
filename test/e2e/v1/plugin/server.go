@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -13,7 +15,7 @@ import (
 	pluginpkg "github.com/fatedier/frp/test/e2e/pkg/plugin"
 )
 
-var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
+var _ = ginkgo.Describe("[Feature: Server-Plugins]", ginkgo.Label("v1"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("Login", func() {
@@ -26,12 +28,12 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 		ginkgo.It("Auth for custom meta token", func() {
 			localPort := f.AllocPort()
 
-			clientAddressGot := false
+			var clientAddressGot atomic.Bool
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.LoginContent)
 				if content.ClientAddress != "" {
-					clientAddressGot = true
+					clientAddressGot.Store(true)
 				}
 				if content.Metas["token"] == "123" {
 					ret.Unchange = true
@@ -66,7 +68,8 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			`, framework.TCPEchoServerPort, remotePort)
 
 			remotePort2 := f.AllocPort()
-			invalidTokenClientConf := consts.DefaultClientConfig + fmt.Sprintf(`
+			invalidTokenClientConf := strings.Replace(consts.DefaultClientConfig, "loginFailExit = false", "loginFailExit = true", 1)
+			invalidTokenClientConf += fmt.Sprintf(`
 			[[proxies]]
 			name = "tcp2"
 			type = "tcp"
@@ -74,12 +77,12 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 			remotePort = %d
 			`, framework.TCPEchoServerPort, remotePort2)
 
-			f.RunProcesses(serverConf, []string{clientConf, invalidTokenClientConf})
+			f.RunProcesses(serverConf, []string{clientConf, invalidTokenClientConf}, framework.WithExpectClientExit(1))
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 			framework.NewRequestExpect(f).Port(remotePort2).ExpectError(true).Ensure()
 
-			framework.ExpectTrue(clientAddressGot)
+			framework.ExpectTrue(clientAddressGot.Load())
 		})
 	})
 
@@ -175,11 +178,14 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 
 		ginkgo.It("Validate Info", func() {
 			localPort := f.AllocPort()
-			var recordProxyName string
+			closedProxy := make(chan string, 1)
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.CloseProxyContent)
-				recordProxyName = content.ProxyName
+				select {
+				case closedProxy <- content.ProxyName:
+				default:
+				}
 				return &ret
 			}
 			pluginServer := pluginpkg.NewHTTPPluginServer(localPort, newFunc, handler, nil)
@@ -212,9 +218,12 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 				_ = c.Stop()
 			}
 
-			time.Sleep(1 * time.Second)
-
-			framework.ExpectEqual(recordProxyName, "tcp")
+			select {
+			case name := <-closedProxy:
+				framework.ExpectEqual(name, "tcp")
+			case <-time.After(5 * time.Second):
+				framework.Failf("timed out waiting for CloseProxy")
+			}
 		})
 	})
 
@@ -228,11 +237,14 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 		ginkgo.It("Validate Info", func() {
 			localPort := f.AllocPort()
 
-			var record string
+			pingKey := make(chan string, 1)
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.PingContent)
-				record = content.PrivilegeKey
+				select {
+				case pingKey <- content.PrivilegeKey:
+				default:
+				}
 				ret.Unchange = true
 				return &ret
 			}
@@ -265,8 +277,12 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 
-			time.Sleep(3 * time.Second)
-			framework.ExpectNotEqual("", record)
+			select {
+			case key := <-pingKey:
+				framework.ExpectNotEqual(key, "")
+			case <-time.After(5 * time.Second):
+				framework.Failf("timed out waiting for Ping")
+			}
 		})
 	})
 
@@ -280,11 +296,11 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 		ginkgo.It("Validate Info", func() {
 			localPort := f.AllocPort()
 
-			var record string
+			var gotRunID atomic.Bool
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.NewWorkConnContent)
-				record = content.RunID
+				gotRunID.Store(content.RunID != "")
 				ret.Unchange = true
 				return &ret
 			}
@@ -314,7 +330,7 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 
-			framework.ExpectNotEqual("", record)
+			framework.ExpectTrue(gotRunID.Load(), "expected a non-empty RunID")
 		})
 	})
 
@@ -327,11 +343,11 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 		ginkgo.It("Validate Info", func() {
 			localPort := f.AllocPort()
 
-			var record string
+			var gotRemoteAddr atomic.Bool
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.NewUserConnContent)
-				record = content.RemoteAddr
+				gotRemoteAddr.Store(content.RemoteAddr != "")
 				ret.Unchange = true
 				return &ret
 			}
@@ -361,7 +377,7 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 
-			framework.ExpectNotEqual("", record)
+			framework.ExpectTrue(gotRemoteAddr.Load(), "expected a non-empty RemoteAddr")
 		})
 	})
 
@@ -374,11 +390,11 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 		ginkgo.It("Validate Login Info, disable tls verify", func() {
 			localPort := f.AllocPort()
 
-			var record string
+			var gotRemoteAddr atomic.Bool
 			handler := func(req *plugin.Request) *plugin.Response {
 				var ret plugin.Response
 				content := req.Content.(*plugin.NewUserConnContent)
-				record = content.RemoteAddr
+				gotRemoteAddr.Store(content.RemoteAddr != "")
 				ret.Unchange = true
 				return &ret
 			}
@@ -410,7 +426,7 @@ var _ = ginkgo.Describe("[Feature: Server-Plugins]", func() {
 
 			framework.NewRequestExpect(f).Port(remotePort).Ensure()
 
-			framework.ExpectNotEqual("", record)
+			framework.ExpectTrue(gotRemoteAddr.Load(), "expected a non-empty RemoteAddr")
 		})
 	})
 })

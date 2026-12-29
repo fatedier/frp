@@ -15,9 +15,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -26,9 +28,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/fatedier/golib/net/mux"
+	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/auth"
@@ -38,11 +43,23 @@ import (
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/util"
+	"github.com/fatedier/frp/pkg/util/xlog"
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/proxy"
 	"github.com/fatedier/frp/server/registry"
 	"github.com/fatedier/frp/server/visitor"
 )
+
+func TestServiceYamuxConfig(t *testing.T) {
+	svr := &Service{cfg: &v1.ServerConfig{}}
+	svr.cfg.Transport.TCPMuxKeepaliveInterval = 19
+	cfg := svr.yamuxConfig(t.Context())
+	require.Equal(t, uint32(512*1024), cfg.InitialStreamWindowSize)
+	require.Equal(t, uint32(6*1024*1024), cfg.MaxStreamWindowSize)
+	require.Equal(t, 19*time.Second, cfg.KeepAliveInterval)
+	require.IsType(t, xlog.LogWriter{}, cfg.LogOutput)
+	require.NoError(t, fmux.VerifyConfig(cfg))
+}
 
 func TestWriteWithDeadlineTimesOutAndClearsDeadline(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
@@ -524,6 +541,94 @@ func TestServiceWorkConnRoutingRequiresCurrentRunningControl(t *testing.T) {
 	require.Equal(t, int64(1), runningConn.closeCount.Load())
 }
 
+type controlTokenVerifier func(context.Context, string) (*oidc.IDToken, error)
+
+func (v controlTokenVerifier) Verify(ctx context.Context, token string) (*oidc.IDToken, error) {
+	return v(ctx, token)
+}
+
+func TestServiceWorkConnVerifiesOIDCSubjectForRunID(t *testing.T) {
+	svr := newControlTestService(t)
+	verifier := controlTokenVerifier(func(_ context.Context, subject string) (*oidc.IDToken, error) {
+		return &oidc.IDToken{Subject: subject}, nil
+	})
+	svr.auth.Verifier = auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeNewWorkConns}, verifier)
+
+	login := func(runID, subject string) *Control {
+		t.Helper()
+		conn := newDeadlineReadConn()
+		ctl, err := svr.RegisterControl(msg.NewConn(conn, msg.NewV1ReadWriter(conn)), &msg.Login{
+			RunID: runID, PrivilegeKey: subject,
+		}, false, wire.ProtocolV1, "", nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = ctl.Close()
+			waitForControlDone(t, ctl)
+		})
+		require.NoError(t, svr.completeControlLogin(ctl, func() error { return nil }))
+		return ctl
+	}
+	a := login("run-a", "sub-a")
+	b := login("run-b", "sub-b")
+
+	newWorkConn := func() *msg.Conn {
+		conn := newCountingCloseConn()
+		return msg.NewConn(conn, msg.NewV1ReadWriter(conn))
+	}
+	require.NoError(t, svr.RegisterWorkConn(newWorkConn(), &msg.NewWorkConn{RunID: a.RunID(), PrivilegeKey: "sub-a"}, wire.ProtocolV1, false))
+	require.NoError(t, svr.RegisterWorkConn(newWorkConn(), &msg.NewWorkConn{RunID: b.RunID(), PrivilegeKey: "sub-b"}, wire.ProtocolV1, false))
+
+	rejected := newWorkConn()
+	defer rejected.Close()
+	err := svr.RegisterWorkConn(rejected, &msg.NewWorkConn{RunID: a.RunID(), PrivilegeKey: "sub-b"}, wire.ProtocolV1, false)
+	require.EqualError(t, err, "received different OIDC subject in login and NewWorkConn. new subject: sub-b")
+	require.Len(t, a.workConnCh, 1)
+	require.Len(t, b.workConnCh, 1)
+}
+
+func TestControlCloseCancelsOIDCPingVerification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureHeartbeatLogs(t)
+		ctl, _, _ := newHeartbeatTestControl(t, 0)
+		started := make(chan struct{})
+		verifier := controlTokenVerifier(func(ctx context.Context, token string) (*oidc.IDToken, error) {
+			if token == "login" {
+				return &oidc.IDToken{Subject: "sub-a"}, nil
+			}
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		consumer := auth.NewOidcAuthVerifier([]v1.AuthScope{v1.AuthScopeHeartBeats}, verifier)
+		session, err := consumer.VerifyLogin(t.Context(), &msg.Login{PrivilegeKey: "login"})
+		require.NoError(t, err)
+		ctl.sessionCtx.AuthVerifier = session
+
+		// Keep the dispatcher writable after Close so any pong is observable.
+		reader, writer := io.Pipe()
+		defer writer.Close()
+		var replies bytes.Buffer
+		rw := struct {
+			io.Reader
+			io.Writer
+		}{reader, &replies}
+		ctl.msgDispatcher = msg.NewDispatcher(msg.NewV1ReadWriter(rw))
+		ctl.registerMsgHandlers()
+		require.True(t, ctl.Start())
+		require.NoError(t, msg.WriteMsg(writer, &msg.Ping{PrivilegeKey: "ping"}))
+		waitForSignal(t, started, "ping token verification to start")
+
+		start := time.Now()
+		require.NoError(t, ctl.Close())
+		synctest.Wait()
+		require.NoError(t, writer.Close())
+		waitForControlDone(t, ctl)
+		require.Zero(t, time.Since(start))
+		require.Empty(t, replies.Bytes())
+		require.Empty(t, logs.String())
+	})
+}
+
 func TestServiceWorkConnRoutingRejectsWireProtocolMismatch(t *testing.T) {
 	svr := newControlTestService(t)
 	ctl, controlConn, err := registerLifecycleTestControl(svr)
@@ -860,6 +965,238 @@ func TestServiceVisitorRoutingLegacyFallsBackToJSONPacketCodec(t *testing.T) {
 	require.Empty(t, metadata.UDPPacketCodec())
 	require.NoError(t, accepted.Close())
 	require.Equal(t, int64(1), visitorConn.closeCount.Load())
+}
+
+type visitorWriteHookConn struct {
+	net.Conn
+	onWrite      func()
+	onAfterWrite func()
+	closeCount   atomic.Int32
+}
+
+func (c *visitorWriteHookConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	n, err := c.Conn.Write(p)
+	if c.onAfterWrite != nil {
+		c.onAfterWrite()
+	}
+	return n, err
+}
+
+func (c *visitorWriteHookConn) Close() error {
+	c.closeCount.Add(1)
+	return c.Conn.Close()
+}
+
+func TestServiceVisitorConnRespBeforeBackendData(t *testing.T) {
+	svr := newControlTestService(t)
+	listener, err := svr.rc.VisitorManager.Listen("visitor", "secret", []string{"*"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var respWritten atomic.Bool
+	const banner = "SSH-2.0-backend-banner\r\n"
+	backendDone := make(chan error, 1)
+	go func() {
+		accepted, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			backendDone <- acceptErr
+			return
+		}
+		defer accepted.Close()
+		if !respWritten.Load() {
+			backendDone <- errors.New("backend accepted visitor conn before NewVisitorConnResp finished writing")
+			return
+		}
+		// Immediately send a server-first banner as soon as Accept returns.
+		_, writeErr := accepted.Write([]byte(banner))
+		backendDone <- writeErr
+	}()
+
+	clientConn, rawServer := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = rawServer.Close()
+	})
+	require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+	serverConn := &visitorWriteHookConn{
+		Conn: rawServer,
+		onAfterWrite: func() {
+			respWritten.Store(true)
+		},
+	}
+
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		svr.handleConnection(t.Context(), serverConn, false, nil, nil)
+	}()
+
+	timestamp := time.Now().Unix()
+	require.NoError(t, msg.WriteMsg(clientConn, &msg.NewVisitorConn{
+		ProxyName: "visitor",
+		Timestamp: timestamp,
+		SignKey:   util.GetAuthKey("secret", timestamp),
+	}))
+
+	// Visitor must receive the complete NewVisitorConnResp before any backend bytes.
+	var resp msg.NewVisitorConnResp
+	require.NoError(t, msg.ReadMsgInto(clientConn, &resp))
+	require.Equal(t, "visitor", resp.ProxyName)
+	require.Empty(t, resp.Error)
+
+	got := make([]byte, len(banner))
+	_, err = io.ReadFull(clientConn, got)
+	require.NoError(t, err)
+	require.Equal(t, banner, string(got))
+
+	require.NoError(t, <-backendDone)
+	<-handleDone
+}
+
+func TestServiceVisitorConnQueueFullReturnsErrorResp(t *testing.T) {
+	svr := newControlTestService(t)
+	listener, err := svr.rc.VisitorManager.Listen("visitor", "secret", []string{"*"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	filler, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = filler.Close()
+		_ = peer.Close()
+	})
+	queued := 0
+	for listener.TryPutConn(filler) == nil {
+		queued++
+	}
+	require.Positive(t, queued)
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		svr.handleConnection(t.Context(), serverConn, false, nil, nil)
+	}()
+
+	timestamp := time.Now().Unix()
+	require.NoError(t, msg.WriteMsg(clientConn, &msg.NewVisitorConn{
+		ProxyName: "visitor",
+		Timestamp: timestamp,
+		SignKey:   util.GetAuthKey("secret", timestamp),
+	}))
+
+	var resp msg.NewVisitorConnResp
+	require.NoError(t, msg.ReadMsgInto(clientConn, &resp))
+	require.Equal(t, "visitor", resp.ProxyName)
+	require.NotEmpty(t, resp.Error)
+
+	<-handleDone
+}
+
+func TestServiceVisitorConnWriteTimeoutCancelsReservation(t *testing.T) {
+	origTimeout := connWriteTimeout
+	connWriteTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { connWriteTimeout = origTimeout })
+
+	svr := newControlTestService(t)
+	listener, err := svr.rc.VisitorManager.Listen("visitor", "secret", []string{"*"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	clientConn, rawServer := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	serverConn := &visitorWriteHookConn{Conn: rawServer}
+
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		svr.handleConnection(t.Context(), serverConn, false, nil, nil)
+	}()
+
+	timestamp := time.Now().Unix()
+	// Client writes NewVisitorConn and intentionally does not read NewVisitorConnResp,
+	// forcing the server's writeWithDeadline to time out.
+	require.NoError(t, msg.WriteMsg(clientConn, &msg.NewVisitorConn{
+		ProxyName:      "visitor",
+		Timestamp:      timestamp,
+		SignKey:        util.GetAuthKey("secret", timestamp),
+		UseEncryption:  true,
+		UseCompression: true,
+	}))
+
+	select {
+	case <-handleDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleConnection did not time out on blocked NewVisitorConnResp write")
+	}
+
+	require.Positive(t, serverConn.closeCount.Load())
+
+	// Neither a queued connection nor a leaked reservation may remain in the listener.
+	filler, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = filler.Close()
+		_ = peer.Close()
+	})
+	queued := 0
+	for listener.TryPutConn(filler) == nil {
+		queued++
+	}
+	require.Equal(t, 128, queued)
+}
+
+func TestServiceVisitorConnConcurrentListenerCloseBeforeCommit(t *testing.T) {
+	svr := newControlTestService(t)
+	listener, err := svr.rc.VisitorManager.Listen("visitor", "secret", []string{"*"})
+	require.NoError(t, err)
+
+	clientConn, rawServer := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	var closeOnce sync.Once
+	serverConn := &visitorWriteHookConn{
+		Conn: rawServer,
+		onWrite: func() {
+			// Close the listener after slot reservation and before Commit runs.
+			closeOnce.Do(func() {
+				_ = listener.Close()
+			})
+		},
+	}
+
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		svr.handleConnection(t.Context(), serverConn, false, nil, nil)
+	}()
+
+	timestamp := time.Now().Unix()
+	require.NoError(t, msg.WriteMsg(clientConn, &msg.NewVisitorConn{
+		ProxyName:      "visitor",
+		Timestamp:      timestamp,
+		SignKey:        util.GetAuthKey("secret", timestamp),
+		UseEncryption:  true,
+		UseCompression: true,
+	}))
+
+	var resp msg.NewVisitorConnResp
+	require.NoError(t, msg.ReadMsgInto(clientConn, &resp))
+	require.Equal(t, "visitor", resp.ProxyName)
+	require.Empty(t, resp.Error)
+
+	<-handleDone
+	require.Positive(t, serverConn.closeCount.Load())
+	_, err = clientConn.Read(make([]byte, 1))
+	require.Error(t, err)
 }
 
 func newControlTestService(t *testing.T) *Service {

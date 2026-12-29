@@ -45,8 +45,7 @@ func TestStaticFilePluginHeadRequest(t *testing.T) {
 	defer clientConn.Close()
 	require.NoError(clientConn.SetDeadline(time.Now().Add(5 * time.Second)))
 	sp.Handle(context.Background(), &ConnectionInfo{
-		Conn:           serverConn,
-		UnderlyingConn: serverConn,
+		Conn: serverConn,
 	})
 
 	req, err := http.NewRequest(http.MethodHead, "http://example.com/foo.txt", nil)

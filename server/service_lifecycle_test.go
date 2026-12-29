@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
@@ -18,6 +20,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/config/v1/validation"
+	"github.com/fatedier/frp/pkg/util/vhost"
 )
 
 type lifecycleListener struct {
@@ -199,6 +202,32 @@ func countPortManagerWorkers(t *testing.T) int {
 	return count
 }
 
+func countCoarseClockWorkers(t *testing.T) int {
+	t.Helper()
+	var profile bytes.Buffer
+	require.NoError(t, pprof.Lookup("goroutine").WriteTo(&profile, 2))
+	count := 0
+	for stack := range strings.SplitSeq(profile.String(), "\n\n") {
+		if strings.Contains(stack, "github.com/fatedier/frp/pkg/util/net.(*CoarseClock).run") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestServiceClosesStatsClockWithoutLeak(t *testing.T) {
+	before := countCoarseClockWorkers(t)
+	svr, _, _ := newLifecycleTestService(t, false)
+	t.Cleanup(func() { _ = svr.Close() })
+	require.NotNil(t, svr.rc.StatsClock)
+	require.Eventually(t, func() bool {
+		return countCoarseClockWorkers(t) == before+1
+	}, time.Second, 5*time.Millisecond)
+
+	require.NoError(t, svr.Close())
+	require.Equal(t, before, countCoarseClockWorkers(t))
+}
+
 func TestNewServiceDoesNotLeakPortManagerWorkersOnWebServerFailure(t *testing.T) {
 	for _, mode := range []string{"port conflict", "invalid TLS certificate"} {
 		t.Run(mode, func(t *testing.T) {
@@ -223,6 +252,7 @@ func TestNewServiceDoesNotLeakPortManagerWorkersOnWebServerFailure(t *testing.T)
 			}
 
 			workersBefore := countPortManagerWorkers(t)
+			clocksBefore := countCoarseClockWorkers(t)
 			for range 5 {
 				svr, err := NewService(cfg)
 				if svr != nil {
@@ -239,8 +269,10 @@ func TestNewServiceDoesNotLeakPortManagerWorkersOnWebServerFailure(t *testing.T)
 				}
 			}
 			workersAfter := countPortManagerWorkers(t)
+			clocksAfter := countCoarseClockWorkers(t)
 			t.Logf("port-manager workers after 5 failed constructions: before=%d after=%d", workersBefore, workersAfter)
 			require.Equal(t, workersBefore, workersAfter, "failed construction leaked port-manager workers")
+			require.Equal(t, clocksBefore, clocksAfter, "failed construction leaked coarse-clock workers")
 		})
 	}
 }
@@ -329,6 +361,40 @@ func TestNewServiceReleasesListenersOnWebServerFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServiceHTTPVhostIdleConnections(t *testing.T) {
+	svr, _, _ := newLifecycleTestService(t, true)
+	defer svr.Close()
+	require.Equal(t, 120*time.Second, svr.httpVhostServer.IdleTimeout)
+
+	closed := make(chan struct{})
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	backend.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			close(closed)
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+	require.NoError(t, svr.rc.HTTPReverseProxy.Register(vhost.RouteConfig{
+		Domain: "example.com",
+		CreateConnFn: func(string) (net.Conn, error) {
+			return net.Dial("tcp", backend.Listener.Addr().String())
+		},
+	}))
+	rw := httptest.NewRecorder()
+	svr.httpVhostServer.Handler.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusNoContent, rw.Code)
+	select {
+	case <-closed:
+		t.Fatal("backend connection closed before service shutdown")
+	default:
+	}
+	require.NoError(t, svr.Close())
+	waitForSignal(t, closed, "idle HTTP backend connection to close")
 }
 
 func TestServiceRunAfterEarlyShutdown(t *testing.T) {

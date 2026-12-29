@@ -485,11 +485,10 @@ func (c *Controller) listV2ProxyStats(proxyType string) []*mem.ProxyStats {
 		return mem.StatsCollector.GetProxiesByType(proxyType)
 	}
 
-	items := make([]*mem.ProxyStats, 0)
-	for _, t := range apiV2ProxyTypes {
-		items = append(items, mem.StatsCollector.GetProxiesByType(t)...)
-	}
-	return items
+	// Keep the same set of types as the previous per-type queries.
+	return slices.DeleteFunc(mem.StatsCollector.GetAllProxies(), func(ps *mem.ProxyStats) bool {
+		return !slices.Contains(apiV2ProxyTypes, ps.Type)
+	})
 }
 
 func buildV2ProxyTrafficResp(name string, traffic *mem.ProxyTrafficInfo, now time.Time) model.V2ProxyTrafficResp {

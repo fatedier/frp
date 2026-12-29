@@ -12,7 +12,13 @@
         <div class="detail-header">
           <div>
             <h2 class="detail-title">{{ visitor.name }}</h2>
-            <p class="header-subtitle">Type: {{ visitor.type.toUpperCase() }}</p>
+            <p class="header-subtitle">
+              Source: {{ displaySource }} &middot; Type:
+              {{ visitor.type.toUpperCase() }}
+            </p>
+            <p v-if="hasShadowedStoreDef" class="source-note">
+              Showing active config visitor; a store definition with this name is currently inactive.
+            </p>
           </div>
           <div v-if="isStore" class="header-actions">
             <ActionButton variant="outline" size="small" @click="handleEdit">
@@ -51,6 +57,7 @@ import { ElMessage } from 'element-plus'
 import ActionButton from '@shared/components/ActionButton.vue'
 import VisitorFormLayout from '../components/visitor-form/VisitorFormLayout.vue'
 import { getVisitorConfig, getStoreVisitor } from '../api/frpc'
+import { isHttpNotFound } from '../stores/store-availability'
 import type { VisitorDefinition, VisitorFormData } from '../types'
 import { storeVisitorToForm } from '../types'
 
@@ -62,25 +69,46 @@ const visitor = ref<VisitorDefinition | null>(null)
 const loading = ref(true)
 const notFound = ref(false)
 const isStore = ref(false)
+const hasShadowedStoreDef = ref(false)
+
+const displaySource = computed(() => (isStore.value ? 'store' : 'config'))
 
 onMounted(async () => {
   try {
     const config = await getVisitorConfig(visitorName)
     visitor.value = config
 
-    // Check if visitor is from the store (for Edit/Delete buttons)
+    const configBlock = (config as any)[config.type]
+    const configEnabled = configBlock?.enabled !== false
+
+    // Only treat as store visitor if the store definition is active (or both are disabled)
     try {
-      await getStoreVisitor(visitorName)
-      isStore.value = true
-    } catch {
-      // Not a store visitor — Edit/Delete not available
+      const storeDef = await getStoreVisitor(visitorName)
+      const storeBlock = (storeDef as any)[storeDef.type]
+      const storeDefEnabled = storeBlock?.enabled !== false
+
+      if (storeDefEnabled || !configEnabled) {
+        isStore.value = true
+      } else {
+        isStore.value = false
+        hasShadowedStoreDef.value = true
+      }
+    } catch (err: any) {
+      isStore.value = false
+      if (!isHttpNotFound(err)) {
+        ElMessage.error(
+          'Failed to check store visitor: ' +
+            (err?.message || 'Unknown error'),
+        )
+      }
     }
   } catch (err: any) {
-    if (err?.status === 404 || err?.response?.status === 404) {
+    if (isHttpNotFound(err)) {
       notFound.value = true
     } else {
-      notFound.value = true
-      ElMessage.error('Failed to load visitor: ' + err.message)
+      ElMessage.error(
+        'Failed to load visitor: ' + (err?.message || 'Unknown error'),
+      )
     }
   } finally {
     loading.value = false
@@ -163,6 +191,12 @@ const handleEdit = () => {
   font-size: $font-size-sm;
   color: $color-text-muted;
   margin: 0;
+}
+
+.source-note {
+  font-size: $font-size-xs;
+  color: $color-text-light;
+  margin: $spacing-xs 0 0;
 }
 
 .header-actions {

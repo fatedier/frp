@@ -17,7 +17,7 @@ import (
 	"github.com/fatedier/frp/test/e2e/pkg/request"
 )
 
-var _ = ginkgo.Describe("[Feature: Client-Plugins]", func() {
+var _ = ginkgo.Describe("[Legacy] [Feature: Client-Plugins]", ginkgo.Label("legacy"), func() {
 	f := framework.NewDefaultFramework()
 
 	ginkgo.Describe("UnixDomainSocket", func() {
@@ -107,7 +107,7 @@ var _ = ginkgo.Describe("[Feature: Client-Plugins]", func() {
 		// connect TCP server by CONNECT method
 		framework.NewRequestExpect(f).PortName(framework.TCPEchoServerPort).RequestModify(func(r *request.Request) {
 			r.TCP().Proxy("http://abc:123@127.0.0.1:" + strconv.Itoa(remotePort))
-		})
+		}).Ensure()
 	})
 
 	ginkgo.It("socks5 proxy", func() {

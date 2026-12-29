@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -13,9 +14,11 @@ import (
 const defaultBlockSize = 4
 
 type Allocator struct {
-	reserved sets.Set[int]
-	used     sets.Set[int]
-	mu       sync.Mutex
+	reserved  sets.Set[int]
+	used      sets.Set[int]
+	freeQueue []int
+	freeHead  int
+	mu        sync.Mutex
 }
 
 // NewAllocator assigns blocks of four ports in [from, to] to nodes in round-robin order.
@@ -30,9 +33,24 @@ func NewAllocator(from int, to int, mod int, index int) *Allocator {
 		return pa
 	}
 
-	for i := from; i <= to; i++ {
+	var blocks []int
+	for i := from; i <= to; i += defaultBlockSize {
 		if ((i-from)/defaultBlockSize)%mod == index {
-			pa.reserved.Insert(i)
+			blocks = append(blocks, i)
+		}
+	}
+	if len(blocks) == 0 {
+		return pa
+	}
+
+	// Rotate once so nodes keep their block boundaries and releases stay FIFO.
+	offset := rand.IntN(len(blocks))
+	pa.freeQueue = make([]int, 0, len(blocks)*defaultBlockSize)
+	for i := range blocks {
+		start := blocks[(i+offset)%len(blocks)]
+		for p := start; p <= min(start+defaultBlockSize-1, to); p++ {
+			pa.freeQueue = append(pa.freeQueue, p)
+			pa.reserved.Insert(p)
 		}
 	}
 	return pa
@@ -43,32 +61,31 @@ func (pa *Allocator) Get() int {
 }
 
 func (pa *Allocator) GetByName(portName string) int {
-	var builder *nameBuilder
-	if portName == "" {
-		builder = &nameBuilder{}
-	} else {
-		var err error
-		builder, err = unmarshalFromName(portName)
+	var from, to int
+	if portName != "" {
+		builder, err := unmarshalFromName(portName)
 		if err != nil {
 			fmt.Println(err, portName)
 			return 0
 		}
+		from, to = builder.rangePortFrom, builder.rangePortTo
 	}
 
 	pa.mu.Lock()
 	defer pa.mu.Unlock()
+	defer pa.compactQueue()
 
-	for {
-		port := pa.getByRange(builder.rangePortFrom, builder.rangePortTo)
-		if port == 0 {
-			return 0
+	for i := pa.freeHead; i < len(pa.freeQueue); i++ {
+		p := pa.freeQueue[i]
+		if !pa.reserved.Has(p) || (from > 0 && (p < from || p > to)) {
+			continue
 		}
-
-		pa.used.Insert(port)
-		if isPortAvailable(port) {
-			return port
+		pa.takeAt(i)
+		if isPortAvailable(p) {
+			return p
 		}
 	}
+	return 0
 }
 
 func isPortAvailable(port int) bool {
@@ -107,14 +124,39 @@ func isPortAvailable(port int) bool {
 	return true
 }
 
-func (pa *Allocator) getByRange(from, to int) int {
-	for port := range pa.reserved {
-		if from <= 0 || (port >= from && port <= to) {
-			pa.reserved.Delete(port)
-			return port
-		}
+func (pa *Allocator) takeAt(i int) {
+	p := pa.freeQueue[i]
+	pa.reserved.Delete(p)
+	pa.used.Insert(p)
+
+	if i == pa.freeHead {
+		pa.freeHead++
+	} else {
+		// A later Release must not reactivate this out-of-order slot.
+		pa.freeQueue[i] = 0
 	}
-	return 0
+}
+
+// Numerically consecutive ports can occupy different queue positions after releases.
+func (pa *Allocator) takePort(p int) {
+	pa.takeAt(pa.freeHead + slices.Index(pa.freeQueue[pa.freeHead:], p))
+}
+
+func (pa *Allocator) compactQueue() {
+	for pa.freeHead < len(pa.freeQueue) && !pa.reserved.Has(pa.freeQueue[pa.freeHead]) {
+		pa.freeHead++
+	}
+	dead := len(pa.freeQueue) - pa.reserved.Len()
+	if dead > 0 && (pa.reserved.Len() == 0 || (dead >= 64 && dead >= pa.reserved.Len())) {
+		live := pa.freeQueue[:0]
+		for _, p := range pa.freeQueue[pa.freeHead:] {
+			if pa.reserved.Has(p) {
+				live = append(live, p)
+			}
+		}
+		pa.freeQueue = live
+		pa.freeHead = 0
+	}
 }
 
 // GetConsecutive allocates an available run of count ports in ascending order.
@@ -132,15 +174,14 @@ func (pa *Allocator) GetConsecutive(count int) []int {
 
 	pa.mu.Lock()
 	defer pa.mu.Unlock()
+	defer pa.compactQueue()
 
 	if pa.reserved.Len() < count {
 		return nil
 	}
-	starts := pa.reserved.UnsortedList()
-	rand.Shuffle(len(starts), func(i, j int) { starts[i], starts[j] = starts[j], starts[i] })
 
 nextStart:
-	for _, start := range starts {
+	for _, start := range pa.freeQueue[pa.freeHead:] {
 		for offset := range count {
 			if !pa.reserved.Has(start + offset) {
 				continue nextStart
@@ -149,8 +190,7 @@ nextStart:
 		for offset := range count {
 			p := start + offset
 			if !isPortAvailable(p) {
-				pa.reserved.Delete(p)
-				pa.used.Insert(p)
+				pa.takePort(p)
 				continue nextStart
 			}
 		}
@@ -158,9 +198,8 @@ nextStart:
 		ports := make([]int, count)
 		for offset := range ports {
 			ports[offset] = start + offset
+			pa.takePort(ports[offset])
 		}
-		pa.reserved.Delete(ports...)
-		pa.used.Insert(ports...)
 		return ports
 	}
 	return nil
@@ -177,5 +216,6 @@ func (pa *Allocator) Release(port int) {
 	if pa.used.Has(port) {
 		pa.used.Delete(port)
 		pa.reserved.Insert(port)
+		pa.freeQueue = append(pa.freeQueue, port)
 	}
 }

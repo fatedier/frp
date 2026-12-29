@@ -32,37 +32,68 @@ const (
 	defaultMTU  = 1420
 )
 
-func openTun(_ context.Context, addr string) (tun.Device, error) {
-	name, err := findNextTunName(baseTunName)
+type linuxTunOps struct {
+	findNextName    func(basename string) (string, error)
+	createTUN       func(name string, mtu int) (tun.Device, error)
+	interfaceByName func(name string) (*net.Interface, error)
+	linkByName      func(name string) (netlink.Link, error)
+	addrAdd         func(link netlink.Link, addr *netlink.Addr) error
+	linkSetUp       func(link netlink.Link) error
+	addRoutes       func(ifn *net.Interface, cidr *net.IPNet) error
+}
+
+var defaultLinuxTunOps = linuxTunOps{
+	findNextName:    findNextTunName,
+	createTUN:       tun.CreateTUN,
+	interfaceByName: net.InterfaceByName,
+	linkByName:      netlink.LinkByName,
+	addrAdd:         netlink.AddrAdd,
+	linkSetUp:       netlink.LinkSetUp,
+	addRoutes:       addRoutes,
+}
+
+func openTun(ctx context.Context, addr string) (tun.Device, error) {
+	return openTunWithOps(ctx, addr, defaultLinuxTunOps)
+}
+
+func openTunWithOps(_ context.Context, addr string, ops linuxTunOps) (tun.Device, error) {
+	ip, cidr, err := net.ParseCIDR(addr)
+	if err != nil {
+		return nil, err
+	}
+
+	name, err := ops.findNextName(baseTunName)
 	if err != nil {
 		name = getFallbackTunName(baseTunName, addr)
 	}
 
-	tunDevice, err := tun.CreateTUN(name, defaultMTU)
+	tunDevice, err := ops.createTUN(name, defaultMTU)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TUN device '%s': %w", name, err)
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tunDevice.Close()
+		}
+	}()
 
 	actualName, err := tunDevice.Name()
 	if err != nil {
 		return nil, err
 	}
 
-	ifn, err := net.InterfaceByName(actualName)
+	ifn, err := ops.interfaceByName(actualName)
 	if err != nil {
 		return nil, err
 	}
 
-	link, err := netlink.LinkByName(actualName)
+	link, err := ops.linkByName(actualName)
 	if err != nil {
 		return nil, err
 	}
 
-	ip, cidr, err := net.ParseCIDR(addr)
-	if err != nil {
-		return nil, err
-	}
-	if err := netlink.AddrAdd(link, &netlink.Addr{
+	if err := ops.addrAdd(link, &netlink.Addr{
 		IPNet: &net.IPNet{
 			IP:   ip,
 			Mask: cidr.Mask,
@@ -71,13 +102,15 @@ func openTun(_ context.Context, addr string) (tun.Device, error) {
 		return nil, err
 	}
 
-	if err := netlink.LinkSetUp(link); err != nil {
+	if err := ops.linkSetUp(link); err != nil {
 		return nil, err
 	}
 
-	if err = addRoutes(ifn, cidr); err != nil {
+	if err := ops.addRoutes(ifn, cidr); err != nil {
 		return nil, err
 	}
+
+	ok = true
 	return tunDevice, nil
 }
 

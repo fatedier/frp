@@ -1,7 +1,10 @@
 package cert
 
 import (
+	"bytes"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -35,15 +38,13 @@ func (cp *SelfSignedCertGenerator) SetCA(caKey, caCert []byte) {
 // key for the server or client. Key and Cert are used by the server or client
 // to establish trust for others, CA certificate is used by the
 // client or server to verify the other's authentication chain.
-// The cert will be valid for 365 days.
 func (cp *SelfSignedCertGenerator) Generate(commonName string) (*Artifacts, error) {
-	var signingKey *rsa.PrivateKey
-	var signingCert *x509.Certificate
-	var valid bool
-	var err error
-
-	valid, signingKey, signingCert = cp.validCACert()
-	if !valid {
+	var caKeyPEM, caCertPEM []byte
+	valid, signingKey, signingCert := cp.validCACert()
+	if valid {
+		caKeyPEM, caCertPEM = bytes.Clone(cp.caKey), bytes.Clone(cp.caCert)
+	} else {
+		var err error
 		signingKey, err = NewPrivateKey()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create the CA private key: %v", err)
@@ -52,14 +53,23 @@ func (cp *SelfSignedCertGenerator) Generate(commonName string) (*Artifacts, erro
 		if err != nil {
 			return nil, fmt.Errorf("failed to create the CA cert: %v", err)
 		}
+		caKeyPEM, err = EncodePrivateKeyPEM(signingKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode the CA private key: %w", err)
+		}
+		caCertPEM = EncodeCertPEM(signingCert)
 	}
 
 	hostIP := net.ParseIP(commonName)
 	var altIPs []net.IP
 	DNSNames := []string{"localhost"}
-	if hostIP.To4() != nil {
-		altIPs = append(altIPs, hostIP.To4())
-	} else {
+	if hostIP != nil {
+		if ip4 := hostIP.To4(); ip4 != nil {
+			altIPs = append(altIPs, ip4)
+		} else {
+			altIPs = append(altIPs, hostIP)
+		}
+	} else if commonName != "localhost" {
 		DNSNames = append(DNSNames, commonName)
 	}
 
@@ -78,26 +88,29 @@ func (cp *SelfSignedCertGenerator) Generate(commonName string) (*Artifacts, erro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the cert: %v", err)
 	}
+	keyPEM, err := EncodePrivateKeyPEM(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode the private key: %w", err)
+	}
 	return &Artifacts{
-		Key:    EncodePrivateKeyPEM(key),
+		Key:    keyPEM,
 		Cert:   EncodeCertPEM(signedCert),
-		CAKey:  EncodePrivateKeyPEM(signingKey),
-		CACert: EncodeCertPEM(signingCert),
+		CAKey:  caKeyPEM,
+		CACert: caCertPEM,
 	}, nil
 }
 
-func (cp *SelfSignedCertGenerator) validCACert() (bool, *rsa.PrivateKey, *x509.Certificate) {
+func (cp *SelfSignedCertGenerator) validCACert() (bool, crypto.Signer, *x509.Certificate) {
 	if !ValidCACert(cp.caKey, cp.caCert, cp.caCert, "",
 		time.Now().AddDate(1, 0, 0)) {
 		return false, nil, nil
 	}
 
-	var ok bool
 	key, err := keyutil.ParsePrivateKeyPEM(cp.caKey)
 	if err != nil {
 		return false, nil, nil
 	}
-	privateKey, ok := key.(*rsa.PrivateKey)
+	privateKey, ok := key.(crypto.Signer)
 	if !ok {
 		return false, nil, nil
 	}
@@ -112,9 +125,9 @@ func (cp *SelfSignedCertGenerator) validCACert() (bool, *rsa.PrivateKey, *x509.C
 	return true, privateKey, certs[0]
 }
 
-// NewPrivateKey creates an RSA private key
-func NewPrivateKey() (*rsa.PrivateKey, error) {
-	return rsa.GenerateKey(rand.Reader, 2048)
+// NewPrivateKey creates an ECDSA P-256 private key.
+func NewPrivateKey() (*ecdsa.PrivateKey, error) {
+	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
 
 // NewSignedCert creates a signed certificate using the given CA certificate and key
@@ -130,6 +143,11 @@ func NewSignedCert(cfg cert.Config, key crypto.Signer, caCert *x509.Certificate,
 		return nil, errors.New("must specify at least one ExtKeyUsage")
 	}
 
+	publicKey := key.Public()
+	keyUsage := x509.KeyUsageDigitalSignature
+	if _, ok := publicKey.(*rsa.PublicKey); ok {
+		keyUsage |= x509.KeyUsageKeyEncipherment
+	}
 	certTmpl := x509.Certificate{
 		Subject: pkix.Name{
 			CommonName:   cfg.CommonName,
@@ -140,10 +158,10 @@ func NewSignedCert(cfg cert.Config, key crypto.Signer, caCert *x509.Certificate,
 		SerialNumber: serial,
 		NotBefore:    caCert.NotBefore,
 		NotAfter:     time.Now().Add(time.Hour * 24 * 365 * 10).UTC(),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:     keyUsage,
 		ExtKeyUsage:  cfg.Usages,
 	}
-	certDERBytes, err := x509.CreateCertificate(rand.Reader, &certTmpl, caCert, key.Public(), caKey)
+	certDERBytes, err := x509.CreateCertificate(rand.Reader, &certTmpl, caCert, publicKey, caKey)
 	if err != nil {
 		return nil, err
 	}
@@ -151,12 +169,8 @@ func NewSignedCert(cfg cert.Config, key crypto.Signer, caCert *x509.Certificate,
 }
 
 // EncodePrivateKeyPEM returns PEM-encoded private key data
-func EncodePrivateKeyPEM(key *rsa.PrivateKey) []byte {
-	block := pem.Block{
-		Type:  keyutil.RSAPrivateKeyBlockType,
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	}
-	return pem.EncodeToMemory(&block)
+func EncodePrivateKeyPEM(key crypto.Signer) ([]byte, error) {
+	return keyutil.MarshalPrivateKeyToPEM(key)
 }
 
 // EncodeCertPEM returns PEM-encoded certificate data
