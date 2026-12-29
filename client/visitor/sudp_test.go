@@ -68,6 +68,47 @@ func (c *sudpDeadlineConn) SetReadDeadline(d time.Time) error {
 	return c.Conn.SetReadDeadline(d)
 }
 
+func TestSUDPWorkerFirstPacketAndBatch(t *testing.T) {
+	for _, tc := range []struct{ protocol, codec string }{
+		{wire.ProtocolV1, ""},
+		{wire.ProtocolV2, wire.UDPPacketCodecBinary},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sv := newSUDPTestVisitor(t, &sudpTestHelper{codec: tc.codec})
+				sv.clientCfg.Transport.WireProtocol = tc.protocol
+				sv.sendQ = udp.NewPacketQueue(2)
+				addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53}
+				first := &msg.UDPPacket{Content: []byte("first"), RemoteAddr: addr}
+				require.True(t, sv.sendQ.TryPush([]byte("second"), nil, addr))
+				require.True(t, sv.sendQ.TryPush([]byte("third"), nil, addr))
+				client, peer := net.Pipe()
+				defer peer.Close()
+				start := time.Now()
+				go sv.worker(client, first)
+
+				// Each net.Pipe read captures a single write, even with the queue prefilled.
+				buf := make([]byte, udp.CoalesceMaxBytes)
+				for _, want := range [][]string{{"first"}, {"second", "third"}} {
+					n, err := peer.Read(buf)
+					require.NoError(t, err)
+					frames := bytes.NewBuffer(buf[:n])
+					rw, err := msg.NewUDPPacketReadWriter(frames, tc.protocol, tc.codec)
+					require.NoError(t, err)
+					for _, content := range want {
+						var pkt msg.UDPPacket
+						require.NoError(t, rw.ReadMsgInto(&pkt))
+						require.Equal(t, content, string(pkt.Content))
+						require.Equal(t, addr.String(), pkt.RemoteAddr.String())
+					}
+					require.Zero(t, frames.Len())
+				}
+				require.Equal(t, start, time.Now())
+			})
+		})
+	}
+}
+
 func TestSUDPWorkerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sv := newSUDPTestVisitor(t, nil)
