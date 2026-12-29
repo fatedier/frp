@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
 
 	toml "github.com/pelletier/go-toml/v2"
 	"github.com/samber/lo"
+	yamlv3 "go.yaml.in/yaml/v3"
 	"gopkg.in/ini.v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -213,7 +215,7 @@ func LoadConfigure(b []byte, c any, strict bool, formats ...string) error {
 		return nil
 	}
 	// Non-strict mode, parse normally
-	return yaml.Unmarshal(b, c)
+	return enhanceDecodeError(yaml.Unmarshal(b, c), originalBytes, !parsedFromTOML)
 }
 
 // formatTOMLError extracts line/column information from TOML decode errors.
@@ -243,34 +245,48 @@ func enhanceDecodeError(err error, originalContent []byte, includeLine bool) err
 	return err
 }
 
-// findFieldLineInContent searches the original config content for a field name
-// and returns the 1-indexed line number where it appears, or 0 if not found.
+// findFieldLineInContent returns the 1-indexed line of a field in YAML or JSON content,
+// or 0 if not found. fieldPath is the path reported by json.UnmarshalTypeError,
+// e.g. "webServer.port" or "allowPorts.1.end".
 func findFieldLineInContent(content []byte, fieldPath string) int {
-	if fieldPath == "" {
+	// JSON is parsed as YAML flow style.
+	var doc yamlv3.Node
+	if err := yamlv3.Unmarshal(content, &doc); err != nil || len(doc.Content) == 0 {
 		return 0
 	}
 
-	// Use the last component of the field path (e.g. "proxies" from "proxies" or
-	// "protocol" from "transport.protocol").
-	parts := strings.Split(fieldPath, ".")
-	searchKey := parts[len(parts)-1]
+	node := doc.Content[0]
+	line := 0
+	for part := range strings.SplitSeq(fieldPath, ".") {
+		if node.Kind == yamlv3.AliasNode {
+			node = node.Alias
+		}
+		key, value := findYAMLChild(node, part)
+		if value == nil {
+			return 0
+		}
+		node, line = value, key.Line
+	}
+	return line
+}
 
-	lines := bytes.Split(content, []byte("\n"))
-	for i, line := range lines {
-		trimmed := bytes.TrimSpace(line)
-		// Match TOML key assignments like: key = ...
-		if bytes.HasPrefix(trimmed, []byte(searchKey)) {
-			rest := bytes.TrimSpace(trimmed[len(searchKey):])
-			if len(rest) > 0 && rest[0] == '=' {
-				return i + 1
+// findYAMLChild returns the key and value nodes of a mapping entry. For a sequence
+// item, both are the item itself.
+func findYAMLChild(node *yamlv3.Node, name string) (key, value *yamlv3.Node) {
+	switch node.Kind {
+	case yamlv3.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			// encoding/json matches field names case-insensitively.
+			if strings.EqualFold(node.Content[i].Value, name) {
+				return node.Content[i], node.Content[i+1]
 			}
 		}
-		// Match TOML table array headers like: [[proxies]]
-		if bytes.Contains(trimmed, []byte("[["+searchKey+"]]")) {
-			return i + 1
+	case yamlv3.SequenceNode:
+		if i, err := strconv.Atoi(name); err == nil && i >= 0 && i < len(node.Content) {
+			return node.Content[i], node.Content[i]
 		}
 	}
-	return 0
+	return nil, nil
 }
 
 func NewProxyConfigurerFromMsg(m *msg.NewProxy, serverCfg *v1.ServerConfig) (v1.ProxyConfigurer, error) {
