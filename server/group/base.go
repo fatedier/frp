@@ -5,6 +5,8 @@ import (
 	"sync"
 
 	gerr "github.com/fatedier/golib/errors"
+
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 // baseGroup contains the shared plumbing for listener-based groups
@@ -36,7 +38,7 @@ func (bg *baseGroup) initBase(group, groupKey string, realLn net.Listener, clean
 // bound to a specific listen cycle and cannot observe a later initBase.
 func (bg *baseGroup) worker(realLn net.Listener, acceptCh chan<- net.Conn) {
 	for {
-		c, err := realLn.Accept()
+		c, err := netpkg.AcceptWithRetry(realLn)
 		if err != nil {
 			return
 		}
