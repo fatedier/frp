@@ -54,11 +54,8 @@ type UDPProxy struct {
 
 	workConn *udpWorkConn
 
-	// sendCh is used for sending packages to workConn
-	sendCh chan *msg.UDPPacket
-
-	// readCh is used for reading packages from workConn
-	readCh chan *msg.UDPPacket
+	// Shared across work connection rotations.
+	sendQ, readQ *udp.PacketQueue
 
 	isClosed bool
 }
@@ -118,8 +115,8 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 	xl.Infof("udp proxy listen port [%d]", pxy.cfg.RemotePort)
 
 	pxy.udpConn = udpConn
-	pxy.sendCh = make(chan *msg.UDPPacket, 1024)
-	pxy.readCh = make(chan *msg.UDPPacket, 1024)
+	pxy.sendQ = udp.NewPacketQueue(1024)
+	pxy.readQ = udp.NewPacketQueue(1024)
 
 	go func() {
 		// Sleep a while for waiting control send the NewProxyResp to client.
@@ -153,9 +150,8 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 		}
 	}()
 
-	// Work connections share both packet channels. Closing the listener stops ForwardUserConn.
 	go func() {
-		udp.ForwardUserConn(udpConn, pxy.readCh, pxy.sendCh, int(pxy.serverCfg.UDPPacketSize))
+		udp.ForwardUserConnQueue(udpConn, pxy.readQ, pxy.sendQ, int(pxy.serverCfg.UDPPacketSize))
 		pxy.Close()
 	}()
 	return remoteAddr, nil
@@ -268,28 +264,42 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 				default:
 				}
 			}
-			rawMsg, err := payloadConn.ReadMsg()
+			var pktLen int
+			enqueued, err := pxy.readQ.Enqueue(current.done, func(dst *msg.UDPPacket) (bool, error) {
+				rawMsg, err := payloadConn.ReadUDPMsg(dst)
+				if err != nil {
+					return false, err
+				}
+				switch m := rawMsg.(type) {
+				case *msg.Ping:
+					if xl.IsTraceEnabled() {
+						xl.Tracef("udp work conn get ping message")
+					}
+				case *msg.UDPPacket:
+					if m != dst {
+						*dst = *m
+					}
+					pktLen = len(dst.Content)
+					if xl.IsTraceEnabled() {
+						xl.Tracef("get udp message from workConn, len: %d", pktLen)
+					}
+					return true, nil
+				}
+				return false, nil
+			})
 			if err != nil {
 				if !isCloseError(err) && !errors.Is(err, io.EOF) {
 					xl.Warnf("read from workConn for udp error: %v", err)
 				}
 				return
 			}
-			switch m := rawMsg.(type) {
-			case *msg.Ping:
-				if xl.IsTraceEnabled() {
-					xl.Tracef("udp work conn get ping message")
-				}
-				continue
-			case *msg.UDPPacket:
-				if xl.IsTraceEnabled() {
-					xl.Tracef("get udp message from workConn, len: %d", len(m.Content))
-				}
+			if enqueued {
+				addPending(&pendingOut, int64(pktLen), flushOut)
+			} else {
 				select {
-				case pxy.readCh <- m:
-					addPending(&pendingOut, int64(len(m.Content)), flushOut)
 				case <-current.done:
 					return
+				default:
 				}
 			}
 		}
@@ -298,22 +308,20 @@ func (pxy *UDPProxy) runWorkConn(workConn net.Conn, payloadRW msg.ReadWriter) {
 	workConnSenderFn := func() {
 		defer current.stop()
 		for {
-			select {
-			case udpMsg, ok := <-pxy.sendCh:
-				if !ok {
-					return
-				}
-				if err := payloadConn.WriteMsg(udpMsg); err != nil {
-					if !isCloseError(err) {
-						xl.Warnf("write to workConn for udp error: %v", err)
-					}
-					return
+			ok, err := pxy.sendQ.Consume(current.done, func(pkt *msg.UDPPacket) error {
+				if err := payloadConn.WriteMsg(pkt); err != nil {
+					return err
 				}
 				if xl.IsTraceEnabled() {
-					xl.Tracef("send message to udp workConn, len: %d", len(udpMsg.Content))
+					xl.Tracef("send message to udp workConn, len: %d", len(pkt.Content))
 				}
-				addPending(&pendingIn, int64(len(udpMsg.Content)), flushIn)
-			case <-current.done:
+				addPending(&pendingIn, int64(len(pkt.Content)), flushIn)
+				return nil
+			})
+			if err != nil && !isCloseError(err) {
+				xl.Warnf("write to workConn for udp error: %v", err)
+			}
+			if !ok || err != nil {
 				return
 			}
 		}

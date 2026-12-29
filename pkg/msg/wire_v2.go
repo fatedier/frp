@@ -80,8 +80,17 @@ func buildV2MsgTypeMaps() (map[uint16]reflect.Type, map[reflect.Type]uint16) {
 	return reflectTypeMap, typeIDMap
 }
 
+const maxRetainedReadBufSize = 8192
+
+func trimReadBuf(buf *[]byte) {
+	if cap(*buf) > maxRetainedReadBufSize {
+		*buf = nil
+	}
+}
+
 type V2ReadWriter struct {
-	conn *wire.Conn
+	conn    *wire.Conn
+	readBuf []byte
 }
 
 func NewV2ReadWriter(rw io.ReadWriter) *V2ReadWriter {
@@ -97,19 +106,23 @@ func (rw *V2ReadWriter) WireConn() *wire.Conn {
 }
 
 func (rw *V2ReadWriter) ReadMsg() (Message, error) {
-	f, err := rw.conn.ReadFrame()
+	f, buf, err := rw.conn.ReadFrameInto(rw.readBuf)
+	rw.readBuf = buf
+	defer trimReadBuf(&rw.readBuf)
 	if err != nil {
 		return nil, err
 	}
-	return DecodeV2MessageFrame(f)
+	return DecodeV2MessageFrame(&f)
 }
 
 func (rw *V2ReadWriter) ReadMsgInto(m Message) error {
-	f, err := rw.conn.ReadFrame()
+	f, buf, err := rw.conn.ReadFrameInto(rw.readBuf)
+	rw.readBuf = buf
+	defer trimReadBuf(&rw.readBuf)
 	if err != nil {
 		return err
 	}
-	return DecodeV2MessageFrameInto(f, m)
+	return DecodeV2MessageFrameInto(&f, m)
 }
 
 func (rw *V2ReadWriter) WriteMsg(m Message) error {

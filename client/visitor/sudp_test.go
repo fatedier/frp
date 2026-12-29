@@ -27,6 +27,7 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	"github.com/fatedier/frp/pkg/proto/udp"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/util/log"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
@@ -35,9 +36,11 @@ import (
 type sudpTestHelper struct {
 	Helper
 	connect func() (*msg.Conn, error)
+	codec   string
 }
 
 func (h *sudpTestHelper) ConnectServer() (*msg.Conn, error) { return h.connect() }
+func (h *sudpTestHelper) UDPPacketCodec() string            { return h.codec }
 func (*sudpTestHelper) RunID() string                       { return "sudp-test" }
 
 func newSUDPTestVisitor(t testing.TB, helper Helper) *SUDPVisitor {
@@ -49,8 +52,8 @@ func newSUDPTestVisitor(t testing.TB, helper Helper) *SUDPVisitor {
 	v, err := NewVisitor(t.Context(), cfg, clientCfg, helper)
 	require.NoError(t, err)
 	sv := v.(*SUDPVisitor)
-	sv.sendCh = make(chan *msg.UDPPacket)
-	sv.readCh = make(chan *msg.UDPPacket)
+	sv.sendQ = udp.NewPacketQueue(1)
+	sv.readQ = udp.NewPacketQueue(0)
 	t.Cleanup(sv.Close)
 	return sv
 }
@@ -88,7 +91,7 @@ func TestSUDPWorkerDeadline(t *testing.T) {
 			time.Sleep(9 * time.Second)
 			require.NoError(t, peer.WriteMsg(&msg.Ping{}))
 			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
-			<-sv.readCh
+			sv.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 			synctest.Wait()
 			require.Len(t, record.deadlines, 1)
 			for i := 1; i <= 7; i++ {
@@ -100,7 +103,7 @@ func TestSUDPWorkerDeadline(t *testing.T) {
 			}
 			time.Sleep(11 * time.Second)
 			require.NoError(t, peer.WriteMsg(&msg.UDPPacket{}))
-			<-sv.readCh
+			sv.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
 			synctest.Wait()
 			require.Len(t, record.deadlines, 9)
 			require.Equal(t, time.Now().Add(time.Minute), record.deadlines[8])
@@ -132,8 +135,11 @@ func TestSUDPDispatcherBackoff(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if err := peer.ReadMsgInto(&msg.UDPPacket{}); err != nil {
+				var pkt msg.UDPPacket
+				if err := peer.ReadMsgInto(&pkt); err != nil {
 					t.Error(err)
+				} else if !bytes.Equal(pkt.Content, []byte{7}) {
+					t.Errorf("unexpected first packet: %v", pkt.Content)
 				}
 			}()
 			return msg.NewConn(client, msg.NewV2ReadWriter(client)), nil
@@ -145,11 +151,20 @@ func TestSUDPDispatcherBackoff(t *testing.T) {
 			close(done)
 		}()
 		// The seventh dial succeeds and the peer disconnects after the first packet.
-		for _, seconds := range []int{0, 1, 2, 4, 8, 10, 10, 0, 1} {
+		for i, seconds := range []int{0, 1, 2, 4, 8, 10, 10, 0, 1} {
 			start := time.Now()
-			sv.sendCh <- &msg.UDPPacket{}
+			var slot *msg.UDPPacket
+			ok, err := sv.sendQ.Enqueue(nil, func(dst *msg.UDPPacket) (bool, error) {
+				slot = dst
+				dst.Content = []byte{byte(i + 1)}
+				return true, nil
+			})
+			require.NoError(t, err)
+			require.True(t, ok)
 			require.Equal(t, time.Duration(seconds)*time.Second, (<-attempts).Sub(start))
 			synctest.Wait()
+			// Inspect only while the dispatcher is asleep and no producer can reuse the slot.
+			require.Zero(t, *slot)
 		}
 		start := time.Now()
 		sv.Close()
@@ -165,7 +180,7 @@ func TestSUDPWorkerConcurrentClose(t *testing.T) {
 		defer server.Close()
 		var wg sync.WaitGroup
 		wg.Go(func() { sv.worker(client, &msg.UDPPacket{}) })
-		// Leave the first write blocked and the reader waiting to send to readCh.
+		// Leave the first write blocked and the reader blocked on the read queue.
 		require.NoError(t, msg.NewV2ReadWriter(server).WriteMsg(&msg.UDPPacket{}))
 		synctest.Wait()
 		start := time.Now()
@@ -228,25 +243,36 @@ func TestSUDPVisitorConcurrentClose(t *testing.T) {
 
 func BenchmarkSUDPWorkerReader(b *testing.B) {
 	b.Cleanup(log.SetLogger(log.ErrorLevel))
-	sv := newSUDPTestVisitor(b, nil)
-	client, server := net.Pipe()
-	record := &sudpDeadlineConn{Conn: client}
-	done := make(chan struct{})
-	go func() {
-		sv.worker(record, nil)
-		close(done)
-	}()
-	// Pre-encode one frame so the timed loop measures the reader and channel handoff.
-	var frame bytes.Buffer
-	require.NoError(b, msg.NewV2ReadWriter(&frame).WriteMsg(&msg.UDPPacket{Content: make([]byte, 64)}))
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := server.Write(frame.Bytes()); err != nil {
-			b.Fatal(err)
+	for _, codec := range []string{"", wire.UDPPacketCodecBinary} {
+		name := "json"
+		if codec != "" {
+			name = "binary"
 		}
-		<-sv.readCh
+		b.Run(name, func(b *testing.B) {
+			sv := newSUDPTestVisitor(b, &sudpTestHelper{codec: codec})
+			client, server := net.Pipe()
+			record := &sudpDeadlineConn{Conn: client}
+			done := make(chan struct{})
+			go func() {
+				sv.worker(record, nil)
+				close(done)
+			}()
+			// Pre-encode one frame to measure the reader and queue handoff.
+			var frame bytes.Buffer
+			writer, err := msg.NewUDPPacketReadWriter(&frame, wire.ProtocolV2, codec)
+			require.NoError(b, err)
+			packet := &msg.UDPPacket{Content: make([]byte, 64), RemoteAddr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}}
+			require.NoError(b, writer.WriteMsg(packet))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := server.Write(frame.Bytes()); err != nil {
+					b.Fatal(err)
+				}
+				sv.readQ.Consume(nil, func(*msg.UDPPacket) error { return nil })
+			}
+			server.Close()
+			<-done
+			b.ReportMetric(float64(len(record.deadlines))/float64(b.N), "deadlines/op")
+		})
 	}
-	server.Close()
-	<-done
-	b.ReportMetric(float64(len(record.deadlines))/float64(b.N), "deadlines/op")
 }

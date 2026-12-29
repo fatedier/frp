@@ -27,6 +27,14 @@ var (
 )
 
 func BenchmarkConnReadFrame(b *testing.B) {
+	benchmarkConnReadFrame(b, false)
+}
+
+func BenchmarkConnReadFrameInto(b *testing.B) {
+	benchmarkConnReadFrame(b, true)
+}
+
+func benchmarkConnReadFrame(b *testing.B, reuse bool) {
 	for _, size := range []int{128, 1024, 32 << 10} {
 		b.Run(fmt.Sprintf("payload-%d", size), func(b *testing.B) {
 			frame := &Frame{Type: FrameTypeMessage, Payload: bytes.Repeat([]byte{0x5a}, size)}
@@ -41,12 +49,19 @@ func BenchmarkConnReadFrame(b *testing.B) {
 			}{&src, io.Discard})
 
 			var got *Frame
+			var value Frame
+			var buf []byte
 			var err error
 			b.ReportAllocs()
 			b.SetBytes(int64(encoded.Len()))
 			for b.Loop() {
 				src.Reset(encoded.Bytes())
-				got, err = conn.ReadFrame()
+				if reuse {
+					value, buf, err = conn.ReadFrameInto(buf)
+					got = &value
+				} else {
+					got, err = conn.ReadFrame()
+				}
 				if err != nil {
 					b.Fatal(err)
 				}

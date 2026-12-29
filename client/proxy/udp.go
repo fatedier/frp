@@ -96,7 +96,7 @@ func (pxy *UDPProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 }
 
 // UDP replaces one work connection at a time. SUDP can have several connections
-// sharing the proxy's close signal. Each connection owns its own packet channels.
+// sharing the proxy's close signal. Each connection owns its own packet queues.
 func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, closeCh <-chan struct{}, proxyProtocolVersion string) {
 	select {
 	case <-closeCh:
@@ -120,8 +120,8 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 		return
 	}
 
-	readCh := make(chan *msg.UDPPacket, 1024)
-	sendCh := make(chan msg.Message, 1024)
+	readQ := udp.NewPacketQueue(1024)
+	sendQ := udp.NewPacketQueue(1024)
 	done := make(chan struct{})
 	isCloseError := func(err error) bool {
 		select {
@@ -147,57 +147,54 @@ func (pxy *BaseProxy) startUDPWorkConn(conn net.Conn, localAddr *net.UDPAddr, cl
 		}
 	}()
 
-	// Only this reader sends to readCh. Closing it shuts down Forwarder.
+	// Only this reader sends to readQ. Closing it shuts down the forwarder.
 	go func() {
 		defer stop()
-		defer close(readCh)
+		defer readQ.Close()
 		for {
-			var packet msg.UDPPacket
-			if err := payloadRW.ReadMsgInto(&packet); err != nil {
-				if !isCloseError(err) && !errors.Is(err, io.EOF) {
-					xl.Warnf("read from workConn for udp error: %v", err)
+			ok, err := readQ.Enqueue(done, func(dst *msg.UDPPacket) (bool, error) {
+				if err := msg.ReadUDPPacketOnlyInto(payloadRW, dst); err != nil {
+					return false, err
 				}
-				return
+				if xl.IsTraceEnabled() {
+					xl.Tracef("get udp packet from workConn, len: %d", len(dst.Content))
+				}
+				return true, nil
+			})
+			if err != nil && !isCloseError(err) && !errors.Is(err, io.EOF) {
+				xl.Warnf("read from workConn for udp error: %v", err)
 			}
-			if xl.IsTraceEnabled() {
-				xl.Tracef("get udp packet from workConn, len: %d", len(packet.Content))
-			}
-			select {
-			case readCh <- &packet:
-			case <-done:
+			if !ok {
 				return
 			}
 		}
 	}()
 
-	// Forwarder can still be sending replies during teardown. Leave sendCh open.
+	// The forwarder drains sendQ after all session readers exit.
 	go func() {
 		defer stop()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		for {
-			var m msg.Message
-			select {
-			case m = <-sendCh:
-				if xl.IsTraceEnabled() {
-					if packet, ok := m.(*msg.UDPPacket); ok {
-						xl.Tracef("send udp packet to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
-					}
-				}
-			case <-ticker.C:
-				xl.Tracef("send ping message to udp workConn")
-				m = &msg.Ping{}
-			case <-done:
-				return
+		onPacket := func(packet *msg.UDPPacket) error {
+			if xl.IsTraceEnabled() {
+				xl.Tracef("send udp packet to workConn, len: %d, remote: %v", len(packet.Content), packet.RemoteAddr)
 			}
-			if err := payloadRW.WriteMsg(m); err != nil {
-				if !isCloseError(err) {
-					xl.Warnf("udp work write error: %v", err)
-				}
+			return payloadRW.WriteMsg(packet)
+		}
+		onTick := func() error {
+			xl.Tracef("send ping message to udp workConn")
+			return payloadRW.WriteMsg(&msg.Ping{})
+		}
+		for {
+			ok, err := sendQ.ConsumeOrTick(done, ticker.C, onPacket, onTick)
+			if err != nil && !isCloseError(err) {
+				xl.Warnf("udp work write error: %v", err)
+			}
+			if !ok || err != nil {
 				return
 			}
 		}
 	}()
 
-	udp.Forwarder(localAddr, readCh, sendCh, int(pxy.clientCfg.UDPPacketSize), proxyProtocolVersion)
+	udp.ForwarderQueue(localAddr, readQ, sendQ, int(pxy.clientCfg.UDPPacketSize), proxyProtocolVersion)
 }

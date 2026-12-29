@@ -451,3 +451,235 @@ func FuzzDecodeUDPPacketBinary(f *testing.F) {
 		_, _ = DecodeUDPPacketBinary(body)
 	})
 }
+
+func TestReadUDPMsgIntoAlternating(t *testing.T) {
+	rw := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+	conn := NewConn(nil, rw)
+	var dst UDPPacket
+	for _, tc := range udpBenchmarkCases(64) {
+		require.NoError(t, rw.WriteMsg(tc.packet))
+		m, err := ReadUDPMsg(conn, &dst)
+		require.NoError(t, err)
+		require.Same(t, &dst, m)
+		clear(rw.readBuf)
+		udpBenchmarkValidatePacket(t, &dst, tc.packet)
+
+		ping := &Ping{Timestamp: 42}
+		require.NoError(t, rw.WriteMsg(ping))
+		m, err = conn.ReadUDPMsg(&dst)
+		require.NoError(t, err)
+		require.Equal(t, ping, m)
+		udpBenchmarkValidatePacket(t, &dst, tc.packet)
+	}
+
+	empty := &UDPPacket{RemoteAddr: &net.UDPAddr{IP: net.IP{192, 0, 2, 3}, Port: 42}}
+	require.NoError(t, rw.WriteMsg(empty))
+	require.NoError(t, conn.ReadUDPPacketOnlyInto(&dst))
+	require.Equal(t, *empty, dst)
+}
+
+func TestReadUDPMsgIntoMalformedPreservesDestination(t *testing.T) {
+	var stream bytes.Buffer
+	rw := NewV2BinaryUDPPacketReadWriter(&stream)
+	original := udpBenchmarkCases(64)[3].packet
+	require.NoError(t, rw.WriteMsg(original))
+	var dst UDPPacket
+	require.NoError(t, rw.ReadMsgInto(&dst))
+
+	valid, err := EncodeUDPPacketBinary(udpBenchmarkCases(8)[1].packet)
+	require.NoError(t, err)
+	// Truncate after a complete local address, in the remote address, and in the payload.
+	for _, body := range [][]byte{valid[:9], valid[:13], valid[:18], valid[:len(valid)-1], append(valid, 0)} {
+		payload := binary.BigEndian.AppendUint16(nil, V2TypeUDPPacketBinary)
+		require.NoError(t, rw.conn.WriteFrame(&wire.Frame{Type: wire.FrameTypeMessage, Payload: append(payload, body...)}))
+		_, err = rw.ReadUDPMsgInto(&dst)
+		require.Error(t, err)
+		udpBenchmarkValidatePacket(t, &dst, original)
+	}
+
+	require.NoError(t, NewV2ReadWriter(&stream).WriteMsg(&UDPPacket{}))
+	_, err = rw.ReadUDPMsgInto(&dst)
+	require.ErrorContains(t, err, "JSON UDP packet after binary codec negotiation")
+	udpBenchmarkValidatePacket(t, &dst, original)
+}
+
+func TestV2ReadBufferRetention(t *testing.T) {
+	jsonRW := NewV2ReadWriter(&bytes.Buffer{})
+	binaryRW := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+	for _, tc := range []struct {
+		rw  ReadWriter
+		buf *[]byte
+	}{
+		{jsonRW, &jsonRW.readBuf},
+		{binaryRW, &binaryRW.readBuf},
+	} {
+		for _, size := range []int{64, maxRetainedReadBufSize + 1, 64} {
+			packet := udpBenchmarkCases(size)[0].packet
+			require.NoError(t, tc.rw.WriteMsg(packet))
+			first, err := tc.rw.ReadMsg()
+			require.NoError(t, err)
+			require.Equal(t, size > maxRetainedReadBufSize, *tc.buf == nil)
+			require.NoError(t, tc.rw.WriteMsg(packet))
+			var dst UDPPacket
+			require.NoError(t, tc.rw.ReadMsgInto(&dst))
+			require.Equal(t, size > maxRetainedReadBufSize, *tc.buf == nil)
+			clear(*tc.buf)
+			clear(dst.Content)
+			udpBenchmarkValidatePacket(t, first.(*UDPPacket), packet)
+		}
+	}
+}
+
+func TestUDPJSONFallbackClearsOmittedFields(t *testing.T) {
+	for _, protocol := range []string{wire.ProtocolV1, wire.ProtocolV2} {
+		t.Run(protocol, func(t *testing.T) {
+			conn := NewConn(nil, NewReadWriter(&bytes.Buffer{}, protocol))
+			dst := *udpBenchmarkCases(64)[1].packet
+			require.NoError(t, conn.WriteMsg(&UDPPacket{}))
+			require.NoError(t, ReadUDPPacketOnlyInto(conn, &dst))
+			require.Zero(t, dst)
+
+			for _, want := range []Message{&Ping{Timestamp: 42}, &UDPPacket{Content: []byte("fresh")}} {
+				dst = *udpBenchmarkCases(64)[1].packet
+				require.NoError(t, conn.WriteMsg(want))
+				got, err := conn.ReadUDPMsg(&dst)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				require.Zero(t, dst)
+			}
+		})
+	}
+}
+
+func TestReadUDPMsgIntoReusesStorage(t *testing.T) {
+	rw := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+	shared := &net.UDPAddr{IP: make(net.IP, 0, 16)}
+	dst := UDPPacket{Content: make([]byte, 0, 128), LocalAddr: shared, RemoteAddr: shared}
+	payload := &dst.Content[:1][0]
+	remoteIP := &shared.IP[:1][0]
+	for _, tc := range udpBenchmarkCases(64)[1:] {
+		require.NoError(t, rw.WriteMsg(tc.packet))
+		_, err := rw.ReadUDPMsgInto(&dst)
+		require.NoError(t, err)
+		udpBenchmarkValidatePacket(t, &dst, tc.packet)
+		require.Same(t, payload, &dst.Content[0])
+		require.Same(t, shared, dst.RemoteAddr)
+		require.Same(t, remoteIP, &dst.RemoteAddr.IP[0])
+	}
+}
+
+func TestReadUDPMsgIntoSeparatesOverlappingIPStorage(t *testing.T) {
+	v4Local := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 1111}
+	v4Remote := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 2222}
+	v6Local := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 3333}
+	v6Remote := &net.UDPAddr{IP: net.ParseIP("2001:db8::2"), Port: 4444}
+
+	t.Run("copied struct sharing IP slice", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			pkt  *UDPPacket
+			cap  int
+		}{
+			{
+				name: "ipv4",
+				pkt:  &UDPPacket{Content: []byte("v4"), LocalAddr: v4Local, RemoteAddr: v4Remote},
+				cap:  net.IPv4len,
+			},
+			{
+				name: "ipv6",
+				pkt:  &UDPPacket{Content: []byte("v6"), LocalAddr: v6Local, RemoteAddr: v6Remote},
+				cap:  net.IPv6len,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, useReadMsgInto := range []bool{false, true} {
+					rw := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+					local := &net.UDPAddr{IP: make(net.IP, 0, tc.cap)}
+					remote := *local
+					dst := UDPPacket{Content: make([]byte, 0, 32), LocalAddr: local, RemoteAddr: &remote}
+
+					require.NoError(t, rw.WriteMsg(tc.pkt))
+					if useReadMsgInto {
+						require.NoError(t, rw.ReadMsgInto(&dst))
+					} else {
+						_, err := rw.ReadUDPMsgInto(&dst)
+						require.NoError(t, err)
+					}
+					udpBenchmarkValidatePacket(t, &dst, tc.pkt)
+					require.Same(t, local, dst.LocalAddr)
+					require.NotSame(t, &dst.LocalAddr.IP[0], &dst.RemoteAddr.IP[0])
+				}
+			})
+		}
+	})
+
+	t.Run("partial overlap and capacity crossing", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			makeDst func() UDPPacket
+			pkt     *UDPPacket
+		}{
+			{
+				name: "partial overlap ipv4",
+				makeDst: func() UDPPacket {
+					var buf [16]byte
+					return UDPPacket{
+						Content:    make([]byte, 0, 16),
+						LocalAddr:  &net.UDPAddr{IP: buf[:4]},
+						RemoteAddr: &net.UDPAddr{IP: buf[2:6]},
+					}
+				},
+				pkt: &UDPPacket{Content: []byte("ov"), LocalAddr: v4Local, RemoteAddr: v4Remote},
+			},
+			{
+				name: "capacity crossing ipv6 local ipv4 remote",
+				makeDst: func() UDPPacket {
+					var buf [32]byte
+					return UDPPacket{
+						Content:    make([]byte, 0, 16),
+						LocalAddr:  &net.UDPAddr{IP: buf[:4]},
+						RemoteAddr: &net.UDPAddr{IP: buf[4:8]},
+					}
+				},
+				pkt: &UDPPacket{Content: []byte("cx"), LocalAddr: v6Local, RemoteAddr: v4Remote},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rw := NewV2BinaryUDPPacketReadWriter(&bytes.Buffer{})
+				dst := tc.makeDst()
+				require.NoError(t, rw.WriteMsg(tc.pkt))
+				_, err := rw.ReadUDPMsgInto(&dst)
+				require.NoError(t, err)
+				udpBenchmarkValidatePacket(t, &dst, tc.pkt)
+				require.False(t, ipStorageOverlaps(dst.LocalAddr.IP, dst.RemoteAddr.IP, len(dst.LocalAddr.IP), len(dst.RemoteAddr.IP)))
+			})
+		}
+	})
+
+	t.Run("adjacent non-overlapping storage stays zero alloc", func(t *testing.T) {
+		var storage struct {
+			localIP  [16]byte
+			remoteIP [16]byte
+		}
+		pkt := &UDPPacket{Content: []byte("adj"), LocalAddr: v6Local, RemoteAddr: v6Remote}
+		body, err := EncodeUDPPacketBinary(pkt)
+		require.NoError(t, err)
+		local := net.UDPAddr{IP: storage.localIP[:0]}
+		remote := net.UDPAddr{IP: storage.remoteIP[:0]}
+		dst := UDPPacket{Content: make([]byte, 0, 16), LocalAddr: &local, RemoteAddr: &remote}
+
+		require.False(t, ipStorageOverlaps(storage.localIP[:0], storage.remoteIP[:0], 16, 16))
+		allocs := testing.AllocsPerRun(100, func() {
+			local.IP = storage.localIP[:0]
+			remote.IP = storage.remoteIP[:0]
+			dst.LocalAddr = &local
+			dst.RemoteAddr = &remote
+			if err := decodeUDPPacketBinaryInto(body, &dst); err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Zero(t, allocs)
+		udpBenchmarkValidatePacket(t, &dst, pkt)
+	})
+}

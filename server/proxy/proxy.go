@@ -500,8 +500,9 @@ func joinSUDPMessageBridge(
 }
 
 func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, xl *xlog.Logger) error {
+	var pkt msg.UDPPacket
 	for {
-		rawMsg, err := from.ReadMsg()
+		rawMsg, err := msg.ReadUDPMsg(from, &pkt)
 		if err != nil {
 			return normalizeSUDPBridgeError(err)
 		}
@@ -523,8 +524,9 @@ func bridgeSUDPProxyToVisitor(from msg.ReadWriter, to msg.ReadWriter, xl *xlog.L
 }
 
 func bridgeSUDPVisitorToProxy(from msg.ReadWriter, to msg.ReadWriter, xl *xlog.Logger) error {
+	var pkt msg.UDPPacket
 	for {
-		rawMsg, err := from.ReadMsg()
+		rawMsg, err := msg.ReadUDPMsg(from, &pkt)
 		if err != nil {
 			return normalizeSUDPBridgeError(err)
 		}

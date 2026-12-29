@@ -152,12 +152,15 @@ func TestReadFrameConcurrentWriteFrame(t *testing.T) {
 			}
 		})
 	}
+	var buf []byte
 	for round := range rounds {
-		for i, conn := range conns {
-			got, err := conn.ReadFrame()
-			require.NoError(t, err)
-			require.Equal(t, frame(1-i, round), got)
-		}
+		got, err := conns[0].ReadFrame()
+		require.NoError(t, err)
+		require.Equal(t, frame(1, round), got)
+		var reused Frame
+		reused, buf, err = conns[1].ReadFrameInto(buf)
+		require.NoError(t, err)
+		require.Equal(t, frame(0, round), &reused)
 	}
 }
 
@@ -195,11 +198,38 @@ func TestReadFrameTruncatedInput(t *testing.T) {
 		frame, err := conn.ReadFrame()
 		require.ErrorIs(t, err, tc.err)
 		require.Nil(t, frame)
+
+		buf.Write(data[:tc.size])
+		got, scratch, err := conn.ReadFrameInto(nil)
+		require.ErrorIs(t, err, tc.err)
+		require.Zero(t, got)
+		buf.Write(data)
+		got, _, err = conn.ReadFrameInto(scratch)
+		require.NoError(t, err)
+		require.Equal(t, Frame{Type: FrameTypeMessage, Payload: []byte{1, 2}}, got)
 	}
 	buf.Write(data)
 	frame, err := conn.ReadFrame()
 	require.NoError(t, err)
 	require.Equal(t, &Frame{Type: FrameTypeMessage, Payload: []byte{1, 2}}, frame)
+}
+
+func TestReadFrameIntoReusesCapacity(t *testing.T) {
+	var buf bytes.Buffer
+	conn := NewConn(&buf)
+	scratch := make([]byte, 0, 16)
+	for _, size := range []int{8, 8192, 4, 0, 8192} {
+		payload := bytes.Repeat([]byte{byte(size + 1)}, size)
+		require.NoError(t, conn.WriteFrame(&Frame{Type: FrameTypeMessage, Payload: payload}))
+		got, next, err := conn.ReadFrameInto(scratch)
+		require.NoError(t, err)
+		require.Equal(t, payload, got.Payload)
+		require.Equal(t, size, cap(got.Payload))
+		if size <= cap(scratch) {
+			require.Same(t, &scratch[:1][0], &next[:1][0])
+		}
+		scratch = next
+	}
 }
 
 func TestReadFrameIndependentPayloads(t *testing.T) {

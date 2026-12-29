@@ -68,30 +68,45 @@ func NewConn(rw io.ReadWriter) *Conn {
 // Calls on the same Conn must be serialized, but may run concurrently
 // with WriteFrame if the underlying stream supports concurrent reads and writes.
 func (c *Conn) ReadFrame() (*Frame, error) {
-	header := c.readHeader[:]
-	if _, err := io.ReadFull(c.rw, header); err != nil {
+	frame, _, err := c.ReadFrameInto([]byte{})
+	if err != nil {
 		return nil, err
 	}
+	return &frame, nil
+}
 
-	frameType := binary.BigEndian.Uint16(header[0:2])
-	flags := binary.BigEndian.Uint16(header[2:4])
-	length := binary.BigEndian.Uint32(header[4:8])
+// ReadFrameInto returns a frame whose payload aliases the returned buffer.
+// Serialize reads as for ReadFrame and finish using the payload before reusing the buffer.
+func (c *Conn) ReadFrameInto(buf []byte) (Frame, []byte, error) {
+	frameType, flags, length, err := c.readFrameHeader()
+	if err != nil {
+		return Frame{}, buf, err
+	}
+	if cap(buf) < int(length) {
+		buf = make([]byte, length)
+	}
+	payload := buf[:length:length]
+	if _, err := io.ReadFull(c.rw, payload); err != nil {
+		return Frame{}, buf, err
+	}
+	return Frame{Type: frameType, Flags: flags, Payload: payload}, buf, nil
+}
+
+func (c *Conn) readFrameHeader() (frameType uint16, flags uint16, length uint32, err error) {
+	header := c.readHeader[:]
+	if _, err = io.ReadFull(c.rw, header); err != nil {
+		return 0, 0, 0, err
+	}
+	frameType = binary.BigEndian.Uint16(header[0:2])
+	flags = binary.BigEndian.Uint16(header[2:4])
+	length = binary.BigEndian.Uint32(header[4:8])
 	if flags != 0 {
-		return nil, fmt.Errorf("unsupported frame flags: %d", flags)
+		return 0, 0, 0, fmt.Errorf("unsupported frame flags: %d", flags)
 	}
 	if length > c.maxFramePayloadSize {
-		return nil, fmt.Errorf("frame payload length %d exceeds limit %d", length, c.maxFramePayloadSize)
+		return 0, 0, 0, fmt.Errorf("frame payload length %d exceeds limit %d", length, c.maxFramePayloadSize)
 	}
-
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(c.rw, payload); err != nil {
-		return nil, err
-	}
-	return &Frame{
-		Type:    frameType,
-		Flags:   flags,
-		Payload: payload,
-	}, nil
+	return frameType, flags, length, nil
 }
 
 var frameWritePool = sync.Pool{New: func() any { return new([]byte) }}
