@@ -770,6 +770,8 @@ allowPorts:
   - start: 3
     end: 4
 alias: *web
+log: {}
+Log: {}
 `)
 
 	tests := []struct {
@@ -786,6 +788,7 @@ alias: *web
 		{"allowPorts.2.end", 0},
 		{"port", 0},
 		{"bindPort.port", 0},
+		{"log", 0},
 		{"", 0},
 	}
 

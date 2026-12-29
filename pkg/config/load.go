@@ -271,16 +271,21 @@ func findFieldLineInContent(content []byte, fieldPath string) int {
 }
 
 // findYAMLChild returns the key and value nodes of a mapping entry. For a sequence
-// item, both are the item itself.
+// item, both are the item itself. It returns nil if several keys match, since
+// there is no telling which one failed to decode.
 func findYAMLChild(node *yamlv3.Node, name string) (key, value *yamlv3.Node) {
 	switch node.Kind {
 	case yamlv3.MappingNode:
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			// encoding/json matches field names case-insensitively.
 			if strings.EqualFold(node.Content[i].Value, name) {
-				return node.Content[i], node.Content[i+1]
+				if key != nil {
+					return nil, nil
+				}
+				key, value = node.Content[i], node.Content[i+1]
 			}
 		}
+		return key, value
 	case yamlv3.SequenceNode:
 		if i, err := strconv.Atoi(name); err == nil && i >= 0 && i < len(node.Content) {
 			return node.Content[i], node.Content[i]
