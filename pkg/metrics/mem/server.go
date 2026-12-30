@@ -176,43 +176,46 @@ func (m *serverMetrics) CloseProxy(name string, proxyType string) {
 	if counter, ok := m.info.ProxyTypeCounts[proxyType]; ok {
 		counter.Dec(1)
 	}
-	if proxyStats, ok := m.info.ProxyStatistics[name]; ok {
+	if proxyStats, ok := m.info.ProxyStatistics[name]; ok && proxyStats.ProxyType == proxyType {
 		proxyStats.LastCloseTime = m.clock.Now()
 	}
 }
 
 // Only the counter references are safe to use after releasing the lock.
-func (m *serverMetrics) proxyCounters(name string) *ProxyStatistics {
+func (m *serverMetrics) proxyCounters(name, proxyType string) *ProxyStatistics {
 	m.mu.RLock()
 	proxyStats := m.info.ProxyStatistics[name]
 	m.mu.RUnlock()
+	if proxyStats == nil || proxyStats.ProxyType != proxyType {
+		return nil
+	}
 	return proxyStats
 }
 
-func (m *serverMetrics) OpenConnection(name string, _ string) {
+func (m *serverMetrics) OpenConnection(name string, proxyType string) {
 	m.info.CurConns.Inc(1)
-	if proxyStats := m.proxyCounters(name); proxyStats != nil {
+	if proxyStats := m.proxyCounters(name, proxyType); proxyStats != nil {
 		proxyStats.CurConns.Inc(1)
 	}
 }
 
-func (m *serverMetrics) CloseConnection(name string, _ string) {
+func (m *serverMetrics) CloseConnection(name string, proxyType string) {
 	m.info.CurConns.Dec(1)
-	if proxyStats := m.proxyCounters(name); proxyStats != nil {
+	if proxyStats := m.proxyCounters(name, proxyType); proxyStats != nil {
 		proxyStats.CurConns.Dec(1)
 	}
 }
 
-func (m *serverMetrics) AddTrafficIn(name string, _ string, trafficBytes int64) {
+func (m *serverMetrics) AddTrafficIn(name string, proxyType string, trafficBytes int64) {
 	m.info.TotalTrafficIn.Inc(trafficBytes)
-	if proxyStats := m.proxyCounters(name); proxyStats != nil {
+	if proxyStats := m.proxyCounters(name, proxyType); proxyStats != nil {
 		proxyStats.TrafficIn.Inc(trafficBytes)
 	}
 }
 
-func (m *serverMetrics) AddTrafficOut(name string, _ string, trafficBytes int64) {
+func (m *serverMetrics) AddTrafficOut(name string, proxyType string, trafficBytes int64) {
 	m.info.TotalTrafficOut.Inc(trafficBytes)
-	if proxyStats := m.proxyCounters(name); proxyStats != nil {
+	if proxyStats := m.proxyCounters(name, proxyType); proxyStats != nil {
 		proxyStats.TrafficOut.Inc(trafficBytes)
 	}
 }
