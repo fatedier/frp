@@ -18,9 +18,8 @@ import (
 	"net"
 	"strconv"
 
-	libio "github.com/fatedier/golib/io"
-
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -81,5 +80,5 @@ func (sv *STCPVisitor) handleConn(userConn net.Conn) {
 	}
 	defer remote.Close()
 
-	libio.Join(userConn, remote)
+	netpkg.Join(userConn, remote)
 }

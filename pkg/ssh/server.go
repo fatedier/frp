@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	libio "github.com/fatedier/golib/io"
 	"github.com/spf13/cobra"
 	flag "github.com/spf13/pflag"
 	"golang.org/x/crypto/ssh"
@@ -171,7 +170,7 @@ func (s *TunnelServer) RunContext(ctx context.Context) error {
 				workConn.Close()
 				return false
 			}
-			libio.Join(c, workConn)
+			netpkg.Join(c, workConn)
 			return false
 		},
 	})
@@ -418,8 +417,58 @@ func (s *TunnelServer) openConn(addr *tcpipForward) (net.Conn, error) {
 	}
 	go ssh.DiscardRequests(reqs)
 
-	conn := netpkg.WrapReadWriteCloserToConn(channel, s.underlyingConn)
-	return conn, nil
+	return newSSHChannelConn(channel, s.underlyingConn), nil
+}
+
+// sshChannelConn adapts a single multiplexed ssh.Channel to net.Conn using
+// underlying only for addresses and deadlines. It intentionally does not
+// implement NetConn() so aborting one channel never affects the shared SSH
+// transport connection.
+type sshChannelConn struct {
+	ssh.Channel
+	underlying net.Conn
+}
+
+func newSSHChannelConn(channel ssh.Channel, underlying net.Conn) *sshChannelConn {
+	return &sshChannelConn{
+		Channel:    channel,
+		underlying: underlying,
+	}
+}
+
+func (c *sshChannelConn) LocalAddr() net.Addr {
+	if c.underlying != nil {
+		return c.underlying.LocalAddr()
+	}
+	return (*net.TCPAddr)(nil)
+}
+
+func (c *sshChannelConn) RemoteAddr() net.Addr {
+	if c.underlying != nil {
+		return c.underlying.RemoteAddr()
+	}
+	return (*net.TCPAddr)(nil)
+}
+
+func (c *sshChannelConn) SetDeadline(t time.Time) error {
+	if c.underlying != nil {
+		return c.underlying.SetDeadline(t)
+	}
+	return &net.OpError{Op: "set", Net: "ssh", Err: errors.New("deadline not supported")}
+}
+
+func (c *sshChannelConn) SetReadDeadline(t time.Time) error {
+	if c.underlying != nil {
+		return c.underlying.SetReadDeadline(t)
+	}
+	return &net.OpError{Op: "set", Net: "ssh", Err: errors.New("deadline not supported")}
+}
+
+func (c *sshChannelConn) SetWriteDeadline(t time.Time) error {
+	if c.underlying != nil {
+		return c.underlying.SetWriteDeadline(t)
+	}
+	return &net.OpError{Op: "set", Net: "ssh", Err: errors.New("deadline not supported")}
 }
 
 func (s *TunnelServer) waitProxyStatusReady(ctx context.Context, name string, timeout time.Duration) (*proxy.WorkingStatus, error) {

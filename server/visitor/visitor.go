@@ -181,6 +181,10 @@ func (c *wireProtocolConn) UDPPacketCodec() string {
 	return c.udpPacketCodec
 }
 
+func (c *wireProtocolConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 func (vm *Manager) CloseListener(name string) {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()

@@ -27,7 +27,6 @@ import (
 	"time"
 
 	libcrypto "github.com/fatedier/golib/crypto"
-	libio "github.com/fatedier/golib/io"
 	"golang.org/x/time/rate"
 
 	"github.com/fatedier/frp/pkg/config/types"
@@ -348,9 +347,12 @@ func (pxy *BaseProxy) handleUserTCPConnection(ctx context.Context, userConn net.
 	metrics.Server.OpenConnection(name, proxyType)
 	defer local.Close()
 
-	_ = pxy.joinUserConnection(local, userConn, proxyType, xl)
+	errs := pxy.joinUserConnection(local, userConn, proxyType, xl)
 	_ = local.Close()
 	xl.Debugf("join connections closed")
+	if len(errs) > 0 {
+		xl.Tracef("join connections errors: %v", errs)
+	}
 }
 
 func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.Conn, proxyType string, xl *xlog.Logger) []error {
@@ -368,7 +370,7 @@ func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.
 			return joinSUDPMessageBridge(local, userConn, pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec, xl)
 		}
 	}
-	_, _, errs := libio.Join(local, userConn)
+	_, _, errs := netpkg.Join(local, userConn)
 	return errs
 }
 

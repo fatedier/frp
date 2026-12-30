@@ -23,6 +23,7 @@ import (
 
 	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
+	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/msg"
@@ -189,4 +190,71 @@ func TestManagerPrepareConnCommitCancelAndClose(t *testing.T) {
 		_, err = client.Read(make([]byte, 1))
 		require.Error(t, err)
 	})
+}
+
+type failingVisitorSource struct {
+	err error
+}
+
+func (f *failingVisitorSource) Read([]byte) (int, error)    { return 0, f.err }
+func (f *failingVisitorSource) Write(p []byte) (int, error) { return len(p), nil }
+func (f *failingVisitorSource) Close() error                { return nil }
+
+func TestWireProtocolConnPropagatesResetThroughJoin(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		useEncryption  bool
+		useCompression bool
+	}{
+		{name: "plain"},
+		{name: "encrypted-and-compressed", useEncryption: true, useCompression: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := NewManager()
+			listener, err := vm.Listen("stcp", "secret", []string{"*"})
+			require.NoError(t, err)
+			defer listener.Close()
+
+			muxLeft, muxRight := net.Pipe()
+			cfg := netpkg.NewYamuxConfig(30*time.Second, io.Discard)
+			cfg.EnableKeepAlive = false
+			clientMux, err := fmux.Client(muxLeft, cfg)
+			require.NoError(t, err)
+			defer clientMux.Close()
+			serverMux, err := fmux.Server(muxRight, cfg)
+			require.NoError(t, err)
+			defer serverMux.Close()
+
+			visitorStream, err := clientMux.OpenStream()
+			require.NoError(t, err)
+			defer visitorStream.Close()
+			serverStream, err := serverMux.AcceptStream()
+			require.NoError(t, err)
+
+			now := time.Now().Unix()
+			require.NoError(t, vm.NewConn(
+				"stcp",
+				serverStream,
+				now,
+				util.GetAuthKey("secret", now),
+				tc.useEncryption,
+				tc.useCompression,
+				"user",
+				wire.ProtocolV2,
+			))
+
+			acceptedConn, err := listener.Accept()
+			require.NoError(t, err)
+
+			// A non-EOF read error on the proxy side must unwrap *wireProtocolConn
+			// and reset the underlying yamux visitor stream instead of sending FIN.
+			src := &failingVisitorSource{err: fmux.ErrConnectionReset}
+			_, _, errs := netpkg.Join(src, acceptedConn)
+			require.NotEmpty(t, errs)
+
+			require.NoError(t, visitorStream.SetReadDeadline(time.Now().Add(2*time.Second)))
+			_, readErr := io.ReadAll(visitorStream)
+			require.ErrorIs(t, readErr, fmux.ErrConnectionReset)
+		})
+	}
 }

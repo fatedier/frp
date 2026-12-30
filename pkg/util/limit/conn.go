@@ -85,3 +85,7 @@ func (c *limitedConn) Close() error {
 	c.cancel()
 	return c.Conn.Close()
 }
+
+func (c *limitedConn) NetConn() net.Conn {
+	return c.Conn
+}

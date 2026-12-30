@@ -77,6 +77,10 @@ func (c *ContextConn) Context() context.Context {
 	return c.ctx
 }
 
+func (c *ContextConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 type WrapReadWriteCloserConn struct {
 	io.ReadWriteCloser
 
@@ -85,6 +89,10 @@ type WrapReadWriteCloserConn struct {
 	remoteAddr net.Addr
 }
 
+// WrapReadWriteCloserToConn adapts an io.ReadWriteCloser to net.Conn using
+// underConn for addresses, deadlines, and NetConn unwrapping. Callers must
+// only pass an underConn exclusively owned by rwc (never a shared multiplexed
+// transport connection).
 func WrapReadWriteCloserToConn(rwc io.ReadWriteCloser, underConn net.Conn) *WrapReadWriteCloserConn {
 	return &WrapReadWriteCloserConn{
 		ReadWriteCloser: rwc,
@@ -134,6 +142,10 @@ func (conn *WrapReadWriteCloserConn) SetWriteDeadline(t time.Time) error {
 	return &net.OpError{Op: "set", Net: "wrap", Source: nil, Addr: nil, Err: errors.New("deadline not supported")}
 }
 
+func (conn *WrapReadWriteCloserConn) NetConn() net.Conn {
+	return conn.underConn
+}
+
 type CloseNotifyConn struct {
 	net.Conn
 
@@ -173,6 +185,10 @@ func (cc *CloseNotifyConn) CloseWithError(err error) error {
 		return closeErr
 	}
 	return nil
+}
+
+func (cc *CloseNotifyConn) NetConn() net.Conn {
+	return cc.Conn
 }
 
 const (
@@ -428,6 +444,10 @@ func (c *StatsConn) Write(p []byte) (int, error) {
 
 func (c *StatsConn) Close() error {
 	return c.stats.Close()
+}
+
+func (c *StatsConn) NetConn() net.Conn {
+	return c.Conn
 }
 
 type wrapQuicStream struct {

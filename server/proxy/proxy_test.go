@@ -29,6 +29,7 @@ import (
 	libcrypto "github.com/fatedier/golib/crypto"
 	libio "github.com/fatedier/golib/io"
 	goliblog "github.com/fatedier/golib/log"
+	fmux "github.com/fatedier/yamux"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -420,4 +421,106 @@ func TestProxyStatsConnTrafficDirectionAndCloseCount(t *testing.T) {
 		require.Equal(t, int64(len(fromUser)), rec.trafficIn.Load())
 		require.Equal(t, int64(len(fromBackend)), rec.trafficOut.Load())
 	})
+}
+
+func TestHandleUserTCPConnectionAbortsClientOnWorkConnReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	userServerCh := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			userServerCh <- conn
+		}
+	}()
+
+	userClient, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer userClient.Close()
+	userServer := <-userServerCh
+	defer userServer.Close()
+
+	// Use small TCP socket buffers so writes to userServer quickly backpressure
+	// while unread bytes remain buffered in frps's yamux receive buffer.
+	require.NoError(t, userClient.(*net.TCPConn).SetReadBuffer(16*1024))
+	require.NoError(t, userServer.(*net.TCPConn).SetWriteBuffer(16*1024))
+
+	// Use a short StreamCloseTimeout to deterministically trigger yamux's
+	// half-close reset after a read pause while unread data is still buffered.
+	muxLeft, muxRight := net.Pipe()
+	clientCfg := netpkg.NewYamuxConfig(30*time.Second, io.Discard)
+	clientCfg.EnableKeepAlive = false
+	clientCfg.InitialStreamWindowSize = 1024 * 1024
+	clientCfg.StreamCloseTimeout = 100 * time.Millisecond
+	serverCfg := netpkg.NewYamuxConfig(30*time.Second, io.Discard)
+	serverCfg.EnableKeepAlive = false
+	serverCfg.InitialStreamWindowSize = 1024 * 1024
+
+	clientMux, err := fmux.Client(muxLeft, clientCfg)
+	require.NoError(t, err)
+	defer clientMux.Close()
+	serverMux, err := fmux.Server(muxRight, serverCfg)
+	require.NoError(t, err)
+	defer serverMux.Close()
+
+	workClientStream, err := clientMux.OpenStream()
+	require.NoError(t, err)
+	workServerStream, err := serverMux.AcceptStream()
+	require.NoError(t, err)
+
+	serverMsgConn := msg.NewConn(workServerStream, msg.NewV2ReadWriter(workServerStream))
+	clientMsgConn := msg.NewConn(workClientStream, msg.NewV2ReadWriter(workClientStream))
+
+	cfg := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{Name: "download", Type: string(v1.ProxyTypeTCP)},
+	}
+	pxy := &BaseProxy{
+		name:       cfg.Name,
+		configurer: cfg,
+		rc: &controller.ResourceController{
+			PluginManager: plugin.NewManager(),
+		},
+		ctx:          xlog.NewContext(t.Context(), xlog.New()),
+		xl:           xlog.New(),
+		wireProtocol: wire.ProtocolV2,
+		getWorkConnFn: func() (*WorkConn, error) {
+			return NewWorkConn(serverMsgConn), nil
+		},
+	}
+
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		pxy.handleUserTCPConnection(t.Context(), userServer)
+	}()
+
+	var startMsg msg.StartWorkConn
+	require.NoError(t, clientMsgConn.ReadMsgInto(&startMsg))
+
+	// Send more data than fits in loopback TCP buffers, but within yamux's
+	// initial stream window, then half-close as frpc does when the backend exits.
+	payload := bytes.Repeat([]byte("a"), 1024*1024)
+	n, err := workClientStream.Write(payload)
+	require.NoError(t, err)
+	require.Equal(t, len(payload), n)
+	require.NoError(t, workClientStream.Close())
+
+	// Wait until clientMux's StreamCloseTimeout fires and resets the stream on serverMux.
+	require.Eventually(t, func() bool {
+		return serverMux.NumStreams() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Resume reading on the TCP client. Because the stream was reset before all
+	// buffered bytes were delivered, the client must see a reset error rather
+	// than a clean EOF on truncated data.
+	require.NoError(t, userClient.SetReadDeadline(time.Now().Add(2*time.Second)))
+	got, readErr := io.ReadAll(userClient)
+	if len(got) < len(payload) {
+		require.Error(t, readErr, "truncated download returned clean EOF after %d/%d bytes", len(got), len(payload))
+	} else {
+		t.Fatalf("test setup did not trigger backpressure: received all %d bytes", len(got))
+	}
+	<-handleDone
 }

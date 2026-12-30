@@ -82,6 +82,10 @@ func (c *encryptedConn) Close() error {
 	return c.rwc.Close()
 }
 
+func (c *encryptedConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 // WithCompressionConn returns a compressed connection that recycles its codec on Close.
 func WithCompressionConn(conn net.Conn) net.Conn {
 	rwc, recycle := libio.WithCompressionFromPool(conn)
@@ -156,6 +160,10 @@ func (c *compressedConn) Close() error {
 	return c.closeErr
 }
 
+func (c *compressedConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 // WithRemoteAddr overrides conn's remote address when addr is non-nil.
 func WithRemoteAddr(conn net.Conn, addr net.Addr) net.Conn {
 	if addr == nil {
@@ -171,4 +179,8 @@ type remoteAddrConn struct {
 
 func (c *remoteAddrConn) RemoteAddr() net.Addr {
 	return c.addr
+}
+
+func (c *remoteAddrConn) NetConn() net.Conn {
+	return c.Conn
 }
