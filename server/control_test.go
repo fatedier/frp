@@ -297,6 +297,27 @@ func TestControlHeartbeatPingRenewsTimeout(t *testing.T) {
 	})
 }
 
+func TestControlHeartbeatOptionalUntilFirstPing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureHeartbeatLogs(t)
+		ctl, _, _ := newHeartbeatTestControl(t, 1)
+		ctl.sessionCtx.HeartbeatOptional = true
+		require.True(t, ctl.Start())
+
+		time.Sleep(10*time.Second + 300*time.Millisecond)
+		synctest.Wait()
+		require.NoError(t, ctl.ctx.Err())
+		require.NotContains(t, logs.String(), "heartbeat timeout")
+
+		// A client that sends heartbeats is expected to keep sending them.
+		ctl.handlePing(&msg.Ping{})
+		lastPing := time.Now()
+		waitForControlDone(t, ctl)
+		require.Equal(t, time.Second, time.Since(lastPing))
+		require.Equal(t, 1, strings.Count(logs.String(), "[W] heartbeat timeout\n"))
+	})
+}
+
 func TestControlHeartbeatTimeoutBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

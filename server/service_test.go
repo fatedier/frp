@@ -762,6 +762,32 @@ func TestServiceRegisterControlRejectsInvalidRunID(t *testing.T) {
 	}
 }
 
+func TestServiceRegisterControlHeartbeatOptional(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		internal bool
+		session  io.Closer
+		want     bool
+	}{
+		{name: "plain connection", want: false},
+		{name: "mux session", session: io.NopCloser(nil), want: true},
+		{name: "ssh tunnel gateway", internal: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svr := newControlTestService(t)
+			conn := newDeadlineReadConn()
+			msgConn := msg.NewConn(conn, msg.NewV1ReadWriter(conn))
+			ctl, err := svr.RegisterControl(msgConn, &msg.Login{
+				RunID:        "run",
+				PrivilegeKey: util.GetAuthKey("", 0),
+			}, tc.internal, wire.ProtocolV1, "", tc.session)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ctl.Close() })
+			require.Equal(t, tc.want, ctl.sessionCtx.HeartbeatOptional)
+		})
+	}
+}
+
 func TestServiceRegisterControlPoolCountBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

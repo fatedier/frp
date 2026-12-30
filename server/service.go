@@ -1055,6 +1055,8 @@ func (svr *Service) RegisterControl(
 		ServerCfg:       svr.cfg,
 		WireProtocol:    wireProtocol,
 		UDPPacketCodec:  udpPacketCodec,
+		// Mux sessions have their own keepalive, and internal connections end with their SSH session.
+		HeartbeatOptional: session != nil || internal,
 	})
 	if err != nil {
 		xl.Warnf("create new controller error: %v", err)

@@ -379,6 +379,10 @@ type SessionContext struct {
 	// negotiated wire protocol for this client session
 	WireProtocol   string
 	UDPPacketCodec string
+	// HeartbeatOptional is true if the transport detects a dead peer by itself.
+	// Clients do not send heartbeats by default then, so the heartbeat timeout
+	// applies only after the first one.
+	HeartbeatOptional bool
 }
 
 type controlState uint8
@@ -420,7 +424,7 @@ type Control struct {
 	portsUsedNum int
 
 	heartbeatBase  time.Time
-	lastPing       atomic.Int64 // nanoseconds since heartbeatBase
+	lastPing       atomic.Int64 // nanoseconds since heartbeatBase, 0 before the first ping
 	heartbeatTimer *time.Timer  // protected by lifecycleMu
 
 	// runID never changes during the lifetime of a control. controlID is assigned
@@ -767,7 +771,12 @@ func (ctl *Control) checkHeartbeat(timeout time.Duration) {
 		ctl.lifecycleMu.Unlock()
 		return
 	}
-	if remaining := ctl.heartbeatRemaining(timeout); remaining > 0 {
+	remaining := timeout
+	// Check for a first ping before the elapsed time, it can arrive in between.
+	if !ctl.sessionCtx.HeartbeatOptional || ctl.lastPing.Load() != 0 {
+		remaining = ctl.heartbeatRemaining(timeout)
+	}
+	if remaining > 0 {
 		ctl.heartbeatTimer.Reset(remaining)
 		ctl.lifecycleMu.Unlock()
 		return
