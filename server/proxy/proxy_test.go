@@ -19,8 +19,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	libcrypto "github.com/fatedier/golib/crypto"
@@ -38,6 +41,51 @@ import (
 	"github.com/fatedier/frp/server/controller"
 	"github.com/fatedier/frp/server/metrics"
 )
+
+type flakyProxyListener struct {
+	net.Listener
+	tempErr error
+	fail    bool
+}
+
+func (l *flakyProxyListener) Accept() (net.Conn, error) {
+	l.fail = !l.fail
+	if l.fail {
+		return nil, l.tempErr
+	}
+	return l.Listener.Accept()
+}
+
+func TestCommonTCPListenerResetsBackoffAfterSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		t.Cleanup(log.SetLogger(log.DebugLevel, goliblog.WithOutput(&logs), goliblog.WithCaller(false)))
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		ln := netpkg.NewInternalListener()
+		require.NoError(t, ln.PutConn(conn))
+		require.NoError(t, ln.Close())
+
+		// Fail once before accepting the queued connection and once before reporting closure.
+		temp := &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+		pxy := &BaseProxy{
+			ctx:           xlog.NewContext(t.Context(), xlog.New().AppendPrefix("tcp")),
+			listeners:     []net.Listener{&flakyProxyListener{Listener: ln, tempErr: temp}},
+			configurer:    &v1.TCPProxyConfig{},
+			rc:            &controller.ResourceController{PluginManager: plugin.NewManager()},
+			getWorkConnFn: func() (*WorkConn, error) { return nil, net.ErrClosed },
+		}
+		pxy.startCommonTCPListenersHandler()
+		defer pxy.cancelUserConns()
+		// Advance the fake clock through both retries even if the delay fails to reset.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		retryLog := "[I] [tcp] met temporary error: " + temp.Error() + ", sleep for 5ms ...\n"
+		require.Equal(t, 2, strings.Count(logs.String(), retryLog), logs.String())
+		require.Contains(t, logs.String(), "[D] [tcp] listener is closed:")
+	})
+}
 
 func TestProxyWorkConnEncryptionBlock(t *testing.T) {
 	cfg := &v1.TCPProxyConfig{}

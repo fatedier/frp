@@ -181,7 +181,7 @@ func (v *Muxer) getListener(name, path, httpUser string) (*Listener, bool) {
 // them until the listener is closed.
 func (v *Muxer) Run() {
 	for {
-		conn, err := netpkg.AcceptWithRetry(v.listener)
+		conn, err := netpkg.AcceptWithRetry(v.listener, nil)
 		if err != nil {
 			return
 		}

@@ -20,6 +20,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/fatedier/frp/pkg/util/log"
 )
 
 var (
@@ -29,14 +31,25 @@ var (
 
 // AcceptWithRetry accepts the next connection from l. It backs off and retries on
 // temporary errors, such as running out of file descriptors.
-func AcceptWithRetry(l net.Listener) (net.Conn, error) {
+// Before each sleep it calls onRetry with the original error and the delay.
+// If onRetry is nil, it logs a warning instead.
+func AcceptWithRetry(l net.Listener, onRetry func(err error, delay time.Duration)) (net.Conn, error) {
 	var delay time.Duration
 	for {
 		conn, err := l.Accept()
-		if tempErr, ok := err.(interface{ Temporary() bool }); !ok || !tempErr.Temporary() {
+		if err == nil {
+			return conn, nil
+		}
+		var tempErr interface{ Temporary() bool }
+		if !errors.As(err, &tempErr) || !tempErr.Temporary() {
 			return conn, err
 		}
 		delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+		if onRetry != nil {
+			onRetry(err, delay)
+		} else {
+			log.Warnf("temporary accept error: %v, retrying in %s", err, delay)
+		}
 		time.Sleep(delay)
 	}
 }

@@ -243,27 +243,11 @@ func (pxy *BaseProxy) startCommonTCPListenersHandler() {
 	pxy.cancelUserConns = cancel
 	for _, listener := range pxy.listeners {
 		go func(l net.Listener) {
-			var tempDelay time.Duration // how long to sleep on accept failure
-
 			for {
-				// block
-				// if listener is closed, err returned
-				c, err := l.Accept()
+				c, err := netpkg.AcceptWithRetry(l, func(err error, delay time.Duration) {
+					xl.Infof("met temporary error: %s, sleep for %s ...", err, delay)
+				})
 				if err != nil {
-					if err, ok := err.(interface{ Temporary() bool }); ok && err.Temporary() {
-						if tempDelay == 0 {
-							tempDelay = 5 * time.Millisecond
-						} else {
-							tempDelay *= 2
-						}
-						if maxTime := 1 * time.Second; tempDelay > maxTime {
-							tempDelay = maxTime
-						}
-						xl.Infof("met temporary error: %s, sleep for %s ...", err, tempDelay)
-						time.Sleep(tempDelay)
-						continue
-					}
-
 					if errors.Is(err, net.ErrClosed) || errors.Is(err, group.ErrListenerClosed) {
 						xl.Debugf("listener is closed: %v", err)
 					} else {

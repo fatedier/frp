@@ -38,7 +38,7 @@ func (bg *baseGroup) initBase(group, groupKey string, realLn net.Listener, clean
 // bound to a specific listen cycle and cannot observe a later initBase.
 func (bg *baseGroup) worker(realLn net.Listener, acceptCh chan<- net.Conn) {
 	for {
-		c, err := netpkg.AcceptWithRetry(realLn)
+		c, err := netpkg.AcceptWithRetry(realLn, nil)
 		if err != nil {
 			return
 		}
