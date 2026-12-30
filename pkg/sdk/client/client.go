@@ -32,10 +32,16 @@ func New(host string, port int) *Client {
 	}
 }
 
-// SetTLSConfig makes the client use HTTPS with the given config.
+// SetTLSConfig makes the client use HTTPS with a clone of cfg.
+// A nil cfg uses the default TLS settings.
 func (c *Client) SetTLSConfig(cfg *tls.Config) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = cfg
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.TLSClientConfig = cfg.Clone()
 	c.scheme = "https"
 	c.httpClient = &http.Client{Transport: tr}
 }
