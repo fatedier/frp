@@ -84,6 +84,10 @@ func handleMutableContent[T any](
 	ctx, xl := newPluginRequestContext(ctx)
 	for _, p := range plugins {
 		res, retContent, err := p.Handle(ctx, op, *content)
+		if err == nil && !res.Reject && !res.Unchange && retContent == nil {
+			// An HTTP plugin can answer with "content": null.
+			err = errors.New("unchange is false but content is null")
+		}
 		if err != nil {
 			logPluginError(xl, p, op, err, logMode)
 			return nil, errors.New("send " + op + " request to plugin error")
