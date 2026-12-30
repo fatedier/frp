@@ -109,3 +109,24 @@ func TestBoolFuncFlagNilCallbacks(t *testing.T) {
 	require.NoError(t, f.Set("0"))
 	require.Equal(t, "false", f.String())
 }
+
+func TestServerFlagsProxyBindAddrDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no flags", want: "0.0.0.0"},
+		{name: "follows bind_addr", args: []string{"--bind_addr=127.0.0.1"}, want: "127.0.0.1"},
+		{name: "explicit", args: []string{"--bind_addr=127.0.0.1", "--proxy_bind_addr=0.0.0.0"}, want: "0.0.0.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := v1.ServerConfig{}
+			cmd := &cobra.Command{}
+			RegisterServerConfigFlags(cmd, &cfg)
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			require.NoError(t, cfg.Complete())
+			require.Equal(t, tc.want, cfg.ProxyBindAddr)
+		})
+	}
+}
