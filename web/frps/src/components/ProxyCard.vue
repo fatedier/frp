@@ -66,14 +66,14 @@ interface Props {
 const props = defineProps<Props>()
 const route = useRoute()
 
-const proxyLink = computed(() => {
-  const base = `/proxy/${props.proxy.name}`
-  // If we're on a client detail page, pass client info
-  if (route.name === 'ClientDetail' && route.params.key) {
-    return `${base}?from=client&client=${route.params.key}`
-  }
-  return base
-})
+const proxyLink = computed(() => ({
+  name: 'ProxyDetail',
+  params: { name: props.proxy.name },
+  query:
+    route.name === 'ClientDetail' && route.params.key
+      ? { from: 'client', client: route.params.key }
+      : undefined,
+}))
 </script>
 
 <style scoped>
