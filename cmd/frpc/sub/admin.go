@@ -27,6 +27,7 @@ import (
 	"github.com/fatedier/frp/pkg/config"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	clientsdk "github.com/fatedier/frp/pkg/sdk/client"
+	"github.com/fatedier/frp/pkg/transport"
 )
 
 var adminAPITimeout = 30 * time.Second
@@ -72,9 +73,25 @@ func NewAdminCommand(name, short string, handler func(*v1.ClientCommonConfig) er
 	}
 }
 
+func newAdminClient(clientCfg *v1.ClientCommonConfig) (*clientsdk.Client, error) {
+	webServer := clientCfg.WebServer
+	client := clientsdk.New(webServer.Addr, webServer.Port)
+	client.SetAuth(webServer.User, webServer.Password)
+	if webServer.TLS != nil {
+		tlsConfig, err := transport.NewClientTLSConfig("", "", webServer.TLS.TrustedCaFile, webServer.TLS.ServerName)
+		if err != nil {
+			return nil, err
+		}
+		client.SetTLSConfig(tlsConfig)
+	}
+	return client, nil
+}
+
 func ReloadHandler(clientCfg *v1.ClientCommonConfig) error {
-	client := clientsdk.New(clientCfg.WebServer.Addr, clientCfg.WebServer.Port)
-	client.SetAuth(clientCfg.WebServer.User, clientCfg.WebServer.Password)
+	client, err := newAdminClient(clientCfg)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), adminAPITimeout)
 	defer cancel()
 	if err := client.Reload(ctx, strictConfigMode); err != nil {
@@ -85,8 +102,10 @@ func ReloadHandler(clientCfg *v1.ClientCommonConfig) error {
 }
 
 func StatusHandler(clientCfg *v1.ClientCommonConfig) error {
-	client := clientsdk.New(clientCfg.WebServer.Addr, clientCfg.WebServer.Port)
-	client.SetAuth(clientCfg.WebServer.User, clientCfg.WebServer.Password)
+	client, err := newAdminClient(clientCfg)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), adminAPITimeout)
 	defer cancel()
 	res, err := client.GetAllProxyStatus(ctx)
@@ -113,8 +132,10 @@ func StatusHandler(clientCfg *v1.ClientCommonConfig) error {
 }
 
 func StopHandler(clientCfg *v1.ClientCommonConfig) error {
-	client := clientsdk.New(clientCfg.WebServer.Addr, clientCfg.WebServer.Port)
-	client.SetAuth(clientCfg.WebServer.User, clientCfg.WebServer.Password)
+	client, err := newAdminClient(clientCfg)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), adminAPITimeout)
 	defer cancel()
 	if err := client.Stop(ctx); err != nil {
