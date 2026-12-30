@@ -363,6 +363,49 @@ func TestWrapperReusesPluginAcrossHealthCheckRecovery(t *testing.T) {
 	})
 }
 
+func TestWrapperAcceptsSuccessAfterStartTimeoutError(t *testing.T) {
+	clientCfg := &v1.ClientCommonConfig{}
+	clientCfg.Complete()
+	proxyCfg := &v1.TCPProxyConfig{
+		ProxyBaseConfig: v1.ProxyBaseConfig{
+			Name: "late-start-success",
+			Type: "tcp",
+		},
+		RemotePort: 18087,
+	}
+
+	var closes atomic.Int64
+	handler := func(payload any) error {
+		if _, ok := payload.(*event.CloseProxyPayload); ok {
+			closes.Add(1)
+		}
+		return nil
+	}
+
+	ctx := xlog.NewContext(t.Context(), xlog.New())
+	pw := NewWrapper(ctx, proxyCfg, clientCfg, nil, handler, nil, nil, "")
+	defer pw.Stop()
+
+	pw.mu.Lock()
+	pw.Phase = ProxyPhaseWaitStart
+	pw.mu.Unlock()
+
+	err := pw.SetRunningStatus("", "send NewProxy request to plugin error")
+	require.ErrorContains(t, err, "send NewProxy request to plugin error")
+	require.Equal(t, ProxyPhaseStartErr, pw.GetStatus().Phase)
+
+	err = pw.SetRunningStatus("", "another error")
+	require.ErrorContains(t, err, "status not wait start")
+	require.Equal(t, ProxyPhaseStartErr, pw.GetStatus().Phase)
+
+	require.NoError(t, pw.SetRunningStatus("127.0.0.1:18087", ""))
+	status := pw.GetStatus()
+	require.Equal(t, ProxyPhaseRunning, status.Phase)
+	require.Equal(t, "127.0.0.1:18087", status.RemoteAddr)
+	require.Empty(t, status.Err)
+	require.Zero(t, closes.Load())
+}
+
 func TestWrapperInWorkConnAndHealthRecoveryNoRace(t *testing.T) {
 	ensureTestLifecyclePluginRegistered()
 	stats := &testPluginLifecycleStats{}
