@@ -3,6 +3,7 @@ package group
 import (
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,6 +45,41 @@ func (f *fakeLn) inject(c net.Conn) {
 	select {
 	case f.connCh <- c:
 	case <-f.closed:
+	}
+}
+
+// flakyLn fails the first Accept the way a real listener does without free descriptors.
+type flakyLn struct {
+	*fakeLn
+	failed bool
+}
+
+func (f *flakyLn) Accept() (net.Conn, error) {
+	if !f.failed {
+		f.failed = true
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	return f.fakeLn.Accept()
+}
+
+func TestBaseGroup_WorkerSurvivesTemporaryAcceptError(t *testing.T) {
+	fl := &flakyLn{fakeLn: newFakeLn()}
+	defer fl.Close()
+	var bg baseGroup
+	bg.initBase("g", "key", fl, func() {})
+
+	go bg.worker(fl, bg.acceptCh)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	fl.inject(c1)
+
+	select {
+	case got := <-bg.acceptCh:
+		assert.Equal(t, c1, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker stopped accepting after a temporary error")
 	}
 }
 

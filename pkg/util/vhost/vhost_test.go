@@ -22,6 +22,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -294,6 +295,41 @@ func (l *preloadedListener) Close() error {
 
 func (l *preloadedListener) Addr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+type flakyListener struct {
+	*preloadedListener
+	failed bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	return l.preloadedListener.Accept()
+}
+
+func TestMuxerRunSurvivesTemporaryAcceptError(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+
+	mux, err := NewMuxer(
+		&flakyListener{preloadedListener: newPreloadedListener(server)},
+		func(c net.Conn) (net.Conn, map[string]string, error) {
+			return c, map[string]string{"Host": "missing.example.com"}, nil
+		},
+		time.Second,
+	)
+	require.NoError(t, err)
+	defer mux.Close()
+	go mux.Run()
+
+	// The unmatched connection is accepted after the error, then closed.
+	_, err = client.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestMuxerDefaultFailHookAndExplicitRun(t *testing.T) {

@@ -151,7 +151,7 @@ func (v *BaseVisitor) AcceptConn(conn net.Conn) error {
 func (v *BaseVisitor) acceptLoop(l net.Listener, name string, handleConn func(net.Conn)) {
 	xl := xlog.FromContextSafe(v.ctx)
 	for {
-		conn, err := l.Accept()
+		conn, err := netpkg.AcceptWithRetry(l)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				xl.Debugf("%s listener closed", name)

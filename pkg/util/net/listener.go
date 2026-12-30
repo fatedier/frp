@@ -19,12 +19,27 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 )
 
 var (
 	errListenerFull        = errors.New("put conn error: listener is full")
 	errReservationFinished = errors.New("internal listener reservation already finished")
 )
+
+// AcceptWithRetry accepts the next connection from l. It backs off and retries on
+// temporary errors, such as running out of file descriptors.
+func AcceptWithRetry(l net.Listener) (net.Conn, error) {
+	var delay time.Duration
+	for {
+		conn, err := l.Accept()
+		if tempErr, ok := err.(interface{ Temporary() bool }); !ok || !tempErr.Temporary() {
+			return conn, err
+		}
+		delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+		time.Sleep(delay)
+	}
+}
 
 // InternalListener is a listener that can be used to accept connections from
 // other goroutines.
