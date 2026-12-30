@@ -84,9 +84,8 @@ func handleMutableContent[T any](
 	ctx, xl := newPluginRequestContext(ctx)
 	for _, p := range plugins {
 		res, retContent, err := p.Handle(ctx, op, *content)
-		if err == nil && !res.Reject && !res.Unchange && retContent == nil {
-			// An HTTP plugin can answer with "content": null.
-			err = errors.New("unchange is false but content is null")
+		if err == nil && res == nil {
+			err = errors.New("plugin returned a nil response")
 		}
 		if err != nil {
 			logPluginError(xl, p, op, err, logMode)
@@ -96,9 +95,17 @@ func handleMutableContent[T any](
 			return nil, fmt.Errorf("%s", res.RejectReason)
 		}
 		if !res.Unchange {
-			// Preserve the existing Plugin contract: changed content must be *T.
-			// Buggy Plugin implementations still panic here, by design.
-			content = retContent.(*T)
+			next, ok := retContent.(*T)
+			if !ok || next == nil {
+				if ok {
+					err = fmt.Errorf("invalid changed content: got nil %T", next)
+				} else {
+					err = fmt.Errorf("invalid changed content: expected %T, got %T", content, retContent)
+				}
+				logPluginError(xl, p, op, err, logMode)
+				return nil, errors.New("send " + op + " request to plugin error")
+			}
+			content = next
 		}
 	}
 	return content, nil

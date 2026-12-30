@@ -131,6 +131,32 @@ func TestHTTPPluginNullContent(t *testing.T) {
 	}
 }
 
+func TestHTTPPluginHandleNullContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"reject":false,"unchange":false,"content":null}`)
+	}))
+	defer srv.Close()
+
+	p := NewHTTPPluginOptions(v1.HTTPPluginOptions{Addr: srv.URL})
+	for _, tt := range mutablePluginOps {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := p.Handle(t.Context(), tt.op, tt.content)
+			require.ErrorContains(t, err, "unchange is false but content is null")
+		})
+	}
+}
+
+func TestHTTPPluginHandleCloseProxyNullContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"reject":false,"reject_reason":"","unchange":false,"content":null}`)
+	}))
+	defer srv.Close()
+
+	p := NewHTTPPluginOptions(v1.HTTPPluginOptions{Addr: srv.URL})
+	_, _, err := p.Handle(t.Context(), OpCloseProxy, CloseProxyContent{})
+	require.NoError(t, err)
+}
+
 func TestHTTPPluginReusesConnectionAfterError(t *testing.T) {
 	peers := make(chan string, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

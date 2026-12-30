@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -87,6 +88,11 @@ func (p *httpPlugin) Handle(ctx context.Context, op string, content any) (*Respo
 	res.Content = reflect.New(reflect.TypeOf(content)).Interface()
 	if err := p.do(ctx, r, &res); err != nil {
 		return nil, nil, err
+	}
+	// OpCloseProxy is notification-only. Existing plugins return a zero-value
+	// Response encoded as JSON with "content": null.
+	if op != OpCloseProxy && !res.Reject && !res.Unchange && res.Content == nil {
+		return nil, nil, errors.New("unchange is false but content is null")
 	}
 	return &res, res.Content, nil
 }

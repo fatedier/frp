@@ -24,6 +24,7 @@ import (
 	"time"
 
 	goliblog "github.com/fatedier/golib/log"
+	"github.com/stretchr/testify/require"
 
 	"github.com/fatedier/frp/pkg/msg"
 	frplog "github.com/fatedier/frp/pkg/util/log"
@@ -75,14 +76,15 @@ func captureLogOutput(t *testing.T) *logCapture {
 }
 
 var mutablePluginOps = []struct {
-	name string
-	op   string
+	name    string
+	op      string
+	content any
 }{
-	{name: "login", op: OpLogin},
-	{name: "new proxy", op: OpNewProxy},
-	{name: "ping", op: OpPing},
-	{name: "new work conn", op: OpNewWorkConn},
-	{name: "new user conn", op: OpNewUserConn},
+	{name: "login", op: OpLogin, content: LoginContent{}},
+	{name: "new proxy", op: OpNewProxy, content: NewProxyContent{}},
+	{name: "ping", op: OpPing, content: PingContent{}},
+	{name: "new work conn", op: OpNewWorkConn, content: NewWorkConnContent{}},
+	{name: "new user conn", op: OpNewUserConn, content: NewUserConnContent{}},
 }
 
 func callMutableWithUser(ctx context.Context, m *Manager, op string, user string) (string, error) {
@@ -276,37 +278,49 @@ func TestManagerMutableContentRejectStopsChain(t *testing.T) {
 
 func TestManagerMutableContentPluginErrorLogLevel(t *testing.T) {
 	tests := []struct {
-		name  string
-		op    string
-		level goliblog.Level
+		name     string
+		op       string
+		level    goliblog.Level
+		typedNil any
 	}{
-		{name: "default warning", op: OpLogin, level: goliblog.WarnLevel},
-		{name: "new user conn info", op: OpNewUserConn, level: goliblog.InfoLevel},
+		{name: "default warning", op: OpLogin, level: goliblog.WarnLevel, typedNil: (*LoginContent)(nil)},
+		{name: "new user conn info", op: OpNewUserConn, level: goliblog.InfoLevel, typedNil: (*NewUserConnContent)(nil)},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logOutput := captureLogOutput(t)
-			m := NewManager()
-			m.Register(testPlugin{
-				name: "error",
-				ops:  map[string]bool{tt.op: true},
-				handler: func(context.Context, string, any) (*Response, any, error) {
-					return nil, nil, errors.New("boom")
-				},
-			})
+		for _, tc := range []struct {
+			name       string
+			res        *Response
+			retContent any
+			err        error
+			wantLog    string
+		}{
+			{name: "plugin error", err: errors.New("boom"), wantLog: "boom"},
+			{name: "nil response", wantLog: "nil response"},
+			{name: "untyped nil content", res: &Response{}, wantLog: "got <nil>"},
+			{name: "typed nil content", res: &Response{}, retContent: tt.typedNil, wantLog: "got nil *"},
+			{name: "wrong content type", res: &Response{}, retContent: &PingContent{}, wantLog: "got *server.PingContent"},
+		} {
+			t.Run(tt.name+"/"+tc.name, func(t *testing.T) {
+				logOutput := captureLogOutput(t)
+				m := NewManager()
+				m.Register(testPlugin{
+					name: "error",
+					ops:  map[string]bool{tt.op: true},
+					handler: func(context.Context, string, any) (*Response, any, error) {
+						return tc.res, tc.retContent, tc.err
+					},
+				})
 
-			_, err := callMutableWithUser(t.Context(), m, tt.op, "initial")
-			if err == nil {
-				t.Fatal("expected plugin error")
-			}
-			if want := "send " + tt.op + " request to plugin error"; err.Error() != want {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if len(logOutput.levels) != 1 || logOutput.levels[0] != tt.level {
-				t.Fatalf("expected log level %v, got %v in %q", tt.level, logOutput.levels, logOutput.String())
-			}
-		})
+				var err error
+				require.NotPanics(t, func() {
+					_, err = callMutableWithUser(t.Context(), m, tt.op, "initial")
+				})
+				require.EqualError(t, err, "send "+tt.op+" request to plugin error")
+				require.Equal(t, []goliblog.Level{tt.level}, logOutput.levels)
+				require.Contains(t, logOutput.String(), tc.wantLog)
+			})
+		}
 	}
 }
 
