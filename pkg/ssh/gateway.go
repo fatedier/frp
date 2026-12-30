@@ -110,7 +110,7 @@ func (g *Gateway) Run() {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	for {
-		conn, err := netpkg.AcceptWithRetry(g.ln)
+		conn, err := netpkg.AcceptWithRetry(g.ln, nil)
 		if err != nil {
 			return
 		}
