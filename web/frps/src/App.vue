@@ -84,14 +84,14 @@
       </aside>
 
       <main id="content">
-        <router-view></router-view>
+        <router-view :key="detailKey" />
       </main>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useDark } from '@vueuse/core'
 import { Moon, Sunny } from '@element-plus/icons-vue'
@@ -100,6 +100,12 @@ import LogoIcon from './assets/icons/logo.svg?component'
 import { useResponsive } from './composables/useResponsive'
 
 const route = useRoute()
+// Detail pages fetch on mount. Keep list filters intact when changing proxy tabs.
+const detailKey = computed(() =>
+  route.name === 'ClientDetail' || route.name === 'ProxyDetail'
+    ? route.path
+    : undefined,
+)
 const isDark = useDark()
 const { isMobile } = useResponsive()
 
