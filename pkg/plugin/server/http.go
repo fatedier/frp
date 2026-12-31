@@ -44,14 +44,16 @@ type httpPlugin struct {
 
 func NewHTTPPluginOptions(options v1.HTTPPluginOptions) Plugin {
 	endpoint := options.Addr + options.Path
-	if !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
+	lowerEndpoint := strings.ToLower(endpoint)
+	if !strings.HasPrefix(lowerEndpoint, "https://") && !strings.HasPrefix(lowerEndpoint, "http://") {
 		endpoint = "http://" + endpoint
+		lowerEndpoint = "http://" + lowerEndpoint
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConnsPerHost = 100
 	tr.MaxIdleConns = max(tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
-	if strings.HasPrefix(endpoint, "https://") {
+	if strings.HasPrefix(lowerEndpoint, "https://") {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: !options.TLSVerify}
 	}
 

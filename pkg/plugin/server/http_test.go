@@ -68,6 +68,32 @@ func TestHTTPPluginTransport(t *testing.T) {
 	}
 }
 
+func TestHTTPPluginTransportCaseInsensitiveScheme(t *testing.T) {
+	for _, tc := range []struct {
+		addr    string
+		wantURL string
+		wantTLS bool
+		verify  bool
+	}{
+		{"HTTPS://example.org", "HTTPS://example.org/handler", true, false},
+		{"Http://example.org", "Http://example.org/handler", false, false},
+	} {
+		t.Run(tc.addr, func(t *testing.T) {
+			p := NewHTTPPluginOptions(v1.HTTPPluginOptions{
+				Addr: tc.addr, Path: "/handler", TLSVerify: tc.verify, Ops: []string{OpLogin},
+			}).(*httpPlugin)
+			require.Equal(t, tc.wantURL, p.url)
+			tr := p.client.Transport.(*http.Transport)
+			if tc.wantTLS {
+				require.NotNil(t, tr.TLSClientConfig)
+				require.Equal(t, !tc.verify, tr.TLSClientConfig.InsecureSkipVerify)
+			} else {
+				require.False(t, tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify)
+			}
+		})
+	}
+}
+
 func TestHTTPPluginResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name string
