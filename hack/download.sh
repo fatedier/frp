@@ -38,18 +38,17 @@ download_and_extract() {
     printf "\n%s is not found, please specify a valid FRP_VERSION\n" "${URL}"
     exit 1
   fi
-  curl -fsLO "${URL}"
-  filename=$NAME
+  curl -fsLO "${URL}" || exit 1
 
   if [ "${OS}" = "windows" ]; then
-    unzip "${filename}"
+    unzip "${NAME}" || exit 1
   else
-    tar -xzf "${filename}"
+    tar -xzf "${NAME}" || exit 1
   fi
-  rm "${filename}"
+  rm "${NAME}" || exit 1
 
   if [ "${TARGET_DIRNAME}" ]; then
-    mv "${DIR_NAME}" "${TARGET_DIRNAME}"
+    mv "${DIR_NAME}" "${TARGET_DIRNAME}" || exit 1
     DIR_NAME="${TARGET_DIRNAME}"
   fi
 }
