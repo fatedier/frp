@@ -84,6 +84,29 @@ func TestLoadServerConfig(t *testing.T) {
 	}
 }
 
+func TestLoadServerConfigWithBOM(t *testing.T) {
+	for ext, content := range map[string]string{
+		"toml": tomlServerContent,
+		"yaml": yamlServerContent,
+		"json": jsonServerContent,
+		"conf": tomlServerContent,
+	} {
+		t.Run(ext, func(t *testing.T) {
+			require := require.New(t)
+			path := filepath.Join(t.TempDir(), "frps."+ext)
+			require.NoError(os.WriteFile(path, []byte("\xef\xbb\xbf"+content), 0o600))
+
+			for _, strict := range []bool{false, true} {
+				svrCfg, isLegacyFormat, err := LoadServerConfig(path, strict)
+				require.NoError(err)
+				require.False(isLegacyFormat)
+				require.Equal("127.0.0.1", svrCfg.BindAddr)
+				require.EqualValues(7000, svrCfg.KCPBindPort)
+			}
+		})
+	}
+}
+
 func TestLoadServerHTTPPluginTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name, content string

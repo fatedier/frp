@@ -183,7 +183,8 @@ func LoadConfigure(b []byte, c any, strict bool, formats ...string) error {
 	parsedFromTOML := false
 
 	var tomlObj any
-	tomlErr := toml.Unmarshal(b, &tomlObj)
+	// Some Windows tools save UTF-8 files with a BOM. The YAML parser skips it, go-toml does not.
+	tomlErr := toml.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &tomlObj)
 	if tomlErr == nil {
 		parsedFromTOML = true
 		var err error
