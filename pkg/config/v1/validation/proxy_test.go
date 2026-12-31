@@ -142,3 +142,16 @@ func TestValidateAnnotationsQualifiedName(t *testing.T) {
 	err = ValidateAnnotations(map[string]string{"example.com/": "value"})
 	require.ErrorContains(t, err, "name part must be non-empty")
 }
+
+func TestHTTP2HTTPPluginRequiresLocalAddr(t *testing.T) {
+	cfg := v1.NewProxyConfigurerByType(v1.ProxyTypeTCP)
+	base := cfg.GetBaseConfig()
+	base.Name = "web"
+	opts := &v1.HTTP2HTTPPluginOptions{}
+	base.Plugin = v1.TypedClientPluginOptions{Type: v1.PluginHTTP2HTTP, ClientPluginOptions: opts}
+	cfg.Complete()
+
+	require.EqualError(t, ValidateProxyConfigurerForClient(cfg), "plugin http2http: localAddr is required")
+	opts.LocalAddr = "127.0.0.1:8080"
+	require.NoError(t, ValidateProxyConfigurerForClient(cfg))
+}

@@ -22,6 +22,8 @@ import (
 
 func ValidateClientPluginOptions(c v1.ClientPluginOptions) error {
 	switch v := c.(type) {
+	case *v1.HTTP2HTTPPluginOptions:
+		return validateHTTP2HTTPPluginOptions(v)
 	case *v1.HTTP2HTTPSPluginOptions:
 		return validateHTTP2HTTPSPluginOptions(v)
 	case *v1.HTTPS2HTTPPluginOptions:
@@ -34,6 +36,13 @@ func ValidateClientPluginOptions(c v1.ClientPluginOptions) error {
 		return validateUnixDomainSocketPluginOptions(v)
 	case *v1.TLS2RawPluginOptions:
 		return validateTLS2RawPluginOptions(v)
+	}
+	return nil
+}
+
+func validateHTTP2HTTPPluginOptions(c *v1.HTTP2HTTPPluginOptions) error {
+	if c.LocalAddr == "" {
+		return errors.New("localAddr is required")
 	}
 	return nil
 }
