@@ -139,7 +139,7 @@ export function formToStoreProxy(form: ProxyFormData): ProxyDefinition {
     if (form.httpUser) block.httpUser = form.httpUser
     if (form.httpPassword) block.httpPassword = form.httpPassword
     if (form.routeByHTTPUser) block.routeByHTTPUser = form.routeByHTTPUser
-    if (form.multiplexer && form.multiplexer !== 'httpconnect') {
+    if (form.multiplexer) {
       block.multiplexer = form.multiplexer
     }
   }

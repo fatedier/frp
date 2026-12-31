@@ -39,6 +39,22 @@ describe('proxy converters', () => {
     })
   })
 
+  it('always serializes the tcpmux multiplexer', () => {
+    const form = createDefaultProxyForm()
+    Object.assign(form, {
+      name: 'mux',
+      type: 'tcpmux',
+      localPort: 22,
+      customDomains: ['example.com'],
+    })
+
+    expect(formToStoreProxy(form).tcpmux).toEqual({
+      localPort: 22,
+      customDomains: ['example.com'],
+      multiplexer: 'httpconnect',
+    })
+  })
+
   it('round-trips store values while applying form defaults', () => {
     const form = storeProxyToForm({
       name: 'tcp-proxy',
