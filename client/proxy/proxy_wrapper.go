@@ -139,7 +139,7 @@ func (pw *Wrapper) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn, 
 func (pw *Wrapper) SetRunningStatus(remoteAddr string, respErr string) error {
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
-	if pw.Phase != ProxyPhaseWaitStart {
+	if pw.Phase != ProxyPhaseWaitStart && (pw.Phase != ProxyPhaseStartErr || respErr != "") {
 		return fmt.Errorf("status not wait start, ignore start message")
 	}
 
