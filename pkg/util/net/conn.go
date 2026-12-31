@@ -442,6 +442,16 @@ func QuicStreamToNetConn(s *quic.Stream, c *quic.Conn) net.Conn {
 	}
 }
 
+// Read waits for data without consuming it if p is empty, like yamux streams do.
+// The next Read reports any error found while waiting.
+func (conn *wrapQuicStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		_, _ = conn.Peek(make([]byte, 1))
+		return 0, nil
+	}
+	return conn.Stream.Read(p)
+}
+
 func (conn *wrapQuicStream) LocalAddr() net.Addr {
 	if conn.c != nil {
 		return conn.c.LocalAddr()

@@ -26,7 +26,6 @@ import (
 	"time"
 
 	libcrypto "github.com/fatedier/golib/crypto"
-	libio "github.com/fatedier/golib/io"
 	libnet "github.com/fatedier/golib/net"
 	"golang.org/x/time/rate"
 
@@ -283,7 +282,7 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 		}
 	}
 
-	_, _, errs := libio.Join(localConn, remote)
+	errs := netpkg.Join(localConn, remote)
 	xl.Debugf("join connections closed")
 	if len(errs) > 0 {
 		xl.Tracef("join connections errors: %v", errs)

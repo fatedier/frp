@@ -27,7 +27,6 @@ import (
 	"time"
 
 	libcrypto "github.com/fatedier/golib/crypto"
-	libio "github.com/fatedier/golib/io"
 	"golang.org/x/time/rate"
 
 	"github.com/fatedier/frp/pkg/config/types"
@@ -368,8 +367,7 @@ func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.
 			return joinSUDPMessageBridge(local, userConn, pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec, xl)
 		}
 	}
-	_, _, errs := libio.Join(local, userConn)
-	return errs
+	return netpkg.Join(local, userConn)
 }
 
 type wireProtocolGetter interface {

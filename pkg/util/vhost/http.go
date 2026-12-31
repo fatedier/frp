@@ -31,6 +31,7 @@ import (
 
 	httppkg "github.com/fatedier/frp/pkg/util/http"
 	"github.com/fatedier/frp/pkg/util/log"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 var ErrNoRouteFound = errors.New("no route found")
@@ -274,7 +275,7 @@ func (rp *HTTPReverseProxy) connectHandler(rw http.ResponseWriter, req *http.Req
 		_ = client.Close()
 		return
 	}
-	go libio.Join(remote, libio.WrapReadWriteCloser(buffered.Reader, client, client.Close))
+	go netpkg.Join(remote, libio.WrapReadWriteCloser(buffered.Reader, client, client.Close))
 }
 
 func getRequestRouteUser(req *http.Request) string {

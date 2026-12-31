@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	libio "github.com/fatedier/golib/io"
 	"github.com/spf13/cobra"
 	flag "github.com/spf13/pflag"
 	"golang.org/x/crypto/ssh"
@@ -171,7 +170,7 @@ func (s *TunnelServer) RunContext(ctx context.Context) error {
 				workConn.Close()
 				return false
 			}
-			libio.Join(c, workConn)
+			netpkg.Join(c, workConn)
 			return false
 		},
 	})
