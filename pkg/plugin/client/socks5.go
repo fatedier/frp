@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"net"
 
 	gosocks5 "github.com/armon/go-socks5"
 
@@ -39,6 +40,13 @@ func NewSocks5Plugin(_ PluginContext, options v1.ClientPluginOptions) (p Plugin,
 
 	cfg := &gosocks5.Config{
 		Logger: log.New(io.Discard, "", log.LstdFlags),
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &socks5Conn{Conn: conn}, nil
+		},
 	}
 	if opts.Username != "" || opts.Password != "" {
 		cfg.Credentials = gosocks5.StaticCredentials(map[string]string{opts.Username: opts.Password})
@@ -51,7 +59,17 @@ func NewSocks5Plugin(_ PluginContext, options v1.ClientPluginOptions) (p Plugin,
 
 func (sp *Socks5Plugin) Handle(_ context.Context, connInfo *ConnectionInfo) {
 	defer connInfo.Conn.Close()
-	_ = sp.Server.ServeConn(connInfo.Conn)
+	_ = sp.Server.ServeConn(&socks5Conn{Conn: connInfo.Conn})
+}
+
+// socks5Conn closes both directions where go-socks5 closes only one, like libio.Join
+// does, because frp connections can't be half-closed.
+type socks5Conn struct {
+	net.Conn
+}
+
+func (c *socks5Conn) CloseWrite() error {
+	return c.Close()
 }
 
 func (sp *Socks5Plugin) Name() string {
