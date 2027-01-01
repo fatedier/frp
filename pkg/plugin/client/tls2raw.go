@@ -22,10 +22,9 @@ import (
 	"net"
 	"time"
 
-	libio "github.com/fatedier/golib/io"
-
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
 
@@ -85,7 +84,7 @@ func (p *TLS2RawPlugin) Handle(ctx context.Context, connInfo *ConnectionInfo) {
 		}
 	}
 
-	libio.Join(tlsConn, rawConn)
+	netpkg.Join(tlsConn, rawConn)
 }
 
 func (p *TLS2RawPlugin) Name() string {

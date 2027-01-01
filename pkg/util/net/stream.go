@@ -69,6 +69,10 @@ type encryptedConn struct {
 func (c *encryptedConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if len(p) == 0 {
+		// Decryption does not buffer data, so let the stream wait for more.
+		return c.Conn.Read(p)
+	}
 	return c.rwc.Read(p)
 }
 
