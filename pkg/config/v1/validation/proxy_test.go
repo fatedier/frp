@@ -128,6 +128,42 @@ func TestValidateDomainConfigForServerRejectsSubdomainHostCaseInsensitively(t *t
 	}
 }
 
+func TestValidateProxyConfigurerForServerRequiresDomain(t *testing.T) {
+	serverCfg := &v1.ServerConfig{
+		VhostHTTPPort:         80,
+		VhostHTTPSPort:        443,
+		TCPMuxHTTPConnectPort: 1337,
+		SubDomainHost:         "frp.example.com",
+	}
+	tests := []struct {
+		name    string
+		domains v1.DomainConfig
+		wantErr bool
+	}{
+		{name: "no domains", wantErr: true},
+		{name: "blank custom domain", domains: v1.DomainConfig{CustomDomains: []string{""}}, wantErr: true},
+		{name: "blank and valid custom domains", domains: v1.DomainConfig{CustomDomains: []string{"", "example.com"}}},
+		{name: "subdomain only", domains: v1.DomainConfig{SubDomain: "test"}},
+	}
+
+	for _, tt := range tests {
+		for typ, cfg := range map[v1.ProxyType]v1.ProxyConfigurer{
+			v1.ProxyTypeHTTP:   &v1.HTTPProxyConfig{DomainConfig: tt.domains},
+			v1.ProxyTypeHTTPS:  &v1.HTTPSProxyConfig{DomainConfig: tt.domains},
+			v1.ProxyTypeTCPMUX: &v1.TCPMuxProxyConfig{DomainConfig: tt.domains, Multiplexer: string(v1.TCPMultiplexerHTTPConnect)},
+		} {
+			t.Run(string(typ)+" "+tt.name, func(t *testing.T) {
+				err := ValidateProxyConfigurerForServer(cfg, serverCfg)
+				if tt.wantErr {
+					require.EqualError(t, err, "subdomain and custom domains should not be both empty")
+					return
+				}
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
 func TestValidateAnnotationsQualifiedName(t *testing.T) {
 	require.NoError(t, ValidateAnnotations(map[string]string{
 		"frp.e2e.test/foo":       "value1",
