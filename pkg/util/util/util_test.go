@@ -1,6 +1,7 @@
 package util
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 
@@ -75,4 +76,14 @@ func TestClonePtr(t *testing.T) {
 	require.NotNil(cloned)
 	require.Equal(v, *cloned)
 	require.NotSame(&v, cloned)
+}
+
+func TestGenerateResponseErrorString(t *testing.T) {
+	require := require.New(t)
+
+	require.Equal("fallback", GenerateResponseErrorString("fallback", nil, true))
+	require.Equal("fallback", GenerateResponseErrorString("fallback", nil, false))
+	err := errors.New("boom")
+	require.Equal("boom", GenerateResponseErrorString("fallback", err, true))
+	require.Equal("fallback", GenerateResponseErrorString("fallback", err, false))
 }
