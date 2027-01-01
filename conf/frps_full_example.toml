@@ -23,7 +23,9 @@ kcpBindPort = 7000
 # transport.quic.maxIncomingStreams = 100000
 
 # Heartbeat configure, it's not recommended to modify the default value
-# The default value of heartbeatTimeout is 90. Set negative value to disable it.
+# If tcpMux is enabled (default), heartbeatTimeout is disabled by default, because tcpMux has its own keepalive.
+# If tcpMux is disabled, the default value of heartbeatTimeout is 90. Set negative value to disable it.
+# With tcpMux, QUIC or the SSH tunnel gateway, it only applies to clients that send heartbeats.
 # transport.heartbeatTimeout = 90
 
 # Pool count in each proxy will keep no more than maxPoolCount.
