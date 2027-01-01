@@ -215,3 +215,93 @@ func TestWriteToClientSerializesChannelWrites(t *testing.T) {
 		t.Fatal("channel writes were concurrent")
 	}
 }
+
+type blockingChannel struct {
+	closed     atomic.Bool
+	closeCh    chan struct{}
+	closeOnce  sync.Once
+	writeBytes atomic.Int64
+}
+
+func newBlockingChannel() *blockingChannel {
+	return &blockingChannel{closeCh: make(chan struct{})}
+}
+
+func (c *blockingChannel) Read([]byte) (int, error) {
+	<-c.closeCh
+	return 0, io.EOF
+}
+
+func (c *blockingChannel) Write(p []byte) (int, error) {
+	c.writeBytes.Add(int64(len(p)))
+	return len(p), nil
+}
+
+func (c *blockingChannel) Close() error {
+	c.closed.Store(true)
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *blockingChannel) CloseWrite() error                              { return nil }
+func (c *blockingChannel) SendRequest(string, bool, []byte) (bool, error) { return false, nil }
+func (c *blockingChannel) Stderr() io.ReadWriter                          { return nil }
+
+type failingReadConn struct {
+	err    error
+	closed atomic.Bool
+}
+
+func (c *failingReadConn) Read([]byte) (int, error)    { return 0, c.err }
+func (c *failingReadConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *failingReadConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestSSHChannelConnAbortDoesNotTouchSharedUnderlyingConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	acceptedCh := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			acceptedCh <- conn
+		}
+	}()
+
+	peerTCP, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer peerTCP.Close()
+	sharedTCP := <-acceptedCh
+	defer sharedTCP.Close()
+
+	channel := newBlockingChannel()
+	chanConn := newSSHChannelConn(channel, sharedTCP)
+
+	// Must not expose the shared SSH transport connection via NetConn().
+	_, exposesNetConn := any(chanConn).(interface{ NetConn() net.Conn })
+	require.False(t, exposesNetConn)
+	require.Equal(t, sharedTCP.LocalAddr(), chanConn.LocalAddr())
+	require.Equal(t, sharedTCP.RemoteAddr(), chanConn.RemoteAddr())
+
+	// Join with a failing workConn: aborting chanConn must close only the
+	// channel and never call SetLinger(0) or Close on the shared SSH TCP socket.
+	workConn := &failingReadConn{err: io.ErrUnexpectedEOF}
+	_, _, errs := netpkg.Join(chanConn, workConn)
+	require.NotEmpty(t, errs)
+	require.True(t, channel.closed.Load())
+	require.True(t, workConn.closed.Load())
+
+	// Shared SSH TCP connection must remain open and cleanly deliver data + FIN.
+	_, err = io.WriteString(sharedTCP, "other-channel-alive")
+	require.NoError(t, err)
+	require.NoError(t, sharedTCP.Close())
+
+	require.NoError(t, peerTCP.SetReadDeadline(time.Now().Add(2*time.Second)))
+	got, err := io.ReadAll(peerTCP)
+	require.NoError(t, err, "shared SSH TCP socket must receive clean EOF, not RST from SetLinger(0)")
+	require.Equal(t, "other-channel-alive", string(got))
+}

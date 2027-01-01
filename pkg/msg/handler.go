@@ -87,6 +87,10 @@ func (c *Conn) WriteMsg(m Message) error {
 	return c.rw.WriteMsg(m)
 }
 
+func (c *Conn) NetConn() net.Conn {
+	return c.Conn
+}
+
 func (c *Conn) Context() context.Context {
 	if getter, ok := c.Conn.(interface{ Context() context.Context }); ok {
 		return getter.Context()

@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	libio "github.com/fatedier/golib/io"
 	fmux "github.com/fatedier/yamux"
 	quic "github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
@@ -214,7 +213,7 @@ func (sv *XTCPVisitor) handleConn(userConn net.Conn) {
 	}
 	defer muxConn.Close()
 
-	_, _, errs := libio.Join(userConn, muxConn)
+	_, _, errs := netpkg.Join(userConn, muxConn)
 	xl.Debugf("join connections closed")
 	if len(errs) > 0 {
 		xl.Tracef("join connections errors: %v", errs)

@@ -48,6 +48,7 @@ func TestNewYamuxConfig(t *testing.T) {
 			require.Equal(t, tc.interval, cfg.KeepAliveInterval)
 			require.Equal(t, tc.wantTimeout, cfg.KeepAliveTimeout)
 			require.Equal(t, 10*time.Second, cfg.ConnectionWriteTimeout)
+			require.Equal(t, 5*time.Minute, cfg.StreamCloseTimeout)
 			err := yamux.VerifyConfig(cfg)
 			if tc.wantErr != "" {
 				require.EqualError(t, err, tc.wantErr)
