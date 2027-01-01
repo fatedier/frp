@@ -103,7 +103,7 @@ metricsServer.pprofEnable = false
 # If negative, keep-alive probes are disabled.
 # transport.dialServerKeepalive = 7200
 
-# connections will be established in advance, default value is zero
+# Number of work connections frpc opens in advance. The default is 1.
 transport.poolCount = 5
 
 # If tcp stream multiplexing is used, default is true, it must be same with frps

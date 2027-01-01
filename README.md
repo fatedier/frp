@@ -960,18 +960,16 @@ Using QUIC in frp:
 
 ### Connection Pooling
 
-By default, frps creates a new frpc connection to the backend service upon a user request. With connection pooling, frps keeps a certain number of pre-established connections, reducing the time needed to establish a connection.
+By default, frpc opens one work connection to frps in advance. Proxies in the same frpc session share this pool. When a proxy uses a pooled connection, frps asks frpc for a replacement. This reduces setup time for short-lived connections.
 
-This feature is suitable for a large number of short connections.
-
-1. Configure the limit of pool count each proxy can use in `frps.toml`:
+1. Set the maximum pool size per client session in `frps.toml` (default: `5`):
 
   ```toml
   # frps.toml
   transport.maxPoolCount = 5
   ```
 
-2. Enable and specify the number of connection pool:
+2. Set the number of spare connections in `frpc.toml` (default: `1`). If this exceeds `transport.maxPoolCount`, frps uses the server limit:
 
   ```toml
   # frpc.toml
