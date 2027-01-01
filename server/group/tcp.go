@@ -18,6 +18,7 @@ import (
 	"net"
 	"strconv"
 
+	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/server/ports"
 )
 
@@ -112,7 +113,7 @@ func (tg *TCPGroup) Listen(proxyName string, group string, groupKey string, addr
 			err = ErrGroupDifferentPort
 			return
 		}
-		if tg.groupKey != groupKey {
+		if !util.ConstantTimeEqString(tg.groupKey, groupKey) {
 			err = ErrGroupAuthFailed
 			return
 		}
