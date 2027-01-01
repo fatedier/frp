@@ -115,6 +115,7 @@ transport.poolCount = 5
 
 # Communication protocol used to connect to server
 # supports tcp, kcp, quic, websocket and wss now, default is tcp
+# Note: when using wss, frps itself does not terminate outer TLS; place a TLS-terminating reverse proxy in front of frps and forward WebSocket traffic to bindPort.
 transport.protocol = "tcp"
 
 # FRP wire protocol used inside the selected transport.
