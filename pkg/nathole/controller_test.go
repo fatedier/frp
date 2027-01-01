@@ -189,6 +189,66 @@ func TestHandleVisitorSessionPathChecksAllowUsers(t *testing.T) {
 	})
 }
 
+func TestSessionConcurrentClientAndReport(t *testing.T) {
+	controller, sidCh := newTestController(t, []string{testAllowedUser})
+	sender := newCaptureMessageSender()
+	transporter := transport.NewMessageTransporter(sender)
+	// Valid mapped addresses let the NAT classification succeed, so analysis
+	// writes the report fields that HandleReport reads.
+	mappedAddrs := []string{"127.0.0.1:2000", "127.0.0.1:2001"}
+	visitor := newVisitorMessage(t, true)
+	visitor.MappedAddrs = mappedAddrs
+
+	go controller.HandleVisitor(visitor, transporter, testAllowedUser)
+
+	var sid string
+	select {
+	case sid = <-sidCh:
+		require.NotEmpty(t, sid)
+	case <-time.After(2 * time.Second):
+		t.Fatal("visitor was not admitted")
+	}
+
+	clientMsg := &msg.NatHoleClient{
+		TransactionID: "client-transaction",
+		ProxyName:     visitor.ProxyName,
+		Sid:           sid,
+		MappedAddrs:   mappedAddrs,
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				controller.HandleClient(clientMsg, transporter)
+				controller.HandleReport(&msg.NatHoleReport{Sid: sid, Success: true})
+			}
+		}
+	}()
+
+	// Responses are sent only after NAT analysis succeeds, so receiving both
+	// without an error proves that HandleReport raced with real analysis
+	// results instead of reading default values.
+	for i := 0; i < 2; i++ {
+		select {
+		case m := <-sender.messages:
+			resp, ok := m.(*msg.NatHoleResp)
+			require.True(t, ok)
+			require.Empty(t, resp.Error)
+		case <-time.After(2 * time.Second):
+			t.Fatal("analysis did not finish; responses were not sent")
+		}
+	}
+}
+
 func TestHandleVisitorSessionPathWrongSignKeyForAllowedUser(t *testing.T) {
 	controller, sidCh := newTestController(t, []string{testAllowedUser})
 	requireRejection(t, controller, sidCh, testAllowedUser, false, testSignatureErr)
