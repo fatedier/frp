@@ -242,6 +242,31 @@ func TestBuildProxyStatusRespRunningWithErrorKeepsRemoteAddr(t *testing.T) {
 	}
 }
 
+func TestBuildProxyStatusRespRemoteAddr(t *testing.T) {
+	for _, tc := range []struct {
+		name, serverAddr, proxyType, remoteAddr, want string
+	}{
+		{"tcp with IPv4 server", "127.0.0.1", "tcp", ":6000", "127.0.0.1:6000"},
+		{"tcp with host name server", "frps.example.com", "tcp", ":6000", "frps.example.com:6000"},
+		{"tcp with IPv6 server", "2001:db8::1", "tcp", ":6000", "[2001:db8::1]:6000"},
+		{"udp with IPv6 server", "2001:db8::1", "udp", ":6000", "[2001:db8::1]:6000"},
+		{"tcp not started yet", "2001:db8::1", "tcp", "", "2001:db8::1"},
+		{"http keeps its own address", "2001:db8::1", "http", "web.example.com:8080", "web.example.com:8080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := &Controller{serverAddr: tc.serverAddr, manager: &fakeConfigManager{}}
+			resp := controller.buildProxyStatusResp(&proxy.WorkingStatus{
+				Name: "test", Type: tc.proxyType, Phase: proxy.ProxyPhaseRunning,
+				RemoteAddr: tc.remoteAddr,
+				Cfg:        newRawTCPProxyConfig("test"),
+			})
+			if resp.RemoteAddr != tc.want {
+				t.Fatalf("unexpected remote addr: got %q, want %q", resp.RemoteAddr, tc.want)
+			}
+		})
+	}
+}
+
 func TestReloadErrorMapping(t *testing.T) {
 	tests := []struct {
 		name         string

@@ -152,7 +152,12 @@ func (c *Controller) buildProxyStatusResp(status *proxy.WorkingStatus) model.Pro
 	if status.Err == "" || status.Phase == proxy.ProxyPhaseRunning {
 		psr.RemoteAddr = status.RemoteAddr
 		if slices.Contains([]string{"tcp", "udp"}, status.Type) {
-			psr.RemoteAddr = c.serverAddr + psr.RemoteAddr
+			// frps reports only the port, as ":6000". It is empty until the proxy has started.
+			if _, port, err := net.SplitHostPort(status.RemoteAddr); err == nil {
+				psr.RemoteAddr = net.JoinHostPort(c.serverAddr, port)
+			} else {
+				psr.RemoteAddr = c.serverAddr + status.RemoteAddr
+			}
 		}
 	}
 
