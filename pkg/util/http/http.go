@@ -62,6 +62,14 @@ func CanonicalHost(host string) (string, error) {
 	}
 	// Strip trailing dot from fully qualified domain names.
 	host = strings.TrimSuffix(host, ".")
+	// An IPv6 literal without a port keeps its brackets here, while
+	// SplitHostPort above removes them when a port is present. Strip them
+	// so both forms canonicalise to the same host.
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if inner := host[1 : len(host)-1]; strings.Contains(inner, ":") && net.ParseIP(inner) != nil {
+			host = inner
+		}
+	}
 	return host, nil
 }
 

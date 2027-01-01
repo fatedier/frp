@@ -237,6 +237,40 @@ func TestRoutersTrailingDotDomain(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRoutersIPv6Domain(t *testing.T) {
+	routers := NewRouters()
+	require.NoError(t, routers.Add("[::1]", "", "", "bracketed"))
+	require.NoError(t, routers.Add("2001:db8::1", "", "", "bare"))
+
+	for _, host := range []string{"::1", "[::1]"} {
+		route, ok := routers.getByRoute(host, "/", "")
+		require.True(t, ok, host)
+		require.Equal(t, "bracketed", route.payload)
+	}
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]"} {
+		route, ok := routers.getByRoute(host, "/", "")
+		require.True(t, ok, host)
+		require.Equal(t, "bare", route.payload)
+	}
+
+	routers.Del("::1", "", "")
+	_, ok := routers.getByRoute("[::1]", "/", "")
+	require.False(t, ok)
+}
+
+func TestRoutersBracketedNonIPDomain(t *testing.T) {
+	routers := NewRouters()
+	require.NoError(t, routers.Add("[*.frp.example.com]", "", "", "bracketed-wildcard"))
+	require.NoError(t, routers.Add("[example.com]", "", "", "bracketed-dns"))
+
+	// Bracketed DNS/wildcard names are not IPv6 literals, so they must
+	// not be registered as ordinary routes for the unbracketed names.
+	_, ok := routers.getByRoute("foo.frp.example.com", "/", "")
+	require.False(t, ok)
+	_, ok = routers.getByRoute("example.com", "/", "")
+	require.False(t, ok)
+}
+
 func TestRoutersConcurrentGetByRouteAndAdd(t *testing.T) {
 	routers := NewRouters()
 	require.NoError(t, routers.Add("*.example.com", "/api", "", "wildcard"))
