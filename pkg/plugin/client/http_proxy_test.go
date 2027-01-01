@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,38 @@ func TestHTTPProxyChunkedUploadAfterResponseHeaders(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(err)
 	require.Equal("hello world", string(body))
+}
+
+func TestHTTPProxyIgnoresEnvironmentProxy(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(rw, "backend")
+	}))
+	t.Cleanup(backend.Close)
+	envProxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(envProxy.Close)
+	envProxyURL, err := url.Parse(envProxy.URL)
+	require.NoError(t, err)
+
+	// The environment never applies to loopback addresses, so set the proxy on the
+	// default transport instead.
+	tr := http.DefaultTransport.(*http.Transport)
+	original := tr.Proxy
+	tr.Proxy = http.ProxyURL(envProxyURL)
+	t.Cleanup(func() { tr.Proxy = original })
+
+	conn := newHTTPProxyConn(t)
+	_, err = fmt.Fprintf(conn, "GET %s/ HTTP/1.1\r\nHost: %s\r\n\r\n", backend.URL, backend.Listener.Addr())
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "backend", string(body))
+	require.Nil(t, httpProxyTransport.Proxy)
 }
 
 type failingFlushWriter struct{ http.ResponseWriter }
