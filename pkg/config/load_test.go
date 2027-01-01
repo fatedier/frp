@@ -720,26 +720,76 @@ proxies = "this should be a table array"
 	require.NotContains(errMsg, "line")
 }
 
-func TestFindFieldLineInContent(t *testing.T) {
-	content := []byte(`serverAddr = "127.0.0.1"
-serverPort = 7000
+func TestTypeMismatchErrorWithLine(t *testing.T) {
+	tests := []struct {
+		name    string
+		format  string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "yaml",
+			format:  "yaml",
+			content: "bindAddr: 0.0.0.0\nbindPort: abc\n",
+			wantErr: `line 2: field "bindPort": cannot unmarshal string into int`,
+		},
+		{
+			name:    "yaml nested field with a repeated key",
+			format:  "yaml",
+			content: "sshTunnelGateway:\n  bindPort: 2200\nwebServer:\n  addr: 127.0.0.1\n  port: abc\nbindPort: 7000\n",
+			wantErr: `line 5: field "webServer.port": cannot unmarshal string into int`,
+		},
+		{
+			name:    "json",
+			format:  "json",
+			content: "{\n\t\"bindAddr\": \"0.0.0.0\",\n\t\"bindPort\": \"abc\"\n}\n",
+			wantErr: `line 3: field "bindPort": cannot unmarshal string into int`,
+		},
+	}
 
-[[proxies]]
-name = "test"
-type = "tcp"
-remotePort = 6000
+	for _, tt := range tests {
+		for _, strict := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s strict=%t", tt.name, strict), func(t *testing.T) {
+				err := LoadConfigure([]byte(tt.content), &v1.ServerConfig{}, strict, tt.format)
+				require.EqualError(t, err, tt.wantErr)
+			})
+		}
+	}
+}
+
+func TestFindFieldLineInContent(t *testing.T) {
+	content := []byte(`bindPort: 7000
+# port: 1
+sshTunnelGateway:
+  bindPort: 2200
+webServer: &web
+  port: 7500
+allowPorts:
+  - start: 1
+    end: 2
+  - start: 3
+    end: 4
+alias: *web
+log: {}
+Log: {}
 `)
 
 	tests := []struct {
 		fieldPath string
 		wantLine  int
 	}{
-		{"serverAddr", 1},
-		{"serverPort", 2},
-		{"name", 5},
-		{"type", 6},
-		{"remotePort", 7},
-		{"nonexistent", 0},
+		{"bindPort", 1},
+		{"bindport", 1},
+		{"sshTunnelGateway.bindPort", 4},
+		{"webServer.port", 6},
+		{"allowPorts.1", 10},
+		{"allowPorts.1.end", 11},
+		{"alias.port", 6},
+		{"allowPorts.2.end", 0},
+		{"port", 0},
+		{"bindPort.port", 0},
+		{"log", 0},
+		{"", 0},
 	}
 
 	for _, tt := range tests {
