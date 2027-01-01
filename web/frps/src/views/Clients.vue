@@ -80,6 +80,7 @@ const total = ref(0)
 let refreshTimer: number | null = null
 let searchDebounceTimer: number | null = null
 let requestSeq = 0
+let requestPending = false
 
 const statusTabs = computed(() => [
   {
@@ -101,6 +102,7 @@ const statusTabs = computed(() => [
 
 const fetchData = async (silent = false) => {
   const seq = ++requestSeq
+  requestPending = true
   if (!silent) loading.value = true
   try {
     const data = await getClientsV2({
@@ -131,6 +133,7 @@ const fetchData = async (silent = false) => {
     })
   } finally {
     if (seq === requestSeq) {
+      requestPending = false
       loading.value = false
     }
   }
@@ -162,7 +165,8 @@ const onPageSizeChange = (value: number) => {
 
 const startAutoRefresh = () => {
   refreshTimer = window.setInterval(() => {
-    fetchData(true)
+    // Only user actions should supersede a request that takes longer than a poll interval.
+    if (!requestPending) fetchData(true)
   }, 5000)
 }
 
