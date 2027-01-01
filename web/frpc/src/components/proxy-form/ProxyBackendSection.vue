@@ -44,7 +44,7 @@
       </div>
     </template>
     <template v-if="['https2http', 'https2https'].includes(form.pluginType)">
-      <ConfigField label="Enable HTTP/2" type="switch" v-model="form.pluginConfig.enableHTTP2" :readonly="readonly" />
+      <ConfigField label="Enable HTTP/2" type="switch" v-model="pluginEnableHTTP2" :readonly="readonly" />
     </template>
     <template v-if="form.pluginType === 'http_proxy'">
       <div class="field-row two-col">
@@ -114,6 +114,15 @@ const pluginRequestHeaders = computed({
         set: Object.fromEntries(val.map((e) => [e.key, e.value])),
       }
     }
+  },
+})
+
+// nil/true = enabled, false = disabled
+const pluginEnableHTTP2 = computed({
+  get: () => form.value.pluginConfig?.enableHTTP2 !== false,
+  set: (val: boolean) => {
+    if (!form.value.pluginConfig) form.value.pluginConfig = {}
+    form.value.pluginConfig.enableHTTP2 = val
   },
 })
 
