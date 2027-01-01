@@ -506,6 +506,9 @@ func LoadAdditionalClientConfigs(paths []string, isLegacyFormat bool, strict boo
 			return nil, nil, err
 		}
 		pattern := filepath.Base(path)
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return nil, nil, fmt.Errorf("include: invalid pattern %q: %v", path, err)
+		}
 		for _, fi := range files {
 			if fi.IsDir() {
 				continue

@@ -80,6 +80,9 @@ func getIncludeContents(paths []string) ([]byte, error) {
 			return nil, err
 		}
 		pattern := filepath.Base(path)
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			return nil, fmt.Errorf("include: invalid pattern %q: %v", path, err)
+		}
 		for _, fi := range files {
 			if fi.IsDir() {
 				continue
