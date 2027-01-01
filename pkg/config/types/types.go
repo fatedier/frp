@@ -108,7 +108,7 @@ func (q *BandwidthQuantity) UnmarshalJSON(b []byte) error {
 	return q.UnmarshalString(str)
 }
 
-func (q *BandwidthQuantity) MarshalJSON() ([]byte, error) {
+func (q BandwidthQuantity) MarshalJSON() ([]byte, error) {
 	return []byte("\"" + q.s + "\""), nil
 }
 

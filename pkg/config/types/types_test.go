@@ -37,6 +37,10 @@ func TestBandwidthQuantity(t *testing.T) {
 	buf, err := json.Marshal(&w)
 	require.NoError(err)
 	require.Equal(`{"b":"1KB","int":5}`, string(buf))
+
+	byValue, err := json.Marshal(w)
+	require.NoError(err)
+	require.Equal(string(buf), string(byValue))
 }
 
 func TestBandwidthQuantity_MB(t *testing.T) {
