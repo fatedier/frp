@@ -71,6 +71,11 @@ func validateDomainConfigForClient(c *v1.DomainConfig) error {
 }
 
 func validateDomainConfigForServer(c *v1.DomainConfig, s *v1.ServerConfig) error {
+	// Empty custom domains are ignored when routes are registered, so [""] would register none.
+	if c.SubDomain == "" && !slices.ContainsFunc(c.CustomDomains, func(d string) bool { return d != "" }) {
+		return errors.New("subdomain and custom domains should not be both empty")
+	}
+
 	subDomainHost := strings.TrimSuffix(strings.ToLower(s.SubDomainHost), ".")
 	for _, domain := range c.CustomDomains {
 		canonicalDomain := strings.TrimSuffix(strings.ToLower(domain), ".")
