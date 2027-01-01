@@ -39,6 +39,20 @@ func TestBandwidthQuantity(t *testing.T) {
 	require.Equal(`{"b":"1KB","int":5}`, string(buf))
 }
 
+func TestBandwidthQuantityJSONRoundTripByValue(t *testing.T) {
+	limit, err := NewBandwidthQuantity("1.5MB")
+	require.NoError(t, err)
+	config := Wrap{B: limit, Int: 5}
+
+	data, err := json.Marshal(config)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"b":"1.5MB","int":5}`, string(data))
+
+	var decoded Wrap
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Equal(t, config, decoded)
+}
+
 func TestBandwidthQuantity_MB(t *testing.T) {
 	require := require.New(t)
 
