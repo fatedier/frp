@@ -827,6 +827,10 @@ webServer.port = 7400
 
 Then run command `frpc reload -c ./frpc.toml` and wait for about 10 seconds to let `frpc` create or update or remove proxies.
 
+`frpc reload` uses the `webServer` settings from the file specified by `-c` to contact
+the running client. Even if `-c` points to a different file, the client rereads the
+file at its original startup path and any files matched by `includes`.
+
 For unchanged proxies using `https2http` or `https2https`, `frpc reload` also rereads
 certificate and key files so externally renewed certificates take effect on new
 TLS handshakes without interrupting existing connections. Unchanged file contents
