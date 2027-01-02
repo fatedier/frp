@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 
 	httppkg "github.com/fatedier/frp/pkg/util/http"
 	"github.com/fatedier/frp/test/e2e/framework"
@@ -85,5 +86,26 @@ webServer.tls.keyFile = %q
 	ginkgo.It("serves frpc status over authenticated HTTPS", func() {
 		f.RunProcesses(consts.DefaultServerConfig, []string{consts.DefaultClientConfig + webConfig})
 		get("/api/status")
+	})
+
+	ginkgo.It("uses renewed certificates without a restart", func() {
+		certFile, keyFile := f.TempDirectory+"/server.crt", f.TempDirectory+"/server.key"
+		serverConfig := consts.DefaultServerConfig + webConfig + fmt.Sprintf(`
+transport.tls.certFile = %q
+transport.tls.keyFile = %q
+`, certFile, keyFile)
+		f.RunProcesses(serverConfig, nil)
+		get("/api/serverinfo")
+
+		_, _, renewedTLS := setupServerTLS(f, "127.0.0.1")
+		for _, port := range []int{port, f.PortByName(consts.PortServerName)} {
+			gomega.Eventually(func() error {
+				conn, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), renewedTLS)
+				if err != nil {
+					return err
+				}
+				return conn.Close()
+			}, 20*time.Second, 200*time.Millisecond).Should(gomega.Succeed())
+		}
 	})
 })

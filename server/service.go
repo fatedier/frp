@@ -143,7 +143,8 @@ type Service struct {
 	auth     *auth.ServerAuth
 	encBlock cipher.Block
 
-	tlsConfig *tls.Config
+	tlsConfig   *tls.Config
+	tlsReloader *transport.ServerTLSReloader
 
 	cfg *v1.ServerConfig
 
@@ -157,7 +158,7 @@ type Service struct {
 }
 
 func NewService(cfg *v1.ServerConfig) (*Service, error) {
-	tlsConfig, err := transport.NewServerTLSConfig(
+	tlsReloader, err := transport.NewServerTLSReloader(
 		cfg.Transport.TLS.CertFile,
 		cfg.Transport.TLS.KeyFile,
 		cfg.Transport.TLS.TrustedCaFile)
@@ -189,7 +190,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		httpVhostRouter:   vhost.NewRouters(),
 		auth:              authRuntime,
 		encBlock:          encBlock,
-		tlsConfig:         tlsConfig,
+		tlsConfig:         tlsReloader.Config(),
+		tlsReloader:       tlsReloader,
 		cfg:               cfg,
 		ctx:               ctx,
 		cancel:            cancel,
@@ -287,10 +289,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		if err != nil {
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
 		}
-		quicTLSCfg := tlsConfig.Clone()
-		quicTLSCfg.NextProtos = []string{"frp"}
 		tr := &quic.Transport{Conn: udpConn}
-		ln, err := tr.Listen(quicTLSCfg, &quic.Config{
+		ln, err := tr.Listen(tlsReloader.Config("frp"), &quic.Config{
 			MaxIdleTimeout:     time.Duration(cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
 			MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
@@ -458,6 +458,8 @@ func (svr *Service) Run(ctx context.Context) {
 	// Cancellation must unblock the synchronous main listener's Accept.
 	stopClose := context.AfterFunc(ctx, func() { _ = svr.Close() })
 	defer stopClose()
+
+	go svr.tlsReloader.Run(svr.ctx)
 
 	// run dashboard web server.
 	if svr.webServer != nil {
