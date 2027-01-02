@@ -743,6 +743,8 @@ transport.tls.keyFile = "certificate.key"
 transport.tls.trustedCaFile = "ca.crt"
 ```
 
+`frps` checks these files for changes every 10 seconds, so renewed files take effect without a restart. New connections use the new files and existing connections are not interrupted. If the new files cannot be loaded, `frps` logs the error and keeps using the previous ones. The `certFile` and `keyFile` of `webServer.tls` and `metricsServer.tls` are reloaded the same way, in both `frps` and `frpc`.
+
 You will need **a root CA cert** and **at least one SSL/TLS certificate**. It **can** be self-signed or regular (such as Let's Encrypt or another SSL/TLS certificate provider).
 
 If you using `frp` via IP address and not hostname, make sure to set the appropriate IP address in the Subject Alternative Name (SAN) area when generating SSL/TLS Certificates.

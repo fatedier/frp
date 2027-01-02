@@ -15,6 +15,7 @@
 package http
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/fatedier/frp/assets"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/transport"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
@@ -35,9 +37,9 @@ var (
 )
 
 type Server struct {
-	addr   string
-	ln     net.Listener
-	tlsCfg *tls.Config
+	addr        string
+	ln          net.Listener
+	tlsReloader *transport.ServerTLSReloader
 
 	router *mux.Router
 	hs     *http.Server
@@ -77,13 +79,11 @@ func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.T
 		router: router,
 	}
 	if tlsConfig != nil {
-		cert, err := tls.LoadX509KeyPair(tlsConfig.CertFile, tlsConfig.KeyFile)
+		reloader, err := transport.NewServerTLSReloader(tlsConfig.CertFile, tlsConfig.KeyFile, "")
 		if err != nil {
 			return nil, err
 		}
-		s.tlsCfg = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-		}
+		s.tlsReloader = reloader
 	}
 	s.authMiddleware = netpkg.NewHTTPAuthMiddleware(user, password).SetAuthFailDelay(200 * time.Millisecond).Middleware
 
@@ -102,8 +102,11 @@ func (s *Server) Address() string {
 
 func (s *Server) Run() error {
 	ln := s.ln
-	if s.tlsCfg != nil {
-		ln = tls.NewListener(ln, s.tlsCfg)
+	if s.tlsReloader != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.tlsReloader.Run(ctx)
+		ln = tls.NewListener(ln, s.tlsReloader.Config())
 	}
 	return s.hs.Serve(ln)
 }
